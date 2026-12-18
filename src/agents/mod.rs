@@ -275,7 +275,12 @@ async fn supervise(r: &Request, mut cmd: Command) -> Result<Run> {
 async fn probe(agent: &Agent, args: &[&str]) -> Result<String> {
     let mut cmd = sandbox(agent)?;
     cmd.args(["--", "/agent"]).args(args);
-    probe_command(cmd).await
+    probe_command(cmd).await.map_err(|error| {
+        block(&format!(
+            "agent probe '{}' failed ({error})",
+            args.join(" ")
+        ))
+    })
 }
 
 async fn probe_command(mut cmd: Command) -> Result<String> {
@@ -285,7 +290,10 @@ async fn probe_command(mut cmd: Command) -> Result<String> {
         .map_err(|_| block("agent version/help timed out"))?
         .map_err(|_| block("install bubblewrap and enable user namespaces"))?;
     if !out.status.success() {
-        return Err(block("agent CLI failed in sandbox"));
+        return Err(block(&format!(
+            "agent CLI failed in sandbox ({})",
+            out.status
+        )));
     }
     String::from_utf8(out.stdout).map_err(|_| block("invalid agent help"))
 }
@@ -302,9 +310,12 @@ impl Runner for Cli {
             auth.mount(&mut cmd);
             cmd.args(["--", "/agent", "login", "status"])
                 .args(codex::CHATGPT_CONFIG);
-            probe_command(cmd)
-                .await
-                .map_err(|_| block("Codex ChatGPT login unavailable in the sandbox"))?;
+            probe_command(cmd).await.map_err(|error| {
+                block(&format!(
+                    "Codex login status failed for {} ({error})",
+                    dir.display()
+                ))
+            })?;
         } else {
             key(a)?;
         }

@@ -121,7 +121,7 @@ max_retry_backoff_seconds = 300
 auto_merge = false
 ```
 
-The loader MUST resolve state names to stable Linear workflow state IDs within the correct team, reject ambiguous repository assignments, invalid limits, duplicate keys, unknown providers, wrong/missing target branches, missing required checks configuration when checks are required, missing credentials, invalid paths, and unsupported configuration fields that affect security. Run a non-mutating `doctor` command before enabling dispatch. Runtime config changes SHOULD take effect between jobs; an in-flight attempt uses its captured configuration. MVP may require restart to reload.
+The loader MUST resolve state names to stable Linear workflow state IDs within the correct team, reject ambiguous repository assignments, invalid limits, duplicate keys, unknown providers, wrong/missing target branches, missing required checks configuration when checks are required, missing credentials, invalid paths, and unsupported configuration fields that affect security. Run `doctor` before enabling dispatch. It checks remote state without changing it unless an operator confirms the creation of missing Linear statuses in an interactive terminal. Runtime config changes SHOULD take effect between jobs; an in-flight attempt uses its captured configuration. MVP may require restart to reload.
 
 The example defaults are proposals. Operators may tune concurrency and budgets. The service MUST reject `auto_merge=true`.
 
@@ -372,7 +372,7 @@ Never automatically delete untracked or dirty work after an unexpected crash. Pr
 ## 13. Observability and operations
 
 The binary SHOULD provide:
-- `factory doctor`: validate config, state mapping, installed agent capabilities, GitHub/Linear access and workspace paths without modifying remote state.
+- `factory doctor`: validate config, state mapping, installed agent capabilities, GitHub/Linear access and workspace paths. In an interactive terminal, offer to create missing Linear statuses with explicit confirmation.
 - `factory run`: foreground daemon suitable for systemd.
 - `factory status`: read local durable state; show jobs, phase, PR, review round, attempts, reason blocked, and next retry.
 - `factory pause` / `factory resume`: persistently change dispatch policy; active work may drain or be canceled according to an explicit flag.

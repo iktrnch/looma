@@ -9,10 +9,10 @@ use crate::{
     workspace::Git,
 };
 use Phase::*;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -25,6 +25,10 @@ use tracing::{Instrument, error, info, warn};
 use uuid::Uuid;
 mod execution;
 mod workflow;
+
+#[derive(Debug, thiserror::Error)]
+#[error("{}", .0.iter().map(|(team, missing)| format!("team {team} has {missing}")).collect::<Vec<_>>().join("\n"))]
+pub struct WorkflowSetupRequired(pub BTreeMap<String, MissingStatuses>);
 
 pub fn order(i: &Issue, resume: bool) -> (u32, bool, String, String) {
     (
@@ -67,14 +71,60 @@ impl Engine {
             Duration::from_secs(s.command_timeout_seconds),
         );
         let mut states = HashMap::new();
-        for agent in [&cfg.agents.developer, &cfg.agents.reviewer] {
-            runner.doctor(agent).await?
+        let mut missing = BTreeMap::new();
+        for (role, agent) in [
+            ("developer", &cfg.agents.developer),
+            ("reviewer", &cfg.agents.reviewer),
+        ] {
+            runner.doctor(agent).await.with_context(|| {
+                format!(
+                    "checking {role} agent {:?} at {}",
+                    agent.provider,
+                    agent.binary.display()
+                )
+            })?;
         }
         for r in &cfg.repositories {
-            git.doctor(r).await?;
-            forge.doctor(r).await?;
-            let pairs = tracker.states(&r.linear_team_id).await?;
-            states.insert(r.key.clone(), cfg.linear.resolve(&pairs)?);
+            git.doctor(r).await.with_context(|| {
+                format!(
+                    "checking Git remote {} and base branch {}",
+                    r.clone_url, r.base_branch
+                )
+            })?;
+            forge.doctor(r).await.with_context(|| {
+                format!(
+                    "checking GitHub repository {} and base branch {}",
+                    r.github_repo, r.base_branch
+                )
+            })?;
+            if missing.contains_key(&r.linear_team_id) {
+                continue;
+            }
+            let pairs = tracker.states(&r.linear_team_id).await.with_context(|| {
+                format!(
+                    "reading Linear workflow states for team {}",
+                    r.linear_team_id
+                )
+            })?;
+            match cfg.linear.resolve(&pairs) {
+                Ok(resolved) => {
+                    states.insert(r.key.clone(), resolved);
+                }
+                Err(error) => match error.downcast::<MissingStatuses>() {
+                    Ok(statuses) => {
+                        missing.insert(r.linear_team_id.clone(), statuses);
+                    }
+                    Err(error) => {
+                        return Err(error.context(format!(
+                            "mapping Linear workflow states for repository {} and team {}",
+                            r.key, r.linear_team_id
+                        )));
+                    }
+                },
+            }
+        }
+        if !missing.is_empty() {
+            return Err(WorkflowSetupRequired(missing).into());
         }
         let engine = Self {
             cfg: Arc::new(cfg),
@@ -92,11 +142,15 @@ impl Engine {
     }
     fn disk(&self) -> Result<()> {
         let root = &self.cfg.service.workspace_root;
-        let stat = nix::sys::statvfs::statvfs(root)?;
+        let stat = nix::sys::statvfs::statvfs(root)
+            .with_context(|| format!("checking available disk space at {}", root.display()))?;
+        let free_mb = stat.blocks_available().saturating_mul(stat.fragment_size()) / 1048576;
         ensure!(
-            stat.blocks_available().saturating_mul(stat.fragment_size()) / 1048576
-                >= self.cfg.service.min_free_mb,
-            "low disk space"
+            free_mb >= self.cfg.service.min_free_mb,
+            "low disk space at {} ({} MiB available, {} MiB required)",
+            root.display(),
+            free_mb,
+            self.cfg.service.min_free_mb
         );
         Ok(())
     }

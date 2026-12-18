@@ -1,6 +1,9 @@
 //! Linear GraphQL. Keep writes single-shot so the workflow can reconcile an
 //! uncertain response before trying again.
-use crate::domain::{Blocker, Comment, Fault, Issue, Repo, Result, Tracker};
+use crate::{
+    config::MissingStatus,
+    domain::{Blocker, Comment, Fault, Issue, Repo, Result, Tracker},
+};
 use async_trait::async_trait;
 use reqwest::{
     Client,
@@ -118,6 +121,52 @@ impl Linear {
         }
         Ok(())
     }
+
+    /// Used only for explicitly confirmed workflow setup in the CLI.
+    pub async fn ensure_workflow_status(&self, team: &str, status: &MissingStatus) -> Result<bool> {
+        let states = self.states(team).await?;
+        let mut matching = states
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(&status.name));
+        if let Some((name, id)) = matching.next() {
+            if name == &status.name && !id.is_empty() && matching.next().is_none() {
+                return Ok(false);
+            }
+            return Err(Fault::Block(
+                "an existing Linear status conflicts with the requested name".into(),
+            ));
+        }
+
+        let q = r#"mutation CreateWorkflowStatus($input:WorkflowStateCreateInput!) {
+          workflowStateCreate(input:$input) {
+            success workflowState { id name type team { id } }
+          }
+        }"#;
+        let category = json!(status.category);
+        let data = self
+            .query(
+                q,
+                json!({"input": {
+                    "teamId": team,
+                    "name": status.name,
+                    "type": category,
+                    "color": "#5E6AD2"
+                }}),
+            )
+            .await?;
+        let created = &data["workflowStateCreate"];
+        let state = &created["workflowState"];
+        if created["success"] != true
+            || state["name"] != status.name
+            || state["type"] != category
+            || state["team"]["id"] != team
+            || text(state, "/id")?.is_empty()
+        {
+            return Err(malformed());
+        }
+        Ok(true)
+    }
+
     async fn query(&self, query: &str, variables: Value) -> Result<Value> {
         let response = self
             .client

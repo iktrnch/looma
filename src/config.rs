@@ -1,10 +1,10 @@
 use crate::domain::*;
 use anyhow::{Context, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
-    fs,
+    collections::{HashMap, HashSet},
+    fmt, fs,
     path::{Path, PathBuf},
 };
 
@@ -111,33 +111,100 @@ pub struct States {
     pub blocked: String,
     pub terminal: Vec<String>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusCategory {
+    Unstarted,
+    Started,
+    Completed,
+    Canceled,
+}
+
+impl fmt::Display for StatusCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unstarted => "Unstarted",
+            Self::Started => "Started",
+            Self::Completed => "Completed",
+            Self::Canceled => "Canceled",
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct MissingStatus {
+    pub name: String,
+    pub category: StatusCategory,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("missing Linear statuses {}", .0.iter().map(|status| format!("{:?}", status.name)).collect::<Vec<_>>().join(", "))]
+pub struct MissingStatuses(pub Vec<MissingStatus>);
+
 impl LinearConfig {
-    pub fn resolve(&self, pairs: &[(String, String)]) -> anyhow::Result<States> {
-        let mut seen = HashSet::new();
-        let mut lookup = |name: &String| -> anyhow::Result<String> {
-            let mut matches = pairs.iter().filter(|(n, _)| n == name);
-            let id = &matches
-                .next()
-                .with_context(|| format!("missing Linear state {name}"))?
-                .1;
-            ensure!(
-                !id.is_empty() && matches.next().is_none() && seen.insert(id),
-                "ambiguous Linear state {name}"
-            );
-            Ok(id.clone())
-        };
-        Ok(States {
-            todo: lookup(&self.todo_state)?,
-            dev: lookup(&self.development_state)?,
-            review: lookup(&self.review_state)?,
-            rework: lookup(&self.rework_state)?,
-            human: lookup(&self.human_review_state)?,
-            blocked: lookup(&self.blocked_state)?,
-            terminal: self
-                .terminal_states
+    fn configured_statuses(&self) -> impl Iterator<Item = (&str, StatusCategory)> {
+        use StatusCategory::*;
+        [
+            (&self.todo_state, Unstarted),
+            (&self.development_state, Started),
+            (&self.review_state, Started),
+            (&self.rework_state, Started),
+            (&self.human_review_state, Started),
+            (&self.blocked_state, Started),
+        ]
+        .into_iter()
+        .chain(
+            self.terminal_states
                 .iter()
-                .map(lookup)
-                .collect::<anyhow::Result<_>>()?,
+                .enumerate()
+                .map(|(index, name)| (name, if index == 0 { Completed } else { Canceled })),
+        )
+        .map(|(name, category)| (name.as_str(), category))
+    }
+
+    pub fn resolve(&self, pairs: &[(String, String)]) -> anyhow::Result<States> {
+        let mut configured_names = HashSet::new();
+        let mut used_ids = HashSet::new();
+        let mut ids = HashMap::new();
+        let mut missing = Vec::new();
+        for (name, category) in self.configured_statuses() {
+            ensure!(
+                !name.trim().is_empty() && configured_names.insert(name.to_ascii_lowercase()),
+                "empty or duplicate configured Linear status {name:?}"
+            );
+            let mut matches = pairs.iter().filter(|(n, _)| n == name);
+            let Some((_, id)) = matches.next() else {
+                if let Some((similar, _)) = pairs.iter().find(|(n, _)| n.eq_ignore_ascii_case(name))
+                {
+                    bail!(
+                        "Linear status {name:?} has different casing from {similar:?} in this team"
+                    );
+                }
+                missing.push(MissingStatus {
+                    name: name.to_owned(),
+                    category,
+                });
+                continue;
+            };
+            ensure!(
+                !id.is_empty() && matches.next().is_none() && used_ids.insert(id),
+                "ambiguous Linear state {name:?}"
+            );
+            ids.insert(name, id);
+        }
+        if !missing.is_empty() {
+            return Err(MissingStatuses(missing).into());
+        }
+        let lookup = |name: &String| ids[name.as_str()].clone();
+        Ok(States {
+            todo: lookup(&self.todo_state),
+            dev: lookup(&self.development_state),
+            review: lookup(&self.review_state),
+            rework: lookup(&self.rework_state),
+            human: lookup(&self.human_review_state),
+            blocked: lookup(&self.blocked_state),
+            terminal: self.terminal_states.iter().map(lookup).collect(),
         })
     }
 }
@@ -170,8 +237,22 @@ impl Config {
             .collect()
     }
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
-        let mut cfg: Self = toml::from_str(raw)
-            .map_err(|e| anyhow::anyhow!("invalid configuration at {:?}", e.span()))?;
+        let mut cfg: Self = toml::from_str(raw).map_err(|error| {
+            // TOML diagnostics can include the source line or a rejected value.
+            if let Some(prefix) = error.span().and_then(|span| raw.get(..span.start)) {
+                let line = prefix.bytes().filter(|&c| c == b'\n').count() + 1;
+                let column = prefix
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .count()
+                    + 1;
+                anyhow::anyhow!("invalid TOML configuration at line {line}, column {column}")
+            } else {
+                anyhow::anyhow!("invalid TOML configuration")
+            }
+        })?;
         cfg.digest = hash(raw);
         let s = &cfg.service;
         let w = &cfg.workflow;
@@ -295,12 +376,27 @@ impl Config {
         Ok(cfg)
     }
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let mut cfg = Self::parse(&fs::read_to_string(path)?)?;
-        let dir = path.canonicalize()?.parent().unwrap().to_owned();
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("could not read configuration {}", path.display()))?;
+        let mut cfg = Self::parse(&raw)
+            .with_context(|| format!("loading configuration {}", path.display()))?;
+        let config_path = path
+            .canonicalize()
+            .with_context(|| format!("could not resolve configuration {}", path.display()))?;
+        let dir = config_path
+            .parent()
+            .context("configuration has no parent directory")?;
         let root = &cfg.service.workspace_root;
+        let workspace = root.canonicalize().with_context(|| {
+            format!(
+                "could not resolve service.workspace_root {}. Create the directory or update the configuration",
+                root.display()
+            )
+        })?;
         ensure!(
-            root.canonicalize()? == *root && root.is_dir(),
-            "workspace root must be a canonical directory"
+            workspace == *root && root.is_dir(),
+            "service.workspace_root {} must be a canonical directory",
+            root.display()
         );
         let db = &cfg.service.database;
         for p in [db, root] {
@@ -308,41 +404,64 @@ impl Config {
                 !["/usr", "/etc", "/proc", "/sys", "/dev"]
                     .iter()
                     .any(|base| p.starts_with(base)),
-                "private state under sandbox runtime path"
+                "private state path {} is under a sandbox runtime path",
+                p.display()
             );
         }
+        let db_dir = db
+            .parent()
+            .context("service.database has no parent directory")?;
+        let canonical_db_dir = db_dir.canonicalize().with_context(|| {
+            format!(
+                "could not resolve parent directory {} for service.database {}",
+                db_dir.display(),
+                db.display()
+            )
+        })?;
         ensure!(
-            db.parent().unwrap().canonicalize()? == db.parent().unwrap()
+            canonical_db_dir == db_dir
+                && db_dir.is_dir()
                 && !db.is_symlink()
                 && (!db.exists() || db.is_file()),
-            "invalid database path"
+            "invalid service.database path {}",
+            db.display()
         );
         ensure!(
-            !path.canonicalize()?.starts_with(root),
-            "config in workspace"
+            !config_path.starts_with(root),
+            "configuration cannot be inside the workspace root"
         );
         for r in &mut cfg.repositories {
-            for p in [&mut r.developer_prompt, &mut r.reviewer_prompt] {
-                *p = dir.join(&*p).canonicalize()?;
-                let text = fs::read_to_string(&*p)?;
+            for (field, p) in [
+                ("developer_prompt", &mut r.developer_prompt),
+                ("reviewer_prompt", &mut r.reviewer_prompt),
+            ] {
+                let prompt = dir.join(&*p);
+                let description = format!("{} {field} {}", r.key, prompt.display());
+                *p = prompt
+                    .canonicalize()
+                    .with_context(|| format!("could not resolve {description}"))?;
+                let text = fs::read_to_string(&*p)
+                    .with_context(|| format!("could not read {description}"))?;
                 ensure!(
                     !p.starts_with(root) && !text.trim().is_empty() && text.len() < 65536,
-                    "invalid prompt"
+                    "invalid {description}"
                 );
                 cfg.digest = hash(cfg.digest + &text);
             }
-            for p in [
-                &r.hooks.setup,
-                &r.hooks.before,
-                &r.hooks.after,
-                &r.hooks.cleanup,
-            ]
-            .into_iter()
-            .flatten()
-            {
+            for (hook, path) in [
+                ("setup", &r.hooks.setup),
+                ("before", &r.hooks.before),
+                ("after", &r.hooks.after),
+                ("cleanup", &r.hooks.cleanup),
+            ] {
+                let Some(p) = path else { continue };
+                let description = format!("{} hooks.{hook} {}", r.key, p.display());
+                let resolved = p
+                    .canonicalize()
+                    .with_context(|| format!("could not resolve {description}"))?;
                 ensure!(
-                    absolute(p) && p.is_file() && !p.canonicalize()?.starts_with(root),
-                    "invalid trusted hook"
+                    absolute(p) && resolved.is_file() && !resolved.starts_with(root),
+                    "invalid trusted hook {description}"
                 );
             }
         }
@@ -350,7 +469,10 @@ impl Config {
             if a.binary.starts_with(root)
                 || a.binary.canonicalize().is_ok_and(|p| p.starts_with(root))
             {
-                bail!("agent in workspace")
+                bail!(
+                    "agent executable {} cannot be inside the workspace root",
+                    a.binary.display()
+                )
             }
         }
         Ok(cfg)

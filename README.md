@@ -62,7 +62,9 @@ Existing API-billed role configurations still work. Use `api_key_env` instead of
 
 ### Start and operate
 
-Run as the service user with the same environment as systemd. The service runs doctor before starting. Doctor checks paths, available space, state names, project membership, Git remote/base, GitHub reads, sandboxed CLI capabilities and the saved ChatGPT login when configured. It initializes local SQLite and makes no remote writes or inference calls. It cannot prove write permissions, billing, future model availability or effective branch rules.
+Run as the service user with the same environment as systemd. The service runs doctor before starting. Doctor checks paths, available space, state names, project membership, Git remote/base, GitHub reads, sandboxed CLI capabilities and the saved ChatGPT login when configured. It initializes local SQLite and makes no inference calls. It cannot prove write permissions, billing, future model availability or effective branch rules.
+
+If a configured Linear status is missing, interactive `factory doctor` lists the proposed statuses by team and asks whether to create them. Review the names and categories before answering `y`. The API key must belong to someone who can manage the team workflow. Automated checks and daemon startup report missing statuses without prompting. If a request fails partway through setup, rerun `doctor` to see which statuses are still missing.
 
 ```sh
 cd /etc/twillom

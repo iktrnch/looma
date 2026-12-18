@@ -59,3 +59,29 @@ fn codex_subscription_roles_require_no_model_key_reference() {
     let legacy = Config::parse(&legacy).unwrap();
     assert!(legacy.keys().contains(&"OPENAI_API_KEY"));
 }
+
+#[test]
+fn reports_all_missing_statuses_with_their_linear_categories() {
+    use twillom::config::{MissingStatuses, StatusCategory::*};
+    let cfg = Config::parse(SAMPLE).unwrap();
+    let states = ["Todo", "In Progress", "Done", "Canceled"]
+        .into_iter()
+        .enumerate()
+        .map(|(id, name)| (name.into(), id.to_string()))
+        .collect::<Vec<_>>();
+    let error = cfg.linear.resolve(&states).unwrap_err();
+    let missing = error.downcast_ref::<MissingStatuses>().unwrap();
+    assert_eq!(
+        missing
+            .0
+            .iter()
+            .map(|s| (s.name.as_str(), s.category))
+            .collect::<Vec<_>>(),
+        [
+            ("AI Review", Started),
+            ("Rework", Started),
+            ("Human Review", Started),
+            ("Blocked", Started)
+        ]
+    );
+}

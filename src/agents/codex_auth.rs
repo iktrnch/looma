@@ -22,9 +22,10 @@ struct Cache {
 impl Cache {
     fn read(path: &Path) -> Result<Self> {
         let invalid = || {
-            block(
-                "Codex needs a private ChatGPT login. Run codex login for the configured auth directory",
-            )
+            block(&format!(
+                "Codex needs a private ChatGPT login at {}. Run codex login with CODEX_HOME set to its parent directory",
+                path.display()
+            ))
         };
         // An agent can modify its staged cache. Do not follow symlinks, open a
         // FIFO in blocking mode, or accept a hardlink into the host filesystem.
@@ -74,12 +75,18 @@ pub(super) struct StagedAuth {
 
 impl StagedAuth {
     pub(super) fn new(dir: &Path) -> Result<Self> {
-        real_dir(dir)?;
+        real_dir(dir).map_err(|_| {
+            block(&format!(
+                "codex_auth_dir {} must be an existing canonical directory",
+                dir.display()
+            ))
+        })?;
         let meta = dir.metadata().map_err(io_fault)?;
         if meta.uid() != nix::unistd::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
-            return Err(block(
-                "Codex auth directory must be private and owned by the service user",
-            ));
+            return Err(block(&format!(
+                "codex_auth_dir {} must be private and owned by the service user",
+                dir.display()
+            )));
         }
         let original = Cache::read(&dir.join("auth.json"))?;
         // Keep temporary credentials under the already private auth directory.
