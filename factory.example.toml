@@ -27,12 +27,12 @@ api_key_env = "GITHUB_TOKEN"
 [agents.developer]
 provider = "codex"
 binary = "/usr/bin/codex"
-api_key_env = "OPENAI_API_KEY"
+codex_auth_dir = "/var/lib/twillom/codex-auth"
 
 [agents.reviewer]
-provider = "claude"
-binary = "/usr/bin/claude"
-api_key_env = "ANTHROPIC_API_KEY"
+provider = "codex"
+binary = "/usr/bin/codex"
+codex_auth_dir = "/var/lib/twillom/codex-auth"
 
 [workflow]
 max_transient_retries = 3

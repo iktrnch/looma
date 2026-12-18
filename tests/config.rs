@@ -28,3 +28,34 @@ fn defaults_and_closed_policy() {
         );
     }
 }
+
+#[test]
+fn codex_subscription_roles_require_no_model_key_reference() {
+    let cfg = Config::parse(SAMPLE).unwrap();
+    assert_eq!(cfg.keys(), ["LINEAR_API_KEY", "GITHUB_TOKEN"]);
+    assert!(
+        Config::parse(&SAMPLE.replace("provider = \"codex\"", "provider = \"claude\"")).is_err()
+    );
+    assert!(
+        Config::parse(&SAMPLE.replace(
+            "/var/lib/twillom/codex-auth",
+            "/var/lib/twillom/workspaces/auth"
+        ))
+        .is_err()
+    );
+    assert!(
+        Config::parse(&SAMPLE.replace(
+            "codex_auth_dir",
+            "api_key_env = \"OPENAI_API_KEY\"\ncodex_auth_dir"
+        ))
+        .is_err()
+    );
+
+    let legacy = SAMPLE.replacen(
+        "codex_auth_dir = \"/var/lib/twillom/codex-auth\"",
+        "api_key_env = \"OPENAI_API_KEY\"",
+        1,
+    );
+    let legacy = Config::parse(&legacy).unwrap();
+    assert!(legacy.keys().contains(&"OPENAI_API_KEY"));
+}

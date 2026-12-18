@@ -27,7 +27,8 @@ fn fixture(root: &TempDir, provider: Provider, role: Role, script: &str) -> Requ
             provider,
             binary,
             model: None,
-            api_key_env: "PATH".into(),
+            api_key_env: Some("PATH".into()),
+            codex_auth_dir: None,
         },
         workspace,
         role,
@@ -316,7 +317,7 @@ fn alternate_roles_use_correct_session_and_permission_arguments() {
             fs::create_dir(root.path().join("issue.claude-home")).unwrap();
             req.resume = Some(SESSION.into());
         }
-        let cmd = launch(&req, &schema).unwrap();
+        let cmd = launch(&req, &schema, None).unwrap();
         let args: Vec<_> = cmd
             .as_std()
             .get_args()
@@ -352,4 +353,155 @@ fn alternate_roles_use_correct_session_and_permission_arguments() {
             }
         }
     }
+}
+
+fn subscription_cache(access: &str) -> String {
+    serde_json::json!({
+        "auth_mode":"chatgpt",
+        "OPENAI_API_KEY":null,
+        "tokens":{
+            "id_token":"fixture-id-token",
+            "access_token":access,
+            "refresh_token":"fixture-refresh-token",
+            "account_id":"fixture-account"
+        }
+    })
+    .to_string()
+}
+
+fn subscription_dir(root: &Path) -> std::path::PathBuf {
+    let auth = root.join("account");
+    private_directory(&auth).unwrap();
+    let path = auth.join("auth.json");
+    fs::write(&path, subscription_cache("fixture-access-token")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    auth
+}
+
+#[tokio::test]
+async fn codex_subscription_refreshes_login_and_keeps_review_context_separate() {
+    if !sandbox_available() {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let auth = subscription_dir(root.path());
+    let mut developer = fixture(
+        &root,
+        Provider::Codex,
+        Role::Developer,
+        &format!(
+            r#"
+test -z "${{CODEX_API_KEY:-}}${{OPENAI_API_KEY:-}}"
+test "$CODEX_HOME" = /codex-home
+case "$*" in *'forced_login_method="chatgpt"'*) ;; *) exit 1 ;; esac
+test ! -e '{}'
+test -f "$CODEX_HOME/auth.json"
+grep -q fixture-access-token "$CODEX_HOME/auth.json"
+printf developer-log >"$CODEX_HOME/sessions/developer"
+printf '%s' '{}' >"$CODEX_HOME/auth.json"
+cat <<'END'
+{CODEX}
+END
+"#,
+            auth.display(),
+            subscription_cache("fixture-new-token")
+        ),
+    );
+    developer.agent.api_key_env = None;
+    developer.agent.codex_auth_dir = Some(auth.clone());
+    let run = Cli.execute(developer).await.unwrap();
+    assert_eq!(run.session.as_deref(), Some(SESSION));
+    assert!(
+        fs::read_to_string(auth.join("auth.json"))
+            .unwrap()
+            .contains("fixture-new-token")
+    );
+    assert!(
+        !root
+            .path()
+            .join("issue.codex-home/.codex/auth.json")
+            .exists()
+    );
+    assert!(
+        root.path()
+            .join("issue.codex-home/.codex/sessions/developer")
+            .is_file()
+    );
+
+    let mut review = fixture(
+        &root,
+        Provider::Codex,
+        Role::Reviewer,
+        &format!(
+            r#"
+test ! -e "$CODEX_HOME/sessions/developer"
+grep -q fixture-new-token "$CODEX_HOME/auth.json"
+cat <<'END'
+{}
+END
+"#,
+            CODEX.replace(
+                r#"{\"candidate\":true}"#,
+                r#"{\"summary\":\"fixture-new-token\"}"#
+            )
+        ),
+    );
+    review.agent.api_key_env = None;
+    review.agent.codex_auth_dir = Some(auth);
+    let run = Cli.execute(review).await.unwrap();
+    assert_eq!(run.output["summary"], "[REDACTED]");
+    assert!(run.session.is_none());
+}
+
+#[test]
+fn codex_subscription_refuses_api_key_and_unsafe_cache_file() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = subscription_dir(root.path());
+    let cache = dir.join("auth.json");
+    fs::write(
+        &cache,
+        r#"{"auth_mode":"api_key","OPENAI_API_KEY":"fixture"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        codex_auth::StagedAuth::new(&dir),
+        Err(Fault::Block(_))
+    ));
+    let target = root.path().join("private");
+    fs::rename(&cache, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &cache).unwrap();
+    assert!(matches!(
+        codex_auth::StagedAuth::new(&dir),
+        Err(Fault::Block(_))
+    ));
+}
+
+#[tokio::test]
+async fn codex_doctor_checks_chatgpt_login_without_a_model_key() {
+    let root = tempfile::tempdir().unwrap();
+    let auth = subscription_dir(root.path());
+    let mut request = fixture(
+        &root,
+        Provider::Codex,
+        Role::Reviewer,
+        r#"
+case "$*" in
+    "login status"*) test -z "${CODEX_API_KEY:-}"
+                     grep -q fixture-access-token "$CODEX_HOME/auth.json"
+                     printf '%s\n' 'Logged in using ChatGPT' ;;
+    --version) printf '%s\n' 'codex fixture' ;;
+    *--help) printf '%s\n' 'SESSION_ID --sandbox --ephemeral --json --output-schema --skip-git-repo-check --ignore-user-config --ignore-rules --model' ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+    request.agent.api_key_env = None;
+    request.agent.codex_auth_dir = Some(auth.clone());
+    if sandbox_available() {
+        Cli.doctor(&request.agent).await.unwrap();
+    }
+    fs::remove_file(auth.join("auth.json")).unwrap();
+    assert!(
+        matches!(Cli.doctor(&request.agent).await, Err(Fault::Block(reason)) if reason.contains("Codex needs a private ChatGPT login"))
+    );
 }

@@ -122,7 +122,8 @@ pub struct Agent {
     pub provider: Provider,
     pub model: Option<String>,
     pub binary: PathBuf,
-    pub api_key_env: String,
+    pub api_key_env: Option<String>,
+    pub codex_auth_dir: Option<PathBuf>,
 }
 pub struct Request {
     pub attempt_id: String,

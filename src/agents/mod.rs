@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 mod claude;
 mod codex;
+mod codex_auth;
 mod stream;
 mod strict;
 #[cfg(test)]
@@ -34,10 +35,14 @@ fn io_fault(_: io::Error) -> Fault {
     Fault::Retry("agent I/O failure".into(), None)
 }
 fn key(a: &Agent) -> Result<String> {
-    std::env::var(&a.api_key_env)
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| block("missing model API key"))
+    std::env::var(
+        a.api_key_env
+            .as_deref()
+            .ok_or_else(|| block("missing model API key reference"))?,
+    )
+    .ok()
+    .filter(|s| !s.trim().is_empty())
+    .ok_or_else(|| block("missing model API key"))
 }
 
 // Bind a minimal public runtime. No service HOME, tracker tokens, ssh agent,
@@ -116,10 +121,21 @@ fn real_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn launch(r: &Request, schema: &Path) -> Result<Command> {
+fn private_directory(path: &Path) -> Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => real_dir(path),
+        Err(err) => Err(io_fault(err)),
+    }
+}
+
+fn launch(r: &Request, schema: &Path, auth: Option<&codex_auth::StagedAuth>) -> Result<Command> {
     real_dir(&r.workspace)?;
     let mut cmd = sandbox(&r.agent)?;
     cmd.arg("--ro-bind").arg(schema).arg("/schema.json");
+    if let Some(auth) = auth {
+        auth.mount(&mut cmd);
+    }
     match r.role {
         Role::Developer => {
             let git = r.workspace.join(".git");
@@ -149,7 +165,7 @@ fn launch(r: &Request, schema: &Path) -> Result<Command> {
             }
             real_dir(&home)?;
             cmd.arg("--bind")
-                .arg(home)
+                .arg(&home)
                 .arg("/home")
                 .arg("--bind")
                 .arg(&r.workspace)
@@ -157,6 +173,13 @@ fn launch(r: &Request, schema: &Path) -> Result<Command> {
                 .arg("--ro-bind")
                 .arg(git)
                 .arg("/work/.git");
+            if auth.is_some() {
+                let state = home.join(".codex");
+                private_directory(&state)?;
+                let sessions = state.join("sessions");
+                private_directory(&sessions)?;
+                cmd.arg("--bind").arg(sessions).arg("/codex-home/sessions");
+            }
         }
         Role::Reviewer => {
             if r.resume.is_some() {
@@ -166,10 +189,17 @@ fn launch(r: &Request, schema: &Path) -> Result<Command> {
         }
     }
     cmd.args(["--chdir", "/work", "--", "/agent"]);
-    let secret = key(&r.agent)?;
     match r.agent.provider {
-        Provider::Codex => codex::configure(&mut cmd, r, secret),
-        Provider::Claude => claude::configure(&mut cmd, r, secret),
+        Provider::Codex => codex::configure(
+            &mut cmd,
+            r,
+            if auth.is_none() {
+                Some(key(&r.agent)?)
+            } else {
+                None
+            },
+        ),
+        Provider::Claude => claude::configure(&mut cmd, r, key(&r.agent)?),
     }
     Ok(cmd)
 }
@@ -244,7 +274,12 @@ async fn supervise(r: &Request, mut cmd: Command) -> Result<Run> {
 
 async fn probe(agent: &Agent, args: &[&str]) -> Result<String> {
     let mut cmd = sandbox(agent)?;
-    cmd.args(["--", "/agent"]).args(args).stdin(Stdio::null());
+    cmd.args(["--", "/agent"]).args(args);
+    probe_command(cmd).await
+}
+
+async fn probe_command(mut cmd: Command) -> Result<String> {
+    cmd.stdin(Stdio::null());
     let out = timeout(Duration::from_secs(12), cmd.output())
         .await
         .map_err(|_| block("agent version/help timed out"))?
@@ -258,7 +293,21 @@ async fn probe(agent: &Agent, args: &[&str]) -> Result<String> {
 #[async_trait]
 impl Runner for Cli {
     async fn doctor(&self, a: &Agent) -> Result<()> {
-        key(a)?;
+        if a.provider == Provider::Codex
+            && let Some(dir) = &a.codex_auth_dir
+        {
+            let _lock = codex_auth::USE_AUTH.lock().await;
+            let auth = codex_auth::StagedAuth::new(dir)?;
+            let mut cmd = sandbox(a)?;
+            auth.mount(&mut cmd);
+            cmd.args(["--", "/agent", "login", "status"])
+                .args(codex::CHATGPT_CONFIG);
+            probe_command(cmd)
+                .await
+                .map_err(|_| block("Codex ChatGPT login unavailable in the sandbox"))?;
+        } else {
+            key(a)?;
+        }
         let version = probe(a, &["--version"]).await?;
         let (args, flags): (&[&str], &[&str]) = match a.provider {
             Provider::Codex => (&["exec", "--help"], codex::FLAGS),
@@ -285,9 +334,29 @@ impl Runner for Cli {
         }
         let file = tempfile::NamedTempFile::new().map_err(io_fault)?;
         fs::write(file.path(), output::schema(r.role).to_string()).map_err(io_fault)?;
-        let cmd = launch(&r, file.path())?;
+        let subscription = r
+            .agent
+            .codex_auth_dir
+            .as_deref()
+            .filter(|_| r.agent.provider == Provider::Codex);
+        let _lock = if subscription.is_some() {
+            Some(tokio::select! {
+                _=r.cancel.cancelled()=>return Err(Fault::Cancelled),
+                lock=codex_auth::USE_AUTH.lock()=>lock,
+            })
+        } else {
+            None
+        };
+        let auth = subscription.map(codex_auth::StagedAuth::new).transpose()?;
+        let cmd = launch(&r, file.path(), auth.as_ref())?;
         tracing::info!("started");
-        let result = supervise(&r, cmd).await;
+        let mut result = supervise(&r, cmd).await;
+        if let Some(auth) = auth
+            && let Err(fault) = auth.finish(result.as_mut().ok().map(|run| &mut run.output))
+            && !matches!(result, Err(Fault::Cancelled))
+        {
+            result = Err(fault);
+        }
         match &result {
             Ok(run) => {
                 if run.output["status"] == "needs_input" || run.output["verdict"] == "blocked" {

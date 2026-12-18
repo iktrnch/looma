@@ -1,6 +1,6 @@
 # Disposable deployment acceptance
 
-This is an opt-in test. It creates branches, commits, PRs, comments and workflow changes and can incur inference charges. Use only a dedicated test project, a disposable private GitHub repository, test identities and a limited inference budget. Do not point the service at production.
+This is an opt-in test. It creates branches, commits, PRs, comments and workflow changes and can incur inference charges. Use only a dedicated test project, a disposable private GitHub repository, test identities and an approved inference budget or subscription allocation. Do not point the service at production.
 
 ## Preparation
 
@@ -23,7 +23,7 @@ This is an opt-in test. It creates branches, commits, PRs, comments and workflow
 | Exercise rate limiting | Use the offline fixture tests below, or point a disposable developer role at a test CLI implementing the same help and structured rate-limit protocol. Verify delayed attempts, persisted cooldown across restart and eventual Blocked. Do not intentionally exhaust a live account |
 | Merge the first PR as a human | Verify the recorded PR is merged, Linear moves to Done and a clean published checkout is removed on a later poll. Dirty work must be retained |
 
-For the optional rate-limit fixture with the Codex developer role, copy the following executable shell script to an operator-owned path outside the workspace. Supply a dummy model key and keep the test config separate. It handles capability probes and exercises the real supervisor without making inference requests.
+For the optional rate-limit fixture with the Codex developer role, copy the following executable shell script to an operator-owned path outside the workspace. Point the developer role at the fixture and replace its `codex_auth_dir` with `api_key_env = "TWILLOM_FIXTURE_KEY"`. Set that variable to a dummy value and keep the test config separate. It handles capability probes and exercises the real supervisor without making inference requests.
 
 ```sh
 #!/bin/sh

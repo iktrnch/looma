@@ -14,8 +14,15 @@ pub(super) const FLAGS: &[&str] = &[
     "--model",
 ];
 
-pub(super) fn configure(cmd: &mut Command, r: &Request, key: String) {
-    cmd.env("CODEX_API_KEY", key).args([
+pub(super) const CHATGPT_CONFIG: &[&str] = &[
+    "-c",
+    "cli_auth_credentials_store=\"file\"",
+    "-c",
+    "forced_login_method=\"chatgpt\"",
+];
+
+pub(super) fn configure(cmd: &mut Command, r: &Request, key: Option<String>) {
+    cmd.args([
         "exec",
         "--json",
         "--ignore-user-config",
@@ -26,6 +33,15 @@ pub(super) fn configure(cmd: &mut Command, r: &Request, key: String) {
         "/schema.json",
         "--sandbox",
     ]);
+    if let Some(key) = key {
+        cmd.env("CODEX_API_KEY", key);
+    } else {
+        cmd.args(CHATGPT_CONFIG)
+            .args(["-c", "model_provider=\"openai\""]);
+        if r.role == Role::Developer {
+            cmd.args(["-c", "sqlite_home=\"/home/.codex\""]);
+        }
+    }
     match r.role {
         Role::Developer => {
             cmd.arg("workspace-write");

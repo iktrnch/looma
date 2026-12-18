@@ -41,22 +41,28 @@ Install native Linux CLI executables at the configured paths. Use actual binarie
 
 ### Configure agents and credentials
 
-Edit `/etc/twillom/factory.toml`. The prompt paths are relative to that file. All other paths must be absolute. Keep the configuration, prompts, binaries and any executable hooks operator-owned. Each role accepts `provider`, `binary`, `api_key_env` and optional `model`. Either role can use either provider. Restart to reload. Changes to issue title, description, mapping or configuration invalidate earlier approval.
+Edit `/etc/twillom/factory.toml`. Prompt paths are relative to that file. Other paths must be absolute. Keep the configuration, prompts, binaries and executable hooks operator-owned. Restart to reload.
 
-Supply environment variables from a secret manager or a root-owned, mode 0600 systemd environment file at `/etc/twillom/credentials`. Never put values in TOML, Git, command arguments or issue text.
+The example uses **Codex with your ChatGPT subscription for both development and review**. Each role sets `provider = "codex"`, `binary` and `codex_auth_dir`, with an optional `model`. If you are updating an existing config, replace the developer's `api_key_env` with `codex_auth_dir` and set the reviewer to the same Codex configuration. Its review sessions still start fresh.
 
-| Example variable | Used by |
-| --- | --- |
-| LINEAR_API_KEY | Linear GraphQL |
-| GITHUB_TOKEN | GitHub REST |
-| OPENAI_API_KEY | [Codex exec](https://developers.openai.com/codex/noninteractive/) via CODEX_API_KEY |
-| ANTHROPIC_API_KEY | [Claude Code print mode](https://code.claude.com/docs/en/headless) via ANTHROPIC_API_KEY |
+Create the login directory and sign in as the service user. Enable device-code login in your ChatGPT settings or have your workspace admin enable it. On a workstation with a browser, you can leave off `--device-auth`. [Codex authentication](https://developers.openai.com/codex/auth/)
 
-Only the configured keys are required. Use approved, separately billed API service credentials. The selected provider receives its own key. Never share accounts or rotate identities on quota errors. Confirm the organization's data transfer, model, spend and usage policies before real inference.
+```sh
+sudo install -d -o twillom -g twillom -m 0700 /var/lib/twillom/codex-auth
+sudo -u twillom -H env CODEX_HOME=/var/lib/twillom/codex-auth /usr/bin/codex login --device-auth -c 'cli_auth_credentials_store="file"' -c 'forced_login_method="chatgpt"'
+sudo -u twillom chmod 0600 /var/lib/twillom/codex-auth/auth.json
+sudo -u twillom -H env CODEX_HOME=/var/lib/twillom/codex-auth /usr/bin/codex login status -c 'cli_auth_credentials_store="file"'
+```
+
+Expect `Logged in using ChatGPT`. Twillom checks the saved login in its sandbox, runs with subscription authentication, blocks on login errors and backs off on rate limits. It serializes subscription-backed attempts so refreshes use the latest credentials, while keeping job sessions separate. If the cache becomes invalid, stop the service, run the login command again and restart. Treat `auth.json` like a password and use this mode only for trusted private repositories. [Codex authentication in automation](https://developers.openai.com/codex/noninteractive/#authenticate-in-automation)
+
+The subscription setup needs **`LINEAR_API_KEY` and `GITHUB_TOKEN`** for the integrations. Supply them through a secret manager or the root-owned, mode 0600 systemd environment file at `/etc/twillom/credentials`.
+
+Existing API-billed role configurations still work. Use `api_key_env` instead of `codex_auth_dir` if you intentionally use that billing mode for Codex or Claude. Claude authentication still uses its API key. Keep all secret values out of TOML, Git and issue text.
 
 ### Start and operate
 
-Run as the service user with the same environment as systemd. The service runs doctor before starting. Doctor checks paths, available space, state names, project membership, Git remote/base, GitHub reads and sandboxed CLI version/help. It initializes local SQLite and makes no remote writes or inference calls. It cannot prove write permissions, billing, future model availability or effective branch rules.
+Run as the service user with the same environment as systemd. The service runs doctor before starting. Doctor checks paths, available space, state names, project membership, Git remote/base, GitHub reads, sandboxed CLI capabilities and the saved ChatGPT login when configured. It initializes local SQLite and makes no remote writes or inference calls. It cannot prove write permissions, billing, future model availability or effective branch rules.
 
 ```sh
 cd /etc/twillom
@@ -90,7 +96,7 @@ After a crash, restart with the same database, root and configuration. An exclus
 ## Trust boundary and limitations
 
 - Single Linux host, GitHub.com SSH remotes and local SQLite only. No inbound service. Keep database and workspace paths outside mounted system runtime directories. Use a dedicated host with no production secrets, private network services, cloud metadata access or privileged sockets.
-- Bubblewrap isolates files, processes and session homes. Developer Git metadata and the entire reviewer checkout are read-only. Both have disposable scratch. Network is shared for API access. Restrict egress and host-local access externally. The API key of the running model is sensitive to hostile code within that sandbox. Use trusted repositories and contributors. Do not run untrusted public submissions under this policy.
+- Bubblewrap isolates files, processes and session homes. Developer Git metadata and the entire reviewer checkout are read-only. Both have disposable scratch. Network is shared for API access. Restrict egress and host-local access externally. The running provider credential, including a subscription login, is sensitive to hostile code within that sandbox. Use trusted repositories and contributors. Do not run untrusted public submissions under this policy.
 - Optional setup, before/after developer and cleanup hooks run as **trusted host programs** from absolute paths, without shell interpolation, with bounded execution and minimal environment. They must be idempotent and safe on untrusted directories. Never invoke project scripts outside isolation.
 - Configure filesystem quotas, journald retention and disk alerts. Dispatch stops below `min_free_mb`. Git command output and UTF-8 diffs are capped at 2 MiB, agent prompts at 10 MB and structured results at 20 KB. Keep evidence concise. No shared build cache. Omit `retention_days` to retain everything. Only verified clean, published merged workspaces are eligible for cleanup. Ignored files, submodules, dirty work, superseded generations and abandoned crash scratch may require manual inspection and cleanup.
 - Linear has no atomic compare-and-set with GitHub or SQLite. A remote change can still race the final read. Do not enable competing phase automation. External side effects are reconciled, without distributed exactly-once guarantees. Keep sensitive data out of issue history, prompts and code. Known credential values are redacted from output before publication. Arbitrary embedded secrets cannot be reliably detected.

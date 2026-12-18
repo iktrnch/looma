@@ -158,13 +158,16 @@ fn absolute(path: &Path) -> bool {
         })
 }
 impl Config {
-    pub fn keys(&self) -> [&str; 4] {
-        [
-            &self.linear.api_key_env,
-            &self.github.api_key_env,
-            &self.agents.developer.api_key_env,
-            &self.agents.reviewer.api_key_env,
-        ]
+    pub fn keys(&self) -> Vec<&str> {
+        [&self.linear.api_key_env, &self.github.api_key_env]
+            .into_iter()
+            .map(String::as_str)
+            .chain(
+                [&self.agents.developer, &self.agents.reviewer]
+                    .into_iter()
+                    .filter_map(|agent| agent.api_key_env.as_deref()),
+            )
+            .collect()
     }
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
         let mut cfg: Self = toml::from_str(raw)
@@ -207,7 +210,8 @@ impl Config {
                 && !cfg.linear.required_label.trim().is_empty(),
             "invalid identity or Linear scope"
         );
-        for k in cfg.keys() {
+        let keys = cfg.keys();
+        for &k in &keys {
             ensure!(
                 !k.is_empty()
                     && k.bytes()
@@ -215,12 +219,30 @@ impl Config {
                 "invalid environment reference"
             )
         }
-        let [l, g, d, r] = cfg.keys();
+        let (l, g) = (keys[0], keys[1]);
         ensure!(
-            l != g && ![d, r].contains(&l) && ![d, r].contains(&g),
+            l != g && !keys[2..].contains(&l) && !keys[2..].contains(&g),
             "agent and control credentials must be distinct"
         );
         for a in [&cfg.agents.developer, &cfg.agents.reviewer] {
+            match (&a.api_key_env, &a.codex_auth_dir) {
+                (Some(_), None) => {}
+                (None, Some(dir)) if a.provider == Provider::Codex => {
+                    ensure!(
+                        absolute(dir)
+                            && !dir.starts_with(&s.workspace_root)
+                            && !s.workspace_root.starts_with(dir)
+                            && !s.database.starts_with(dir)
+                            && ![
+                                "/usr", "/etc", "/proc", "/sys", "/dev", "/bin", "/lib", "/lib64"
+                            ]
+                            .iter()
+                            .any(|base| dir.starts_with(base)),
+                        "Codex auth requires a separate private directory outside workspaces and system mounts"
+                    );
+                }
+                _ => bail!("select api_key_env or, for Codex, codex_auth_dir"),
+            }
             ensure!(
                 absolute(&a.binary)
                     && a.model
@@ -336,13 +358,13 @@ impl Config {
     pub fn credentials(&self) -> anyhow::Result<Vec<String>> {
         let values = self
             .keys()
+            .into_iter()
             .map(|k| {
                 std::env::var(k)
                     .ok()
                     .filter(|v| !v.trim().is_empty())
                     .with_context(|| format!("missing credential {k}"))
             })
-            .into_iter()
             .collect::<anyhow::Result<Vec<_>>>()?;
         ensure!(
             !values[2..].iter().any(|v| values[..2].contains(v)),
