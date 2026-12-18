@@ -1,0 +1,62 @@
+[service]
+poll_interval_seconds = 30
+workspace_root = "/var/lib/twillom/workspaces"
+database = "/var/lib/twillom/state.sqlite3"
+max_concurrent_issues = 2
+git_name = "Twillom"
+git_email = "factory@example.org"
+# Omit retention_days to keep all workspaces.
+retention_days = 30
+min_free_mb = 2048
+command_timeout_seconds = 120
+
+[linear]
+api_key_env = "LINEAR_API_KEY"
+required_label = "factory"
+todo_state = "Todo"
+development_state = "In Progress"
+review_state = "AI Review"
+rework_state = "Rework"
+human_review_state = "Human Review"
+blocked_state = "Blocked"
+terminal_states = ["Done", "Canceled"]
+
+[github]
+api_key_env = "GITHUB_TOKEN"
+
+[agents.developer]
+provider = "codex"
+binary = "/usr/bin/codex"
+api_key_env = "OPENAI_API_KEY"
+
+[agents.reviewer]
+provider = "claude"
+binary = "/usr/bin/claude"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[workflow]
+max_transient_retries = 3
+max_ci_rework_rounds = 3
+lease_seconds = 120
+agent_timeout_seconds = 3600
+idle_timeout_seconds = 600
+max_retry_backoff_seconds = 300
+ci_timeout_seconds = 3600
+auto_merge = false
+
+[[repositories]]
+key = "core"
+linear_team_id = "REPLACE_TEAM_ID"
+linear_project_id = "REPLACE_PROJECT_ID"
+github_repo = "example/core"
+clone_url = "git@github.com:example/core.git"
+base_branch = "main"
+required_checks = ["test"]
+developer_prompt = "prompts/developer.md"
+reviewer_prompt = "prompts/reviewer.md"
+
+# [repositories.hooks]
+# setup = "/opt/twillom/setup"
+# before = "/opt/twillom/before"
+# after = "/opt/twillom/after"
+# cleanup = "/opt/twillom/cleanup"

@@ -1,0 +1,31 @@
+[Unit]
+Description=Twillom software factory
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=twillom
+Group=twillom
+WorkingDirectory=/etc/twillom
+Environment=HOME=/var/lib/twillom
+EnvironmentFile=/etc/twillom/credentials
+StateDirectory=twillom
+StateDirectoryMode=0700
+UMask=0077
+ExecStartPre=/usr/bin/mkdir -p /var/lib/twillom/workspaces
+ExecStartPre=/usr/local/bin/factory doctor
+ExecStart=/usr/local/bin/factory run
+KillMode=mixed
+TimeoutStopSec=150
+Restart=on-failure
+RestartSec=30
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
