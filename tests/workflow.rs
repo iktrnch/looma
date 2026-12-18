@@ -56,6 +56,7 @@ struct Scenario {
     request_change: bool,
     lose_reply: Option<&'static str>,
     invalid_review: bool,
+    developer_has_questions: bool,
     post_review_outage: bool,
     deny_pr: bool,
     close_during_rework: bool,
@@ -259,7 +260,7 @@ impl Runner for External {
                 .unwrap();
                 Ok(Run {
                     session: Some(SESSION.into()),
-                    output: json!({"status":"candidate","summary":"updated index PRIVATE_KEY_FOR_TEST","tests":"cargo test passed","decisions":[],"limitations":[],"addressed":addressed,"disputed":[]}),
+                    output: json!({"status":"candidate","summary":"updated index PRIVATE_KEY_FOR_TEST","tests":"cargo test passed","human_questions":if s.developer_has_questions {vec!["Which tenant?"]} else {vec![]},"limitations":[],"addressed":addressed,"disputed":[]}),
                 })
             }
             Role::Reviewer => {
@@ -334,6 +335,7 @@ impl Fixture {
             request_change: false,
             lose_reply: None,
             invalid_review: false,
+            developer_has_questions: false,
             post_review_outage: false,
             deny_pr: false,
             close_during_rework: false,
@@ -906,4 +908,28 @@ async fn early_merge(native_done: bool) {
     assert_eq!(j.phase, Phase::Merged);
     assert!(j.reason.is_some());
     assert_eq!(f.scenario().creates, 1);
+}
+
+#[tokio::test]
+async fn invalid_developer_output_retains_the_session_for_requeue() {
+    let f = Fixture::new().await;
+    let engine = f.start().await;
+    f.scenario().developer_has_questions = true;
+    let blocked = f.until(&engine, Phase::Blocked).await;
+    assert_eq!(
+        blocked.session.as_ref().map(|(_, id)| id.as_str()),
+        Some(SESSION)
+    );
+    assert!(blocked.work.path.join("change").is_file());
+    assert_eq!(f.scenario().creates, 0);
+
+    drop(engine);
+    let engine = f.start().await;
+    {
+        let mut scenario = f.scenario();
+        scenario.issue.state = state("Todo");
+        scenario.developer_has_questions = false;
+    }
+    f.until(&engine, Phase::ReadyForHuman).await;
+    assert_eq!(f.scenario().developers.len(), 2);
 }

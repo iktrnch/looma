@@ -29,7 +29,7 @@ For the optional rate-limit fixture with the Codex developer role, copy the foll
 #!/bin/sh
 case "$*" in
   --version) echo "test rate limit fixture" ;;
-  *--help*) echo "SESSION_ID --sandbox --ephemeral --json --output-schema --skip-git-repo-check --ignore-user-config --ignore-rules --model" ;;
+  *--help*) echo "SESSION_ID --all --cd --dangerously-bypass-approvals-and-sandbox --ephemeral --json --output-schema --skip-git-repo-check --ignore-user-config --ignore-rules --model" ;;
   *) cat >/dev/null
      echo '{"type":"turn.failed","error":{"message":"rate limit","retry_after":15}}'
      exit 1 ;;
@@ -45,6 +45,6 @@ Record failures as well as passes. If the first review misses the controlled omi
 | 1–3 and 12 | One package and foreground daemon. Typed contracts, SQLx migrations, job generations, attempts, reviews with findings, publications and process locks. See `tests/recovery.rs`, `tests/supervision.rs` and `tests/workflow.rs` |
 | 4–6 | TOML allowlist and limits, team-specific state lookup, queue ordering, dependency evidence, leases, retry and operator controls. See `tests/config.rs`, `tests/scheduler.rs`, `tests/recovery.rs` and daemon cases in `tests/workflow.rs` |
 | 7–8 | Schema validation, session isolation, timeouts, telemetry, read-back and idempotent handoffs. See `src/agents/tests.rs`, `tests/gate.rs`, `src/linear/tests.rs` and `tests/workflow.rs` |
-| 9–11 | Isolated repositories and snapshots, safe push, strict PR and CI observations, human-only merge and secret separation. See `src/workspace/tests.rs`, `src/github/tests.rs`, `src/agents/tests.rs` and `tests/workflow.rs` |
+| 9–11 | Isolated repositories and snapshots, safe push, strict PR and CI observations, human-only merge and explicit credential forwarding. The operator supplies any host isolation. See `src/workspace/tests.rs`, `src/github/tests.rs`, `src/agents/tests.rs` and `tests/workflow.rs` |
 | 13–15 | JSON logs, CLI, example service, CI, local tests and this opt-in procedure. Host policy, remote permissions, billing and notification delivery require operator validation |
 | 16–17 | Single-node defaults. No deferred web, fleet, planning or multi-tracker features |

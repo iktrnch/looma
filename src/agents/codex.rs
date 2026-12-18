@@ -1,13 +1,15 @@
 use super::stream::{Stream, failure, invalid};
 use crate::domain::{Fault, Request, Result, Role};
 use serde_json::Value;
+use std::path::Path;
 use tokio::process::Command;
 
 pub(super) const FLAGS: &[&str] = &[
-    "--sandbox",
+    "--dangerously-bypass-approvals-and-sandbox",
     "--ephemeral",
     "--json",
     "--output-schema",
+    "--cd",
     "--skip-git-repo-check",
     "--ignore-user-config",
     "--ignore-rules",
@@ -21,42 +23,55 @@ pub(super) const CHATGPT_CONFIG: &[&str] = &[
     "forced_login_method=\"chatgpt\"",
 ];
 
-pub(super) fn configure(cmd: &mut Command, r: &Request, key: Option<String>) {
+pub(super) fn configure(cmd: &mut Command, r: &Request, schema: &Path, key: Option<String>) {
     cmd.args([
         "exec",
         "--json",
         "--ignore-user-config",
         "--ignore-rules",
+        "--dangerously-bypass-approvals-and-sandbox",
         "-c",
         "shell_environment_policy.ignore_default_excludes=false",
         "--output-schema",
-        "/schema.json",
-        "--sandbox",
-    ]);
+    ])
+    .arg(schema);
     if let Some(key) = key {
         cmd.env("CODEX_API_KEY", key);
     } else {
         cmd.args(CHATGPT_CONFIG)
             .args(["-c", "model_provider=\"openai\""]);
-        if r.role == Role::Developer {
-            cmd.args(["-c", "sqlite_home=\"/home/.codex\""]);
-        }
     }
-    match r.role {
-        Role::Developer => {
-            cmd.arg("workspace-write");
-        }
-        Role::Reviewer => {
-            cmd.args(["read-only", "--ephemeral", "--skip-git-repo-check"]);
-        }
+    if r.role == Role::Reviewer {
+        cmd.args(["--ephemeral", "--skip-git-repo-check"]);
     }
     if let Some(model) = &r.agent.model {
         cmd.arg("--model").arg(model);
     }
     if let Some(id) = &r.resume {
-        cmd.arg("resume").arg(id);
+        // Sessions created under the old launcher can still refer to /work.
+        cmd.arg("--cd")
+            .arg(&r.workspace)
+            .args(["resume", "--all"])
+            .arg(id);
     }
     cmd.arg("-");
+}
+
+pub(super) fn exit_failure(r: &Request, stderr: &str, code: Option<i32>) -> Fault {
+    if code == Some(2)
+        && stderr.lines().any(|line| {
+            [
+                "error: a value is required",
+                "error: unexpected argument",
+                "error: invalid value",
+            ]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        })
+    {
+        return Fault::Block("Codex rejected Twillom's launch arguments (exit code 2)".into());
+    }
+    failure(r, stderr, None)
 }
 
 pub(super) fn event(stream: &mut Stream, r: &Request, kind: &str, e: &Value) -> Result<()> {

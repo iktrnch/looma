@@ -16,7 +16,9 @@ pub struct Development {
     pub summary: String,
     pub tests: String,
     pub limitations: Vec<String>,
-    pub decisions: Vec<String>,
+    // Older stored developer results called these "decisions".
+    #[serde(alias = "decisions")]
+    pub human_questions: Vec<String>,
     pub addressed: Vec<String>,
     pub disputed: Vec<String>,
 }
@@ -63,9 +65,26 @@ pub fn schema(role: Role) -> Value {
     let list = json!({"type":"array","items":string});
     let object = |props: Value| json!({"type":"object","additionalProperties":false,"required":props.as_object().unwrap().keys().collect::<Vec<_>>(),"properties":props});
     match role {
-        Role::Developer => object(
-            json!({"status":{"type":"string","enum":["candidate","needs_input","failed"]},"summary":string,"tests":string,"limitations":list,"decisions":list,"addressed":list,"disputed":list}),
-        ),
+        Role::Developer => object(json!({
+            "status": {
+                "type": "string",
+                "enum": ["candidate", "needs_input", "failed"],
+                "description": "Use needs_input if development needs an answer from a human."
+            },
+            "summary": {
+                "type": "string",
+                "description": "Summarize the result, including useful implementation choices already made."
+            },
+            "tests": string,
+            "limitations": list,
+            "human_questions": {
+                "type": "array",
+                "items": string,
+                "description": "Only unanswered questions that require a human response before work can proceed. For candidate, return an empty array."
+            },
+            "addressed": list,
+            "disputed": list
+        })),
         Role::Reviewer => {
             let finding = object(
                 json!({"severity":{"type":"string","enum":["high","medium","advisory"]},"title":string,"path":string,"line_start":{"type":"integer"},"line_end":{"type":"integer"},"evidence":string,"impact":string,"requested_change":string}),
@@ -86,11 +105,25 @@ fn decode<T: serde::de::DeserializeOwned>(v: Value) -> Result<T> {
     serde_json::from_value(v).map_err(|_| invalid())
 }
 pub fn development(v: Value) -> Result<Development> {
-    let d: Development = decode(v)?;
-    if d.summary.trim().is_empty()
-        || d.status == Status::Candidate && (d.tests.trim().is_empty() || !d.decisions.is_empty())
-    {
-        return Err(invalid());
+    let d: Development = decode(v).map_err(|_| {
+        Fault::Block("developer response did not match the structured output contract".into())
+    })?;
+    if d.summary.trim().is_empty() {
+        return Err(Fault::Block(
+            "developer response has an empty summary".into(),
+        ));
+    }
+    if d.status == Status::Candidate {
+        if !d.human_questions.is_empty() {
+            return Err(Fault::Block(
+                "developer marked the response as candidate with unanswered human_questions".into(),
+            ));
+        }
+        if d.tests.trim().is_empty() {
+            return Err(Fault::Block(
+                "developer candidate is missing the tests report".into(),
+            ));
+        }
     }
     Ok(d)
 }

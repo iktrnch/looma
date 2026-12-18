@@ -46,6 +46,3 @@ pub fn protect(cmd: &mut tokio::process::Command) -> Result<()> {
     }
     Ok(())
 }
-pub fn child_fd() -> Option<i32> {
-    CHILDREN.get().map(AsRawFd::as_raw_fd)
-}

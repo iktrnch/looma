@@ -313,13 +313,8 @@ impl Config {
                         absolute(dir)
                             && !dir.starts_with(&s.workspace_root)
                             && !s.workspace_root.starts_with(dir)
-                            && !s.database.starts_with(dir)
-                            && ![
-                                "/usr", "/etc", "/proc", "/sys", "/dev", "/bin", "/lib", "/lib64"
-                            ]
-                            .iter()
-                            .any(|base| dir.starts_with(base)),
-                        "Codex auth requires a separate private directory outside workspaces and system mounts"
+                            && !s.database.starts_with(dir),
+                        "Codex auth requires a separate private directory outside workspaces and database state"
                     );
                 }
                 _ => bail!("select api_key_env or, for Codex, codex_auth_dir"),
@@ -399,15 +394,6 @@ impl Config {
             root.display()
         );
         let db = &cfg.service.database;
-        for p in [db, root] {
-            ensure!(
-                !["/usr", "/etc", "/proc", "/sys", "/dev"]
-                    .iter()
-                    .any(|base| p.starts_with(base)),
-                "private state path {} is under a sandbox runtime path",
-                p.display()
-            );
-        }
         let db_dir = db
             .parent()
             .context("service.database has no parent directory")?;

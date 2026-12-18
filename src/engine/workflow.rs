@@ -329,7 +329,7 @@ impl Engine {
             return Err(block(format!(
                 "{} {}",
                 dev.summary,
-                dev.decisions.join(", ")
+                dev.human_questions.join(", ")
             )));
         }
         if let Some(e) = &mut j.evidence {

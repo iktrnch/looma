@@ -19,3 +19,35 @@ fn exact_binding() {
     assert!(review(v, &h, &b).is_err());
     assert!(review(json!({}), &h, &b).is_err());
 }
+
+#[test]
+fn developer_contract_distinguishes_implementation_choices_from_human_questions() {
+    use twillom::domain::Role;
+
+    let schema = schema(Role::Developer);
+    assert!(schema["properties"]["human_questions"]["description"].is_string());
+    assert!(schema["properties"].get("decisions").is_none());
+    let mut value = json!({
+        "status": "candidate",
+        "summary": "Reused the existing compiler and kept relationship editing out of scope.",
+        "tests": "Studio component tests passed.",
+        "limitations": [],
+        "human_questions": [],
+        "addressed": [],
+        "disputed": []
+    });
+    assert!(development(value.clone()).is_ok());
+
+    let mut legacy = value.clone();
+    let fields = legacy.as_object_mut().unwrap();
+    fields.remove("human_questions");
+    fields.insert("decisions".into(), json!([]));
+    assert!(development(legacy).is_ok());
+
+    value["human_questions"] = json!(["Which tenant may edit the relationships?"]);
+    let error = development(value.clone()).unwrap_err().to_string();
+    assert!(error.contains("human_questions"));
+    assert!(!error.contains("Which tenant"));
+    value["status"] = json!("needs_input");
+    assert!(development(value).is_ok());
+}

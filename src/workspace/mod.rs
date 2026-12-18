@@ -1,5 +1,5 @@
-//! Isolated, independent Git repositories. Only the control plane can write
-//! .git. The developer sandbox mounts that directory read-only.
+//! Separate Git repositories. The control plane validates Git metadata before
+//! writing or publishing. Agent processes run with the service user's permissions.
 use crate::{
     domain::{Candidate, Fault, Repo, Result, Work},
     guard,

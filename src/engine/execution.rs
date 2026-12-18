@@ -182,6 +182,14 @@ impl Engine {
         if cancel.is_cancelled() {
             result = Err(Fault::Cancelled)
         }
+        // A valid CLI session remains useful when only the result failed
+        // validation. Keep it so a human requeue can resume the same work.
+        let session = result.as_ref().ok().and_then(|run| run.session.clone());
+        if role == Role::Developer
+            && let Some(id) = &session
+        {
+            j.session = Some((agent.provider, id.clone()));
+        }
         let result = result.and_then(|mut run| {
             self.redact(&mut run.output);
             if let Some(c) = candidate {
@@ -208,7 +216,7 @@ impl Engine {
             .finish(
                 j,
                 &id,
-                result.as_ref().ok().and_then(|run| run.session.as_deref()),
+                session.as_deref(),
                 result.as_ref().err().map(ToString::to_string).as_deref(),
             )
             .await?;

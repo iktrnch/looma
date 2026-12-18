@@ -257,7 +257,7 @@ The runner MUST report normalized events: started, activity, usage (optional), s
 
 A developer session is keyed to job generation and provider. Resume it only when the provider supports it, the workspace matches, and the handle is valid. If resume fails, reconstruct context from the issue, prior Linear review comments and the existing branch. Do not discard accepted changes or reset the branch on ordinary rework.
 
-Each AI review round MUST open a fresh session scoped to immutable base and head commits. Reviewer receives the full issue, acceptance criteria, relevant repository rules, current diff, and previous finding IDs/resolutions if applicable. It may run read-only analysis in a separate checkout or isolated snapshot. It MUST NOT write to the developer worktree, push, modify the PR, or resolve its own findings. If reviewer needs scratch space for analysis, discard it.
+Each AI review round MUST open a fresh session scoped to immutable base and head commits. Reviewer receives the full issue, acceptance criteria, relevant repository rules, current diff, and previous finding IDs/resolutions if applicable. It performs read-only analysis in a separate checkout or snapshot by role policy. The deployment must supply OS isolation if it needs to enforce restrictions on writes outside that snapshot. It MUST NOT write to the developer worktree, push, modify the PR, or resolve its own findings. If reviewer needs scratch space for analysis, discard it.
 
 ### 7.4 Typed outputs
 
@@ -348,10 +348,10 @@ Only a human or human-controlled GitHub mechanism may merge. Configure branch pr
 
 ## 11. Security and trust boundaries
 
-MVP runs on a dedicated operator-controlled Linux host, dedicated OS user, and an explicit allowlist of repositories. Isolation of Git worktrees is not a security sandbox. The operator must select a documented execution sandbox/container policy, especially before allowing external contributors or repository-controlled scripts. Treat issue text, comments, code, PR descriptions and tool output as untrusted data.
+MVP runs on a dedicated operator-controlled Linux host, dedicated OS user, and an explicit allowlist of repositories. Agent CLIs run directly with the permissions of the service user. Separate Git worktrees and session directories do not enforce host isolation. Use a container or another isolation boundary for untrusted repositories, contributors or scripts. Treat issue text, comments, code, PR descriptions and tool output as untrusted data.
 
 - The control plane owns Linear/GitHub write capabilities; runners get only issue/feedback input plus necessary workspace access, not blanket tracker or organization credentials.
-- Developer may edit its workspace and run authorized builds/tests. Reviewer is read-only with disposable scratch. Neither may access host production credentials or other jobs' workspaces.
+- The developer may edit its checkout and run authorized builds/tests. Reviewer instructions require read-only analysis with disposable scratch. Any OS enforcement of access to host credentials, Git metadata and other checkouts belongs to the deployment isolation boundary.
 - Prefer an operator-controlled account or authorized API service identity for unattended execution. Individual developer subscriptions remain individually controlled; do not share accounts, forward bearer tokens between users or automate identity rotation to bypass quotas.
 - Do not log prompts/outputs containing secrets unredacted, environment dumps, API keys, auth files, or sensitive CI data. Redact credentials before publication; cap logs and avoid echoing secrets.
 - Resolve repository paths and argument vectors without constructing commands from untrusted strings. Optional shell hooks are trusted configuration, not issue data.
@@ -395,7 +395,7 @@ Unit and integration tests MUST run without live model calls using fake agent/Li
 | Linear | Pagination, scoped issues, comments with idempotency marker, dependency resolution, concurrent human state change |
 | GitHub | Discover/create PR, timeout after side effect, check state transitions, unexpected close, merge observation, no agent merge path |
 | Recovery | Crash before/after external side effect, stale lease and live orphan, pending comment, incomplete agent result, reboot after approval |
-| Security | Secret redaction, no credential forwarding to agents, no protected-branch writes, reviewer workspace restrictions |
+| Security | Secret redaction, no forwarding of control-plane environment credentials, no protected-branch writes by the control plane, separate reviewer checkout |
 
 Real end-to-end acceptance (opt-in test project and expendable repository):
 1. Queue a scoped issue whose acceptance criteria and checks are known.
@@ -462,7 +462,7 @@ An implementation lead (Astra 6.3 High if available in the chosen coding environ
 - Multi-repository changes and dependency DAGs spanning multiple PRs.
 - Dashboard, additional issue trackers, cancellation via messages, richer resource-aware scheduling.
 
-Extensions must preserve baseline isolation, the human merge gate, durable state reconciliation, and Linear's role as the communication/control plane.
+Extensions must preserve workspace and session separation, the human merge gate, durable state reconciliation, and Linear's role as the communication/control plane.
 
 ## 17. Decisions to approve before implementation
 

@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::{NamedTempFile, TempDir};
-use tokio::{process::Command, sync::Mutex};
+use tokio::sync::Mutex;
 
 pub(super) static USE_AUTH: Mutex<()> = Mutex::const_new(());
 const MAX_CACHE_BYTES: u64 = 1024 * 1024;
@@ -108,15 +108,12 @@ impl StagedAuth {
         })
     }
 
-    pub(super) fn mount(&self, cmd: &mut Command) {
-        cmd.args(["--bind"])
-            .arg(self.home.path())
-            .arg("/codex-home");
-        cmd.env("CODEX_HOME", "/codex-home");
+    pub(super) fn home(&self) -> &Path {
+        self.home.path()
     }
 
     /// Preserve a rotated login even if the turn failed after refreshing it.
-    /// The caller runs this after the isolated child has exited.
+    /// The caller runs this after the agent process has exited.
     pub(super) fn finish(&self, output: Option<&mut Value>) -> Result<()> {
         let current = Cache::read(&self.home.path().join("auth.json"))?;
         if let Some(output) = output {

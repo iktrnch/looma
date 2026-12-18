@@ -113,7 +113,7 @@ async fn main() -> anyhow::Result<()> {
                 result => result?,
             };
             if matches!(args.command, Command::Doctor) {
-                println!("Configuration, sandbox, Git and API checks passed");
+                println!("Configuration, agent, Git and API checks passed");
                 return Ok(());
             }
             store.recover().await?;

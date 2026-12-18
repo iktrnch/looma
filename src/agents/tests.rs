@@ -41,10 +41,7 @@ fn fixture(root: &TempDir, provider: Provider, role: Role, script: &str) -> Requ
 }
 
 #[tokio::test]
-async fn codex_preserves_developer_session_without_exposing_host_or_git_metadata() {
-    if !sandbox_available() {
-        return;
-    }
+async fn codex_uses_host_permissions_and_preserves_developer_session() {
     let root = tempfile::tempdir().unwrap();
     let mut req = fixture(
         &root,
@@ -54,16 +51,20 @@ async fn codex_preserves_developer_session_without_exposing_host_or_git_metadata
             r#"
 test "$1" = exec
 test -n "$CODEX_API_KEY"
-test -z "${{USER:-}}"
-test ! -e /etc/passwd
-test ! -e '{}'
-test -f /schema.json
-! touch .git/unwanted || exit 1
-touch edit
+test -z "${{LINEAR_API_KEY:-}}${{GITHUB_TOKEN:-}}"
+test -r /etc/passwd
+test "$PWD" = '{}/issue'
+test -n "$HOME"
 case "$*" in
-    *"resume {SESSION} -"*) test -f "$HOME/memory";;
-    *workspace-write*) touch "$HOME/memory";;
+    *--dangerously-bypass-approvals-and-sandbox*--output-schema*) ;;
     *) exit 1;;
+esac
+while [ "$1" != --output-schema ]; do shift; done
+test -f "$2"
+touch .git/permission-test edit
+case "$*" in
+    *"resume --all {SESSION} -"*) test -f "$CODEX_HOME/memory";;
+    *) touch "$CODEX_HOME/memory";;
 esac
 cat <<'END'
 {CODEX}
@@ -78,36 +79,9 @@ END
     let script = std::fs::read_to_string(root.path().join("fake")).unwrap();
     req = fixture(&root, Provider::Codex, Role::Developer, &script);
     assert!(req.workspace.join("edit").exists());
-    assert!(!req.workspace.join(".git/unwanted").exists());
+    assert!(req.workspace.join(".git/permission-test").exists());
     req.resume = run.session;
     Cli.execute(req).await.unwrap();
-}
-
-// Some CI runners forbid user namespaces. Keep protocol and supervisor tests
-// runnable there too. Production never bypasses the sandbox.
-fn sandbox_available() -> bool {
-    let ok = std::process::Command::new(BWRAP)
-        .args([
-            "--unshare-all",
-            "--share-net",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--symlink",
-            "usr/lib",
-            "lib",
-            "--symlink",
-            "usr/lib64",
-            "lib64",
-            "--",
-            "/usr/bin/true",
-        ])
-        .status()
-        .is_ok_and(|status| status.success());
-    if !ok {
-        eprintln!("bubblewrap unavailable; skipping namespace integration");
-    }
-    ok
 }
 
 fn direct(r: &Request) -> Command {
@@ -123,10 +97,7 @@ fn direct(r: &Request) -> Command {
 }
 
 #[tokio::test]
-async fn claude_review_cannot_write_or_reuse_context() {
-    if !sandbox_available() {
-        return;
-    }
+async fn claude_review_starts_fresh_with_read_only_tools() {
     let root = tempfile::tempdir().unwrap();
     for _ in 0..2 {
         let request = fixture(
@@ -137,9 +108,8 @@ async fn claude_review_cannot_write_or_reuse_context() {
 test "$1" = "-p"
 test -n "$ANTHROPIC_API_KEY"
 test -z "${CODEX_API_KEY:-}"
-test ! -e "$HOME/history"
-touch "$HOME/history"
-! touch changed || exit 1
+test ! -e "$CLAUDE_CONFIG_DIR/history"
+touch "$CLAUDE_CONFIG_DIR/history"
 case "$*" in
     *Bash*|*Edit*|*resume*) exit 1;;
     *--bare*--json-schema*--no-session-persistence*) ;;
@@ -317,7 +287,7 @@ fn alternate_roles_use_correct_session_and_permission_arguments() {
             fs::create_dir(root.path().join("issue.claude-home")).unwrap();
             req.resume = Some(SESSION.into());
         }
-        let cmd = launch(&req, &schema, None).unwrap();
+        let cmd = launch(&req, root.path(), None).unwrap();
         let args: Vec<_> = cmd
             .as_std()
             .get_args()
@@ -338,8 +308,10 @@ fn alternate_roles_use_correct_session_and_permission_arguments() {
             Provider::Codex => {
                 assert!(
                     args.windows(2)
-                        .any(|pair| pair == ["--sandbox", "read-only"])
+                        .any(|pair| pair == ["--output-schema", schema.to_str().unwrap()])
                 );
+                assert!(args.contains(&"--dangerously-bypass-approvals-and-sandbox"));
+                assert!(!args.contains(&"--sandbox"));
                 assert!(args.contains(&"--ephemeral") && !args.contains(&"resume"));
                 assert_eq!(args.last(), Some(&"-"));
             }
@@ -380,9 +352,6 @@ fn subscription_dir(root: &Path) -> std::path::PathBuf {
 
 #[tokio::test]
 async fn codex_subscription_refreshes_login_and_keeps_review_context_separate() {
-    if !sandbox_available() {
-        return;
-    }
     let root = tempfile::tempdir().unwrap();
     let auth = subscription_dir(root.path());
     let mut developer = fixture(
@@ -392,9 +361,8 @@ async fn codex_subscription_refreshes_login_and_keeps_review_context_separate() 
         &format!(
             r#"
 test -z "${{CODEX_API_KEY:-}}${{OPENAI_API_KEY:-}}"
-test "$CODEX_HOME" = /codex-home
+test "$CODEX_HOME" != "{}"
 case "$*" in *'forced_login_method="chatgpt"'*) ;; *) exit 1 ;; esac
-test ! -e '{}'
 test -f "$CODEX_HOME/auth.json"
 grep -q fixture-access-token "$CODEX_HOME/auth.json"
 printf developer-log >"$CODEX_HOME/sessions/developer"
@@ -447,10 +415,36 @@ END
         ),
     );
     review.agent.api_key_env = None;
-    review.agent.codex_auth_dir = Some(auth);
+    review.agent.codex_auth_dir = Some(auth.clone());
     let run = Cli.execute(review).await.unwrap();
     assert_eq!(run.output["summary"], "[REDACTED]");
     assert!(run.session.is_none());
+
+    let mut resumed = fixture(
+        &root,
+        Provider::Codex,
+        Role::Developer,
+        &format!(
+            r#"
+case "$*" in
+    *"resume --all {SESSION} -"*) ;;
+    *) exit 1;;
+esac
+test -f "$CODEX_HOME/sessions/developer"
+grep -q fixture-new-token "$CODEX_HOME/auth.json"
+cat <<'END'
+{CODEX}
+END
+"#
+        ),
+    );
+    resumed.agent.api_key_env = None;
+    resumed.agent.codex_auth_dir = Some(auth);
+    resumed.resume = Some(SESSION.into());
+    assert_eq!(
+        Cli.execute(resumed).await.unwrap().session.as_deref(),
+        Some(SESSION)
+    );
 }
 
 #[test]
@@ -490,18 +484,74 @@ case "$*" in
                      grep -q fixture-access-token "$CODEX_HOME/auth.json"
                      printf '%s\n' 'Logged in using ChatGPT' ;;
     --version) printf '%s\n' 'codex fixture' ;;
-    *--help) printf '%s\n' 'SESSION_ID --sandbox --ephemeral --json --output-schema --skip-git-repo-check --ignore-user-config --ignore-rules --model' ;;
+    *--help) printf '%s\n' 'SESSION_ID --all --cd --dangerously-bypass-approvals-and-sandbox --ephemeral --json --output-schema --skip-git-repo-check --ignore-user-config --ignore-rules --model' ;;
     *) exit 1 ;;
 esac
 "#,
     );
     request.agent.api_key_env = None;
     request.agent.codex_auth_dir = Some(auth.clone());
-    if sandbox_available() {
-        Cli.doctor(&request.agent).await.unwrap();
-    }
+    Cli.doctor(&request.agent).await.unwrap();
     fs::remove_file(auth.join("auth.json")).unwrap();
     assert!(
         matches!(Cli.doctor(&request.agent).await, Err(Fault::Block(reason)) if reason.contains("Codex needs a private ChatGPT login"))
     );
+}
+
+#[test]
+fn codex_subscription_runs_both_roles_with_host_permissions() {
+    let root = tempfile::tempdir().unwrap();
+    for role in [Role::Developer, Role::Reviewer] {
+        let request = fixture(&root, Provider::Codex, role, "");
+        let mut cmd = Command::new("/agent");
+        let schema = root.path().join("schema.json");
+        codex::configure(&mut cmd, &request, &schema, None);
+        let arguments: Vec<_> = cmd.as_std().get_args().collect();
+        assert!(arguments.contains(&"--dangerously-bypass-approvals-and-sandbox".as_ref()));
+        assert!(!arguments.contains(&"--sandbox".as_ref()));
+        assert_eq!(
+            arguments.contains(&"--ephemeral".as_ref()),
+            role == Role::Reviewer
+        );
+    }
+}
+
+#[tokio::test]
+async fn codex_argument_errors_report_the_failure_without_echoing_stderr() {
+    let root = tempfile::tempdir().unwrap();
+    let request = fixture(
+        &root,
+        Provider::Codex,
+        Role::Developer,
+        r#"
+echo "error: invalid value 'sensitive-example' for '--model'" >&2
+exit 2
+"#,
+    );
+    let result = supervise(&request, direct(&request)).await;
+    assert!(
+        matches!(result, Err(Fault::Block(ref message)) if message.contains("rejected Twillom's launch arguments") && !message.contains("sensitive-example")),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn successful_agent_cannot_leave_background_jobs_in_its_process_group() {
+    let root = tempfile::tempdir().unwrap();
+    let request = fixture(
+        &root,
+        Provider::Codex,
+        Role::Developer,
+        &format!(
+            r#"
+(sleep 0.25; touch background-leaked) </dev/null >/dev/null 2>&1 &
+cat <<'END'
+{CODEX}
+END
+"#
+        ),
+    );
+    Cli.execute(request).await.unwrap();
+    sleep(Duration::from_millis(400)).await;
+    assert!(!root.path().join("issue/background-leaked").exists());
 }
