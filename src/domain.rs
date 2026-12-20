@@ -48,7 +48,6 @@ pub struct Issue {
     pub delegate: Option<String>,
     pub assignee: Option<String>,
     pub blockers: Vec<Blocker>,
-    pub updated: String,
     pub created: String,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -64,16 +63,11 @@ pub struct Comment {
 }
 #[async_trait]
 pub trait Tracker: Send + Sync {
-    fn actor_id(&self) -> Option<&str> {
-        None
-    }
-    async fn reply(&self, _: &str, _: &str, _: &str) -> Result<Option<Comment>> {
-        Ok(None)
-    }
+    fn actor_id(&self) -> &str;
+    async fn reply(&self, issue: &str, parent: &str, author: &str) -> Result<Option<Comment>>;
     async fn states(&self, team: &str) -> Result<Vec<(String, String)>>; // (name,id)
     async fn issues(&self, repo: &Repo, todo: &str) -> Result<Vec<Issue>>;
     async fn issue(&self, id: &str) -> Result<Option<Issue>>;
-    async fn comments(&self, id: &str) -> Result<Vec<Comment>>;
     async fn comment(&self, id: &str, marker: &str, body: &str) -> Result<String>; // dedupe own, marker included in body
     async fn transition(&self, id: &str, expected: &str, target: &str) -> Result<()>;
 }
@@ -104,11 +98,6 @@ pub trait Forge: Send + Sync {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Provider {
-    Codex,
-}
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Role {
     Developer,
     Reviewer,
@@ -136,14 +125,10 @@ pub struct Request {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Run {
     pub session: Option<String>,
-    pub output: serde_json::Value,
+    pub output: String,
 }
 #[async_trait]
 pub trait Runner: Send + Sync {
-    async fn cancel_attempt(&self, _: &str, _: &str) -> Result<()> {
-        Ok(())
-    }
-    async fn doctor(&self, agent: &Agent) -> Result<()>;
     async fn execute(&self, request: Request) -> Result<Run>;
 }
 

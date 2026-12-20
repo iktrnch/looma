@@ -39,46 +39,7 @@ impl Git {
         }
     }
 
-    pub async fn prepare(&self, repo: &Repo, work: &Work) -> Result<()> {
-        #[cfg(test)]
-        if !self.isolated() {
-            return self.prepare_fixture(repo, work).await;
-        }
-        self.update_guest_base(repo, work).await.map(|_| ())
-    }
-
-    pub async fn candidate(&self, repo: &Repo, work: &Work, commit: bool) -> Result<Candidate> {
-        #[cfg(test)]
-        if !self.isolated() {
-            return self.candidate_fixture(repo, work, commit).await;
-        }
-        self.candidate_guest(repo, work, commit).await
-    }
-
-    pub async fn accept_remote(&self, repo: &Repo, work: &Work, head: &str) -> Result<()> {
-        #[cfg(test)]
-        if !self.isolated() {
-            return self.accept_remote_fixture(repo, work, head).await;
-        }
-        self.accept_guest_remote(repo, work, head).await
-    }
-
-    pub async fn push(&self, repo: &Repo, work: &Work, head: &str) -> Result<()> {
-        #[cfg(test)]
-        if !self.isolated() {
-            return self.push_fixture(repo, work, head).await;
-        }
-        self.push_guest(repo, work, head).await
-    }
-
-    pub async fn cleanup(&self, _repo: &Repo, work: &Work) -> Result<()> {
-        #[cfg(test)]
-        if !self.isolated() {
-            return self.cleanup_fixture(_repo, work).await;
-        }
-        self.cleanup_guest(work).await
-    }
-
+    #[cfg(test)]
     pub fn isolated(&self) -> bool {
         self.guest.is_some()
     }
@@ -95,18 +56,9 @@ impl Git {
         let Some(guest) = &self.guest else {
             return Ok(());
         };
-        let name = self.worker_name(w, deployment)?;
-        if let Some(id) = &w.sandbox {
-            ensure(
-                guest
-                    .sandbox
-                    .inspect(id)
-                    .await?
-                    .is_some_and(|info| info.display_name.as_deref() == Some(&name)),
-                "recorded issue sandbox unavailable or mismatched; retained execution state",
-            )?;
-            guest.sandbox.start(id).await?;
-        } else {
+        if w.sandbox.is_none() {
+            let name = self.worker_name(w, deployment)?;
+            self.trusted_git_dir(w).await?;
             w.sandbox = Some(
                 guest
                     .sandbox
@@ -114,26 +66,10 @@ impl Git {
                     .await?,
             );
         }
-        Ok(())
-    }
-
-    pub async fn reconcile_worker(&self, w: &mut Work, deployment: &str) -> Result<bool> {
-        let Some(guest) = &self.guest else {
-            return Ok(false);
-        };
-        let name = self.worker_name(w, deployment)?;
         if let Some(id) = &w.sandbox {
-            if let Some(info) = guest.sandbox.inspect(id).await? {
-                ensure(
-                    info.display_name.as_deref() == Some(&name),
-                    "recorded sandbox identity mismatch",
-                )?;
-            }
-        } else if let Some(info) = guest.sandbox.named(&name).await? {
-            w.sandbox = Some(info.id);
-            return Ok(true);
+            guest.sandbox.start(id).await?;
         }
-        Ok(false)
+        Ok(())
     }
 
     pub async fn stop(&self, w: &Work) -> Result<()> {
@@ -143,29 +79,21 @@ impl Git {
         Ok(())
     }
 
-    pub async fn guidance(&self, w: &Work, dir: &Path) -> Result<String> {
-        if self.guest.is_some() {
-            return self
-                .shell(
-                    w,
-                    Some(CHECKOUT),
-                    "if [ -f AGENTS.md ] && [ ! -L AGENTS.md ]; then head -c 65536 AGENTS.md; fi",
-                    &[],
-                )
-                .await;
+    pub async fn prepare(&self, repo: &Repo, work: &Work) -> Result<()> {
+        #[cfg(test)]
+        if !self.isolated() {
+            return self.prepare_fixture(repo, work).await;
         }
-        let path = dir.join("AGENTS.md");
-        if path.is_symlink() {
-            return Err(block("symlinked repository guidance"));
-        }
-        if !path.exists() {
-            return Ok(String::new());
-        }
-        ensure(
-            path.metadata().map_err(io_fault)?.len() <= 65536,
-            "repository guidance exceeds 64 KiB",
-        )?;
-        fs::read_to_string(path).map_err(io_fault)
+        self.update_guest_base(repo, work).await?;
+        Ok(())
+    }
+
+    fn worker<'a>(&'a self, work: &'a Work) -> Result<(&'a Sandbox, &'a str)> {
+        self.guest
+            .as_ref()
+            .zip(work.sandbox.as_deref())
+            .map(|(guest, id)| (&guest.sandbox, id))
+            .ok_or_else(|| block("issue sandbox has not been recorded"))
     }
 
     async fn shell(
@@ -175,20 +103,13 @@ impl Git {
         script: &str,
         args: &[&str],
     ) -> Result<String> {
-        let guest = self
-            .guest
-            .as_ref()
-            .ok_or_else(|| block("worker runtime unavailable"))?;
-        let id = work
-            .sandbox
-            .as_deref()
-            .ok_or_else(|| block("issue sandbox has not been recorded"))?;
+        let (sandbox, id) = self.worker(work)?;
         let cmd = ["sh", "-eu", "-c", script, "looma"]
             .into_iter()
             .chain(args.iter().copied())
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        let result = guest.sandbox.exec(id, &cmd, cwd).await?;
+        let result = sandbox.exec(id, &cmd, cwd).await?;
         if result.exit_code != 0 {
             return Err(block(&format!(
                 "worker Git operation failed (exit {})",
@@ -198,9 +119,8 @@ impl Git {
         String::from_utf8(result.stdout).map_err(|_| block("worker Git output is not UTF-8"))
     }
 
-    async fn trusted_git_dir(&self, r: &Repo, w: &Work) -> Result<()> {
+    async fn trusted_git_dir(&self, w: &Work) -> Result<()> {
         self.location(w)?;
-        self.validate_repo(r).await?;
         if !w.path.try_exists().map_err(io_fault)? {
             let staged = tempfile::tempdir_in(&self.root).map_err(io_fault)?;
             self.git(staged.path(), &["init", "--bare", "--template="])
@@ -209,14 +129,13 @@ impl Git {
         }
         canonical_dir(&w.path)?;
         ensure(
-            !w.path.join(".git").try_exists().map_err(io_fault)?,
-            "native worktree requires operator migration",
-        )?;
-        Ok(())
+            w.path.join("objects").is_dir() && !w.path.join(".git").exists(),
+            "expected a controller-owned bare repository",
+        )
     }
 
     async fn update_guest_base(&self, r: &Repo, w: &Work) -> Result<String> {
-        self.trusted_git_dir(r, w).await?;
+        self.trusted_git_dir(w).await?;
         let refspec = format!("+refs/heads/{}:{BASE_REF}", r.base_branch);
         self.git(
             &w.path,
@@ -261,14 +180,9 @@ impl Git {
                 path.metadata().map_err(io_fault)?.len() <= MAX_PACK as u64,
                 "base bundle exceeds transfer limit",
             )?;
-            let guest = self.guest.as_ref().unwrap();
-            guest
-                .sandbox
-                .upload(
-                    w.sandbox.as_deref().unwrap(),
-                    BUNDLE,
-                    fs::read(path).map_err(io_fault)?,
-                )
+            let (sandbox, id) = self.worker(w)?;
+            sandbox
+                .upload(id, BUNDLE, fs::read(path).map_err(io_fault)?)
                 .await?;
             self.shell(w, None, r#"
                 if [ ! -d "$1/.git" ]; then
@@ -285,12 +199,11 @@ impl Git {
         Ok(base)
     }
 
-    pub(super) async fn candidate_guest(
-        &self,
-        r: &Repo,
-        w: &Work,
-        commit: bool,
-    ) -> Result<Candidate> {
+    pub async fn candidate(&self, r: &Repo, w: &Work, commit: bool) -> Result<Candidate> {
+        #[cfg(test)]
+        if !self.isolated() {
+            return self.candidate_fixture(r, w, commit).await;
+        }
         let base = self.update_guest_base(r, w).await?;
         let mode = if commit { "commit" } else { "verify" };
         let head = self.shell(w, Some(CHECKOUT), r#"
@@ -320,19 +233,14 @@ impl Git {
                 &[&head, &base, CANDIDATE],
             )
             .await?;
-            let bytes = self
-                .guest
-                .as_ref()
-                .unwrap()
-                .sandbox
-                .download(w.sandbox.as_deref().unwrap(), CANDIDATE, MAX_PACK)
-                .await?;
+            let (sandbox, id) = self.worker(w)?;
+            let bytes = sandbox.download(id, CANDIDATE, MAX_PACK).await?;
             let mut pack = tempfile::tempfile_in(&self.root).map_err(io_fault)?;
             pack.write_all(&bytes).map_err(io_fault)?;
             std::io::Seek::rewind(&mut pack).map_err(io_fault)?;
             let mut cmd = self.command();
             cmd.args(["index-pack", "--stdin", "--strict", "--fix-thin"]);
-            self.run_input(cmd, &w.path, "validate candidate pack", Stdio::from(pack))
+            self.checked(cmd, &w.path, "index-pack", Stdio::from(pack))
                 .await?;
             ensure(
                 self.rev(&w.path, &format!("{head}^{{commit}}")).await? == head,
@@ -388,48 +296,74 @@ impl Git {
         })
     }
 
-    pub(super) async fn accept_guest_remote(&self, r: &Repo, w: &Work, head: &str) -> Result<()> {
+    pub async fn accept_remote(&self, r: &Repo, w: &Work, head: &str) -> Result<()> {
+        #[cfg(test)]
+        if !self.isolated() {
+            return self.accept_remote_fixture(r, w, head).await;
+        }
         ensure(
             self.remote(r, &w.branch).await?.as_deref() == Some(head),
             "unexpected remote candidate",
-        )?;
-        fs::write(w.path.join("looma-published"), head).map_err(io_fault)
+        )
     }
 
-    pub(super) async fn push_guest(&self, r: &Repo, w: &Work, head: &str) -> Result<()> {
-        self.trusted_git_dir(r, w).await?;
-        ensure(valid_sha(head), "invalid publication commit")?;
-        let remote = self.remote(r, &w.branch).await?;
-        if remote.as_deref() != Some(head) {
-            let expected = match fs::read_to_string(w.path.join("looma-published")) {
-                Ok(sha) => Some(sha),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(error) => return Err(io_fault(error)),
-            };
-            ensure(
-                remote == expected,
-                "job branch changed or disappeared remotely",
-            )?;
-            self.git(
-                &w.path,
-                &[
-                    "push",
-                    "--no-follow-tags",
-                    "--recurse-submodules=no",
-                    "--",
-                    &r.clone_url,
-                    &format!("{head}:refs/heads/{}", w.branch),
-                ],
-            )
-            .await?;
+    pub async fn push(&self, r: &Repo, w: &Work, head: &str, expected: Option<&str>) -> Result<()> {
+        #[cfg(test)]
+        if !self.isolated() {
+            return self.push_fixture(r, w, head).await;
         }
-        self.accept_guest_remote(r, w, head).await
+        self.trusted_git_dir(w).await?;
+        ensure(
+            w.branch != r.base_branch && valid_sha(head),
+            "unsafe publication refspec",
+        )?;
+        let remote = self.remote(r, &w.branch).await?;
+        if remote.as_deref() == Some(head) {
+            return Ok(());
+        }
+        ensure(
+            remote.as_deref() == expected,
+            "job branch changed or disappeared remotely",
+        )?;
+        if let Some(previous) = expected {
+            self.git(&w.path, &["merge-base", "--is-ancestor", previous, head])
+                .await?;
+        }
+        let branch = format!("refs/heads/{}", w.branch);
+        self.git(
+            &w.path,
+            &[
+                "push",
+                "--no-follow-tags",
+                "--recurse-submodules=no",
+                &format!(
+                    "--force-with-lease={branch}:{}",
+                    expected.unwrap_or_default()
+                ),
+                "--",
+                &r.clone_url,
+                &format!("{head}:{branch}"),
+            ],
+        )
+        .await?;
+        Ok(())
     }
 
-    pub(super) async fn cleanup_guest(&self, w: &Work) -> Result<()> {
-        if let Some(id) = &w.sandbox {
-            self.location(w)?;
-            self.guest.as_ref().unwrap().sandbox.delete(id).await?;
+    pub async fn cleanup(&self, _repo: &Repo, w: &Work, deployment: &str) -> Result<()> {
+        #[cfg(test)]
+        if !self.isolated() {
+            return self.cleanup_fixture(_repo, w).await;
+        }
+        if w.sandbox.is_some() {
+            let expected = self.worker_name(w, deployment)?;
+            let (sandbox, id) = self.worker(w)?;
+            if let Some(info) = sandbox.inspect(id).await? {
+                ensure(
+                    info.display_name.as_deref() == Some(&expected),
+                    "sandbox identity mismatch",
+                )?;
+                sandbox.delete(id).await?;
+            }
             if w.path.try_exists().map_err(io_fault)? {
                 canonical_dir(&w.path)?;
                 ensure(!w.path.join(".git").exists(), "retaining legacy worktree")?;

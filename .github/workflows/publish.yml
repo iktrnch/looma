@@ -1,7 +1,6 @@
 name: Publish controller
 on:
   push:
-    branches: [main]
     tags: ['v*']
   workflow_dispatch:
 permissions:

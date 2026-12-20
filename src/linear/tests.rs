@@ -99,7 +99,7 @@ async fn app_oauth_renews_after_unauthorized_and_reuses_verified_actor() {
     let api = Linear::new_at(format!("{}/graphql", server.uri()), oauth(&server))
         .await
         .unwrap();
-    assert_eq!(api.actor_id(), Some("bot"));
+    assert_eq!(api.actor_id(), "bot");
     assert!(api.issue("i").await.unwrap().is_some());
     assert!(api.issue("i").await.unwrap().is_some());
 }
@@ -385,72 +385,4 @@ async fn doctor_requires_project_team_and_active_scope() {
     Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{"project":{"id":"p","archivedAt":null,"teams":page(json!([{"id":"t"}]))}}}))).mount(&server).await;
     api.project("p", "t").await.unwrap();
     assert!(api.project("p", "wrong").await.is_err());
-}
-
-#[tokio::test]
-async fn workflow_status_setup_checks_for_existing_status_before_creating() {
-    use crate::config::StatusCategory;
-    let server = MockServer::start().await;
-    let api = client(&server);
-    let team = "13782272-d251-4c5b-a4b4-c386d01b6598";
-    let status = MissingStatus {
-        name: "AI Review".into(),
-        category: StatusCategory::Started,
-    };
-    let created = json!({"id":"review-id","name":"AI Review","type":"started","team":{"id":team}});
-
-    Mock::given(method("POST"))
-        .and(body_string_contains("query States"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"data":{"team":{"states":page(json!([]))}}})),
-        )
-        .with_priority(1)
-        .up_to_n_times(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(body_string_contains("query States"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"data":{"team":{"states":page(json!([created.clone()]))}}})),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(header("authorization", "Bearer private-key"))
-        .and(body_string_contains("workflowStateCreate"))
-        .and(body_partial_json(json!({"variables":{"input":{"teamId":team,"name":"AI Review","type":"started","color":"#5E6AD2"}}})))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{"workflowStateCreate":{"success":true,"workflowState":created}}})))
-        .expect(1)
-        .mount(&server).await;
-
-    assert!(api.ensure_workflow_status(team, &status).await.unwrap());
-    assert!(!api.ensure_workflow_status(team, &status).await.unwrap());
-}
-
-#[tokio::test]
-async fn workflow_status_setup_refuses_a_conflicting_name_without_a_mutation() {
-    use crate::config::StatusCategory;
-
-    let server = MockServer::start().await;
-    let api = client(&server);
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "data": {"team": {"states": page(json!([{"name":"Ai Review","id":"state-1"}]))}}
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let status = MissingStatus {
-        name: "AI Review".into(),
-        category: StatusCategory::Started,
-    };
-    assert!(matches!(
-        api.ensure_workflow_status("team", &status).await,
-        Err(Fault::Block(_))
-    ));
-    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }

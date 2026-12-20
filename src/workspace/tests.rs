@@ -46,15 +46,15 @@ fn fixture() -> (TempDir, Git, Repo) {
 }
 
 #[tokio::test]
-async fn separate_generations_retain_edits_and_publish_exact_head() {
+async fn separate_issues_retain_edits_and_publish_exact_head() {
     let (_tmp, g, r) = fixture();
     g.doctor(&r).await.unwrap();
     let remote = Path::new(&r.clone_url);
     let initial = git(remote, &["rev-parse", "main"]);
-    let a = g.work(&r, "1", "../../test", 1);
-    let b = g.work(&r, "2", "../../test", 1);
+    let a = g.work(&r, "1", "../../test");
+    let b = g.work(&r, "2", "../../test");
     assert_ne!(a.path, b.path);
-    assert_ne!(a.branch, g.work(&r, "1", "../../test", 2).branch);
+    assert_ne!(a.branch, b.branch);
     g.prepare(&r, &a).await.unwrap();
     g.prepare(&r, &b).await.unwrap();
     assert!(g.candidate(&r, &a, true).await.is_err());
@@ -62,7 +62,7 @@ async fn separate_generations_retain_edits_and_publish_exact_head() {
     g.prepare(&r, &a).await.unwrap();
     assert!(a.path.join("new").exists());
     assert!(!b.path.join("new").exists());
-    assert!(g.cleanup(&r, &a).await.is_err());
+    assert!(g.cleanup(&r, &a, "test").await.is_err());
     assert!(g.candidate(&r, &a, false).await.is_err());
     let c = g.candidate(&r, &a, true).await.unwrap();
     assert_eq!(c.merge_base, initial);
@@ -73,7 +73,7 @@ async fn separate_generations_retain_edits_and_publish_exact_head() {
     fs::write(snap.path().join("new"), "isolated").unwrap();
     assert_eq!(fs::read_to_string(a.path.join("new")).unwrap(), "work");
     for _ in 0..2 {
-        g.push(&r, &a, &c.head).await.unwrap();
+        g.push(&r, &a, &c.head, None).await.unwrap();
     }
     assert_eq!(git(remote, &["rev-parse", &a.branch]), c.head);
     assert_eq!(git(remote, &["rev-parse", "main"]), initial);
@@ -81,14 +81,14 @@ async fn separate_generations_retain_edits_and_publish_exact_head() {
     assert!(!g.contains(&r, &c.head).await.unwrap());
     git(remote, &["merge", "--ff-only", &a.branch]);
     assert!(g.contains(&r, &c.head).await.unwrap());
-    g.cleanup(&r, &a).await.unwrap();
+    g.cleanup(&r, &a, "test").await.unwrap();
     assert!(!a.path.exists());
 }
 
 #[tokio::test]
 async fn reject_traversal_symlink_and_remote_config_mutation_before_writes() {
     let (tmp, g, r) = fixture();
-    let mut w = g.work(&r, "job", "JOB-1", 1);
+    let mut w = g.work(&r, "job", "JOB-1");
     let original = w.clone();
     w.path = g.root.join("../upstream");
     assert!(g.prepare(&r, &w).await.is_err());
@@ -97,7 +97,7 @@ async fn reject_traversal_symlink_and_remote_config_mutation_before_writes() {
     w = original;
     symlink(&outside, &w.path).unwrap();
     assert!(g.prepare(&r, &w).await.is_err());
-    assert!(g.cleanup(&r, &w).await.is_err());
+    assert!(g.cleanup(&r, &w, "test").await.is_err());
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
     fs::remove_file(&w.path).unwrap();
     g.prepare(&r, &w).await.unwrap();
@@ -113,27 +113,27 @@ async fn reject_traversal_symlink_and_remote_config_mutation_before_writes() {
     );
     assert!(g.candidate(&r, &w, true).await.is_err());
     assert!(g.prepare(&r, &w).await.is_err());
-    assert!(g.cleanup(&r, &w).await.is_err());
+    assert!(g.cleanup(&r, &w, "test").await.is_err());
     assert!(outside.is_dir());
 }
 
 #[tokio::test]
 async fn reject_branch_and_head_changes_and_protected_push() {
     let (_tmp, g, mut r) = fixture();
-    let w = g.work(&r, "job", "JOB-1", 1);
+    let w = g.work(&r, "job", "JOB-1");
     g.prepare(&r, &w).await.unwrap();
     fs::write(w.path.join("foo"), "1").unwrap();
     let c = g.candidate(&r, &w, true).await.unwrap();
-    assert!(g.push(&r, &w, &c.base).await.is_err());
+    assert!(g.push(&r, &w, &c.base, None).await.is_err());
     let mut forged = w.clone();
     forged.branch = "main".into();
-    assert!(g.push(&r, &forged, &c.head).await.is_err());
+    assert!(g.push(&r, &forged, &c.head, None).await.is_err());
     git(&w.path, &["switch", "-c", "wrong"]);
-    assert!(g.push(&r, &w, &c.head).await.is_err());
+    assert!(g.push(&r, &w, &c.head, None).await.is_err());
     assert!(g.prepare(&r, &w).await.is_err());
     assert_eq!(git(Path::new(&r.clone_url), &["rev-parse", "main"]), c.base);
     r.base_branch = w.branch.clone();
-    assert!(g.push(&r, &w, &c.head).await.is_err());
+    assert!(g.push(&r, &w, &c.head, None).await.is_err());
     r.base_branch = "missing".into();
     assert!(g.doctor(&r).await.is_err());
 }
@@ -141,7 +141,7 @@ async fn reject_branch_and_head_changes_and_protected_push() {
 #[tokio::test]
 async fn refuse_tampered_metadata_and_retain_unpublished_work() {
     let (tmp, g, r) = fixture();
-    let w = g.work(&r, "job", "TASK", 1);
+    let w = g.work(&r, "job", "TASK");
     g.prepare(&r, &w).await.unwrap();
     let outside = tmp.path().join("sensitive");
     fs::write(&outside, "intact").unwrap();
@@ -152,14 +152,14 @@ async fn refuse_tampered_metadata_and_retain_unpublished_work() {
     fs::remove_file(w.path.join(".git/FETCH_HEAD")).unwrap();
     fs::write(w.path.join("work"), "new").unwrap();
     g.candidate(&r, &w, true).await.unwrap();
-    assert!(g.cleanup(&r, &w).await.is_err());
+    assert!(g.cleanup(&r, &w, "test").await.is_err());
     assert!(w.path.join("work").exists());
 }
 
 #[tokio::test]
 async fn failure_to_fetch_is_safe_to_retry() {
     let (_tmp, g, mut r) = fixture();
-    let w = g.work(&r, "job", "TASK", 1);
+    let w = g.work(&r, "job", "TASK");
     r.base_branch = "missing".into();
     assert!(g.prepare(&r, &w).await.is_err());
     assert!(!w.path.exists());
@@ -170,23 +170,23 @@ async fn failure_to_fetch_is_safe_to_retry() {
 #[tokio::test]
 async fn deleted_job_branch_is_not_recreated_by_rework() {
     let (_tmp, g, r) = fixture();
-    let w = g.work(&r, "job", "TASK", 1);
+    let w = g.work(&r, "job", "TASK");
     g.prepare(&r, &w).await.unwrap();
     fs::write(w.path.join("work"), "first").unwrap();
     let c = g.candidate(&r, &w, true).await.unwrap();
-    g.push(&r, &w, &c.head).await.unwrap();
+    g.push(&r, &w, &c.head, None).await.unwrap();
     let remote = Path::new(&r.clone_url);
     git(remote, &["branch", "-D", &w.branch]);
     fs::write(w.path.join("work"), "second").unwrap();
     let next = g.candidate(&r, &w, true).await.unwrap();
-    assert!(g.push(&r, &w, &next.head).await.is_err());
+    assert!(g.push(&r, &w, &next.head, None).await.is_err());
     assert!(git(remote, &["branch", "--list", &w.branch]).is_empty());
 }
 
 #[tokio::test]
 async fn disallow_redefining_actions_in_the_candidate() {
     let (_tmp, g, r) = fixture();
-    let w = g.work(&r, "1", "ISS-1", 1);
+    let w = g.work(&r, "1", "ISS-1");
     g.prepare(&r, &w).await.unwrap();
     fs::create_dir_all(w.path.join(".github/workflows")).unwrap();
     fs::write(w.path.join(".github/workflows/check.yml"), "changed").unwrap();
@@ -236,7 +236,7 @@ async fn real_worker_transfers_and_publishes_only_git_objects() {
     let worker_id = id.clone();
     let result = tokio::spawn(async move {
         worker.start(&worker_id).await.unwrap();
-        let mut work = controller.work(&repo, "issue", "TEST-1", 1);
+        let mut work = controller.work(&repo, "issue", "TEST-1");
         work.sandbox = Some(worker_id.clone());
         controller.prepare(&repo, &work).await.unwrap();
         assert!(!work.path.join(".git").exists());
@@ -258,7 +258,7 @@ async fn real_worker_transfers_and_publishes_only_git_objects() {
         worker.start(&worker_id).await.unwrap();
         let resumed = controller.candidate(&repo, &work, false).await.unwrap();
         assert_eq!(resumed.head, candidate.head);
-        controller.push(&repo, &work, &candidate.head).await.unwrap();
+        controller.push(&repo, &work, &candidate.head, None).await.unwrap();
         assert_eq!(git(Path::new(&repo.clone_url), &["rev-parse", &work.branch]), candidate.head);
         assert!(!work.path.join("hooks/pre-commit").exists());
         assert!(!work.path.join("change").exists());
@@ -266,4 +266,44 @@ async fn real_worker_transfers_and_publishes_only_git_objects() {
     let deleted = sandbox.delete(&id).await;
     result.unwrap();
     deleted.unwrap();
+}
+
+#[tokio::test]
+async fn trusted_publisher_uses_the_issue_branch_and_requires_the_recorded_remote_head() {
+    let (temp, fixture, repo) = fixture();
+    let controller = Git::for_sandbox(
+        fixture.root,
+        fixture.name,
+        fixture.email,
+        Duration::from_secs(30),
+        crate::sandbox::Sandbox::new(&temp.path().join("unused.sock")).unwrap(),
+        String::new(),
+        String::new(),
+    );
+    let work = controller.work(&repo, "issue", "TEST-1");
+    let upstream = Path::new(&repo.clone_url);
+    let original_base = git(upstream, &["rev-parse", "main"]);
+    fs::write(upstream.join("reviewed"), "approved change").unwrap();
+    git(upstream, &["add", "reviewed"]);
+    git(upstream, &["commit", "-m", "reviewed"]);
+    let head = git(upstream, &["rev-parse", "main"]);
+    fs::create_dir(&work.path).unwrap();
+    git(&work.path, &["init", "--bare"]);
+    git(&work.path, &["fetch", &repo.clone_url, "main"]);
+    git(upstream, &["reset", "--hard", &original_base]);
+
+    let mut target = repo.clone();
+    target.base_branch = work.branch.clone();
+    assert!(controller.push(&target, &work, &head, None).await.is_err());
+    assert!(git(upstream, &["branch", "--list", &work.branch]).is_empty());
+
+    git(upstream, &["branch", &work.branch, &original_base]);
+    assert!(controller.push(&repo, &work, &head, None).await.is_err());
+    assert_eq!(git(upstream, &["rev-parse", &work.branch]), original_base);
+    controller
+        .push(&repo, &work, &head, Some(&original_base))
+        .await
+        .unwrap();
+    assert_eq!(git(upstream, &["rev-parse", &work.branch]), head);
+    assert_eq!(git(upstream, &["rev-parse", "main"]), original_base);
 }

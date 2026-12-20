@@ -79,18 +79,17 @@ impl Git {
         }
     }
 
-    pub fn work(&self, repo: &Repo, id: &str, identifier: &str, generation: u32) -> Work {
-        let digest =
-            crate::config::hash(format!("{}:{}:{id}:{generation}", repo.key.len(), repo.key));
+    pub fn work(&self, repo: &Repo, id: &str, identifier: &str) -> Work {
+        // Preserve the existing branch and sandbox names for jobs claimed during an upgrade.
+        let digest = crate::config::hash(format!("{}:{}:{id}:1", repo.key.len(), repo.key));
         let display: String = identifier
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
             .take(48)
             .collect();
         let stem = format!(
-            "{}-g{}-{:.24}",
+            "{}-g1-{:.24}",
             if display.is_empty() { "job" } else { &display },
-            generation,
             digest
         );
         Work {
@@ -115,89 +114,79 @@ impl Git {
         Ok((namespace, stem))
     }
 
-    // Never load host Git configuration, execute a repository hook, or echo
-    // command output. Hooks run as trusted programs with a minimal environment.
-    async fn run(&self, cmd: Command, dir: &Path, stage: &str) -> Result<String> {
-        self.run_input(cmd, dir, stage, Stdio::null()).await
-    }
-
-    async fn run_input(
+    // Bound untrusted Git output and keep command diagnostics out of logs.
+    async fn run(
         &self,
         mut cmd: Command,
         dir: &Path,
         stage: &str,
-        input: Stdio,
-    ) -> Result<String> {
+        stdin: Stdio,
+    ) -> Result<(std::process::ExitStatus, String, String)> {
         const LIMIT: u64 = 2 * 1024 * 1024;
         cmd.current_dir(dir)
-            .stdin(input)
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)
             .kill_on_drop(true);
         guard::protect(&mut cmd)?;
         let mut child = cmd.spawn().map_err(io_fault)?;
-        let group = Group(Pid::from_raw(
-            child
-                .id()
-                .ok_or_else(|| block("missing child process id"))? as i32,
-        ));
-        let mut stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
+        let id = child.id().ok_or_else(|| block("missing Git process ID"))?;
+        let _group = Group(Pid::from_raw(id as i32));
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| block("missing Git stdout"))?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| block("missing Git stderr"))?;
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let result = tokio::time::timeout(self.timeout, async {
-            let errors = async {
+        let status = tokio::time::timeout(self.timeout, async {
+            let read = async {
+                (&mut stdout).take(LIMIT + 1).read_to_end(&mut out).await?;
+                if out.len() as u64 > LIMIT {
+                    return Err(io::Error::other("Git output exceeds 2 MiB"));
+                }
+                Ok(())
+            };
+            let diagnostics = async {
                 (&mut stderr).take(8192).read_to_end(&mut err).await?;
                 tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await
             };
-            let output = async {
-                (&mut stdout).take(LIMIT + 1).read_to_end(&mut out).await?;
-                tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await
-            };
-            tokio::try_join!(output, errors, child.wait())
+            let (_, _, status) = tokio::try_join!(read, diagnostics, child.wait())?;
+            Ok::<_, io::Error>(status)
         })
-        .await;
-        drop(group);
-        let (_, _, status) = match result {
-            Ok(Ok(v)) => v,
-            value => {
-                child.wait().await.map_err(io_fault)?;
-                return Err(match value {
-                    Ok(Err(e)) => io_fault(e),
-                    _ => Fault::Retry(format!("{stage} timed out"), None),
-                });
-            }
-        };
-        ensure(
-            out.len() <= LIMIT as usize,
-            "workspace output exceeds 2 MiB",
-        )?;
-        if !status.success() {
-            let message = String::from_utf8_lossy(&err).to_ascii_lowercase();
-            if [
-                "could not resolve",
-                "connection reset",
-                "connection timed out",
-                "connection refused",
-                "remote end hung up",
-                "unexpected disconnect",
-                "network is unreachable",
-                "connection closed",
-            ]
-            .iter()
-            .any(|s| message.contains(s))
-            {
-                return Err(Fault::Retry(
-                    format!("Git network failure at {stage}"),
-                    None,
-                ));
-            }
-            return Err(block(&format!(
-                "{stage} failed ({status}), inspect workspace, branch and repository permissions"
-            )));
+        .await
+        .map_err(|_| Fault::Retry(format!("Git {stage} timed out"), None))?
+        .map_err(io_fault)?;
+        let output = String::from_utf8(out).map_err(|_| block("Git output is not UTF-8"))?;
+        Ok((
+            status,
+            output,
+            String::from_utf8_lossy(&err).to_ascii_lowercase(),
+        ))
+    }
+
+    async fn checked(&self, cmd: Command, dir: &Path, stage: &str, stdin: Stdio) -> Result<String> {
+        let (status, out, err) = self.run(cmd, dir, stage, stdin).await?;
+        if status.success() {
+            return Ok(out);
         }
-        String::from_utf8(out).map_err(|_| block("workspace output is not UTF-8"))
+        if [
+            "could not resolve",
+            "connection",
+            "remote end hung up",
+            "unexpected disconnect",
+            "network is unreachable",
+        ]
+        .iter()
+        .any(|text| err.contains(text))
+        {
+            return Err(Fault::Retry(format!("Git {stage} network failure"), None));
+        }
+        Err(block(&format!("Git {stage} failed ({status})")))
     }
 
     fn command(&self) -> Command {
@@ -248,35 +237,7 @@ impl Git {
             .env("GIT_CONFIG_VALUE_0", format!("Authorization: Basic {auth}"));
         }
         cmd.args(args);
-        self.run(cmd, dir, args[0]).await
-    }
-
-    async fn validate_repo(&self, r: &Repo) -> Result<()> {
-        canonical_dir(&self.root)?;
-        ensure(
-            !self.root.join(".git").try_exists().map_err(io_fault)?,
-            "workspace root must not be a Git repository",
-        )?;
-        let u = &r.clone_url;
-        ensure(
-            !u.chars().any(|c| c.is_control() || matches!(c, '"' | '\\'))
-                && (u == &format!("https://github.com/{}.git", r.github_repo)
-                    || cfg!(test) && Path::new(u).is_absolute()),
-            "unsupported remote",
-        )?;
-        if Path::new(u).is_absolute() {
-            canonical_dir(Path::new(u))?;
-        }
-        ensure(
-            !r.base_branch.starts_with('-') && job_branch_parts(&r.base_branch).is_none(),
-            "unsafe base branch",
-        )?;
-        self.git(
-            &self.root,
-            &["check-ref-format", &format!("refs/heads/{}", r.base_branch)],
-        )
-        .await?;
-        Ok(())
+        self.checked(cmd, dir, args[0], Stdio::null()).await
     }
 
     async fn remote(&self, r: &Repo, branch: &str) -> Result<Option<String>> {
@@ -302,7 +263,11 @@ impl Git {
     }
 
     pub async fn doctor(&self, r: &Repo) -> Result<()> {
-        self.validate_repo(r).await?;
+        canonical_dir(&self.root)?;
+        ensure(
+            !self.root.join(".git").exists(),
+            "workspace root must not be a Git repository",
+        )?;
         ensure(
             self.remote(r, &r.base_branch).await?.is_some(),
             "target branch not found",
@@ -318,7 +283,6 @@ impl Git {
     }
 
     pub async fn contains(&self, r: &Repo, sha: &str) -> Result<bool> {
-        self.validate_repo(r).await?;
         ensure(valid_sha(sha), "invalid merge commit")?;
         let tmp = tempfile::tempdir_in(&self.root).map_err(io_fault)?;
         self.git(tmp.path(), &["init", "--template="]).await?;
@@ -335,30 +299,22 @@ impl Git {
             ],
         )
         .await?;
-        let base = self.rev(tmp.path(), "FETCH_HEAD").await?;
-        // Bound the history in memory. Do not assume that an object merely
-        // present in the local object database is reachable from the base.
-        const PAGE: usize = 40_000;
-        let mut skip = 0;
-        loop {
-            let out = self
-                .git(
-                    tmp.path(),
-                    &[
-                        "rev-list",
-                        &format!("--max-count={PAGE}"),
-                        &format!("--skip={skip}"),
-                        &base,
-                    ],
-                )
-                .await?;
-            if out.lines().any(|s| s == sha) {
-                return Ok(true);
-            }
-            if out.lines().count() < PAGE {
-                return Ok(false);
-            }
-            skip += PAGE;
+        if self
+            .rev(tmp.path(), &format!("{sha}^{{commit}}"))
+            .await
+            .is_err()
+        {
+            return Ok(false);
+        }
+        let mut cmd = self.command();
+        cmd.args(["merge-base", "--is-ancestor", sha, "FETCH_HEAD"]);
+        let (status, _, _) = self
+            .run(cmd, tmp.path(), "merge-base", Stdio::null())
+            .await?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(block("Git merge-base failed")),
         }
     }
 }

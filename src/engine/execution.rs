@@ -1,11 +1,7 @@
 use super::*;
-use crate::output;
 
 impl Engine {
-    pub(super) async fn fresh(&self, j: &Job, r: &Repo) -> Result<()> {
-        if self.stop.is_cancelled() || self.store.interrupt(&j.issue.id).await? {
-            return Err(Fault::Cancelled.into());
-        }
+    pub(super) async fn live(&self, j: &Job, r: &Repo) -> Result<Issue> {
         let issue = self
             .tracker
             .issue(&j.issue.id)
@@ -14,11 +10,11 @@ impl Engine {
         if (issue.state != j.issue.state && Some(&issue.state) != j.desired.as_ref())
             || spec(&issue) != spec(&j.issue)
             || !self.scoped(&issue, r)
-            || (j.phase != Merged && !self.eligible(&issue, r).await?)
+            || (j.phase != Merged && issue.blockers.iter().any(|b| !b.completed))
         {
             return Err(Fault::Changed.into());
         }
-        Ok(())
+        Ok(issue)
     }
 
     pub(super) async fn execute(
@@ -32,17 +28,8 @@ impl Engine {
         } else {
             Role::Developer
         };
-        self.fresh(j, r).await?;
-        if let Some((cached_role, run)) = &j.completed {
-            ensure!(
-                *cached_role == role,
-                Fault::Block("invalid saved attempt role".into())
-            );
-            return Ok(run.clone());
-        }
-        if let Some(until) = self.store.cooldown("Codex").await? {
-            j.next = until;
-            self.store.save(j).await?;
+        self.live(j, r).await?;
+        if self.store.cooldown("Codex").await?.is_some() {
             return Err(Fault::Changed.into());
         }
         #[cfg(test)]
@@ -63,22 +50,6 @@ impl Engine {
                 .map_or_else(|| j.work.path.clone(), |tmp| tmp.path().to_path_buf())
         };
 
-        let comments = self.tracker.comments(&j.issue.id).await?;
-        let handoff = if role == Role::Developer {
-            match &j.feedback {
-                Some(marker) => Some(
-                    comments
-                        .iter()
-                        .find(|c| c.ours && c.body.lines().next() == Some(marker))
-                        .map(|c| c.body.as_str())
-                        .ok_or_else(|| Fault::Retry("Linear handoff missing".into(), None))?,
-                ),
-                None => None,
-            }
-        } else {
-            None
-        };
-
         let clarification = j.clarification.as_ref().filter(|q| q.role == role);
         let answer = clarification.and_then(|q| {
             q.answer.as_ref().map(|a| {
@@ -91,13 +62,10 @@ impl Engine {
             Role::Developer => include_str!("../../prompts/developer.md"),
             Role::Reviewer => include_str!("../../prompts/reviewer.md"),
         };
-        let guidance = self.git.guidance(&j.work, &workspace).await?;
         let input = json!({
             "issue": j.issue,
             "clarification": answer,
-            "handoff": handoff,
-            "guidance": guidance,
-            "previous_review": j.evidence,
+            "handoff": j.feedback,
             "head_sha": candidate.map(|c| &c.head),
             "base_sha": candidate.map(|c| &c.base),
             "merge_base": candidate.map(|c| &c.merge_base),
@@ -105,21 +73,18 @@ impl Engine {
         });
         let resumed = clarification.map(|q| q.session.clone()).or_else(|| {
             if role == Role::Developer {
-                j.session.as_ref().map(|(_, id)| id.clone())
+                j.session.clone()
             } else {
                 None
             }
         });
-        let id = match &j.attempt {
-            Some((saved_role, id)) if *saved_role == role => id.clone(),
-            Some(_) => {
-                return Err(
-                    Fault::Block("different role still owns an unfinished attempt".into()).into(),
-                );
-            }
-            None => Uuid::new_v4().to_string(),
-        };
-        let cancel = self.stop.child_token();
+        let id = j
+            .attempt
+            .as_ref()
+            .filter(|(saved, _)| *saved == role)
+            .map(|(_, id)| id.clone())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let cancel = CancellationToken::new();
         let (session_updates, mut sessions) = tokio::sync::watch::channel(None);
         let request = Request {
             attempt_id: id.clone(),
@@ -137,16 +102,14 @@ impl Engine {
         };
 
         j.attempt = Some((role, id.clone()));
-        j.stage = format!("{role:?} Codex");
         self.store.save(j).await?;
-        self.store.begin(j, role, &self.cfg.codex, &id).await?;
         let run = self.runner.execute(request);
         tokio::pin!(run);
         let snapshot_job = j.clone();
         let tracker = async {
             loop {
                 sleep(Duration::from_secs(self.cfg.service.poll_interval_seconds)).await;
-                if let Err(e) = self.fresh(&snapshot_job, r).await
+                if let Err(e) = self.live(&snapshot_job, r).await
                     && !matches!(
                         e.downcast_ref::<Fault>(),
                         Some(Fault::Retry(..) | Fault::RateLimited(_))
@@ -156,37 +119,24 @@ impl Engine {
                 }
             }
         };
-        let controls = async {
-            loop {
-                sleep(Duration::from_millis(500)).await;
-                if self.store.interrupt(&snapshot_job.issue.id).await? {
-                    return Ok::<_, anyhow::Error>(());
-                }
-            }
-        };
-        let monitor = async {
-            tokio::select! { _ = tracker => Ok(()), result = controls => result }
-        };
-        tokio::pin!(monitor);
+        tokio::pin!(tracker);
         let mut listening = true;
         let result = loop {
             tokio::select! {
                 result = &mut run => break result,
-                reason = &mut monitor => {
+                reason = &mut tracker => {
                     cancel.cancel();
-                    let stopped = run.await;
-                    reason?;
-                    break match stopped {
-                        Err(Fault::Cancelled | Fault::TurnRetry(..)) | Ok(_) => Err(Fault::Cancelled),
-                        Err(error) => Err(error),
-                    };
+                    let _ = run.await;
+                    j.attempt = None;
+                    self.store.save(j).await?;
+                    return Err(reason);
                 }
                 changed = sessions.changed(), if listening => {
                     listening = changed.is_ok();
                     if listening && role == Role::Developer {
                         let event = sessions.borrow_and_update().clone();
                         if let Some(session) = event {
-                            j.session = Some((Provider::Codex, session));
+                            j.session = Some(session);
                             if let Err(error) = self.store.save(j).await {
                                 cancel.cancel();
                                 let _ = run.await;
@@ -205,41 +155,30 @@ impl Engine {
         if role == Role::Developer
             && let Some(id) = &session
         {
-            j.session = Some((Provider::Codex, id.clone()));
-        }
-        let preserve_attempt = matches!(result, Err(Fault::Retry(..)));
-        if !preserve_attempt {
-            j.attempt = None;
-        }
-        let result = result.and_then(|mut run| {
-            self.redact(&mut run.output);
-            if let Some(c) = candidate {
-                output::review(run.output.clone(), &c.head, &c.base)?;
-            } else {
-                output::development(run.output.clone())?;
+            let saved = Some(id.clone());
+            if j.session != saved {
+                j.session = saved;
+                self.store.save(j).await?;
             }
-            Ok(run)
-        });
-        let result = match result {
+        }
+        match result {
+            Ok(run) => {
+                self.live(j, r).await?;
+                Ok(run)
+            }
             Err(Fault::RateLimited(after)) => {
                 self.defer("Codex", after).await?;
-                Err(Fault::Retry("Codex usage unavailable".into(), after))
+                j.attempt = None;
+                self.store.save(j).await?;
+                Err(Fault::Changed.into())
             }
-            other => other,
-        };
-        if let Ok(run) = &result {
-            j.completed = Some((role, run.clone()));
+            Err(error) => {
+                if !matches!(error, Fault::Retry(..)) {
+                    j.attempt = None;
+                    self.store.save(j).await?;
+                }
+                Err(error.into())
+            }
         }
-        self.store
-            .finish(
-                j,
-                &id,
-                session.as_deref(),
-                result.as_ref().err().map(ToString::to_string).as_deref(),
-            )
-            .await?;
-        let result = result?;
-        self.fresh(j, r).await?;
-        Ok(result)
     }
 }

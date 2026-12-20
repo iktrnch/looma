@@ -10,7 +10,6 @@ impl Git {
 
     async fn verify<'a>(&self, r: &Repo, w: &'a Work) -> Result<(&'a str, &'a str)> {
         let (namespace, stem) = self.location(w)?;
-        self.validate_repo(r).await?;
         canonical_dir(&w.path)?;
         let gd = w.path.join(".git");
         canonical_dir(&gd)?;
@@ -92,7 +91,6 @@ impl Git {
     pub(super) async fn prepare_fixture(&self, r: &Repo, w: &Work) -> Result<()> {
         let (namespace, _) = self.location(w)?;
         let ready = w.path.join(format!(".git/{namespace}-ready"));
-        self.validate_repo(r).await?;
         if w.path.try_exists().map_err(io_fault)? {
             self.verify(r, w).await?;
             ensure(

@@ -13,9 +13,9 @@ anyhow = "1"
 base64 = "0.22"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
-nix = { version = "0.32", features = ["signal","process","fs","user"] }
+nix = { version = "0.32", features = ["signal"] }
 octocrab = {version="0.55", default-features=false, features=["default-client","rustls","rustls-aws-lc-rs","timeout"]}
-reqwest = {version="0.13", default-features=false, features=["json","rustls","form","stream"]}
+reqwest = {version="0.13", default-features=false, features=["json","rustls","form","stream","query"]}
 serde = {version="1", features=["derive"]}
 serde_json = "1"
 sha2 = "0.11"
@@ -29,6 +29,8 @@ toml = "1"
 tracing = "0.1"
 tracing-subscriber = {version="0.3",features=["json","env-filter"]}
 uuid = {version="1",features=["v4"]}
+apalis = { version = "1", default-features = false, features = ["limit"] }
+apalis-sqlite = { version = "1.4", default-features = false, features = ["json", "migrate"] }
 
 [dev-dependencies]
 wiremock = "0.6"

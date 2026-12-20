@@ -20,8 +20,8 @@ fn repo() -> Repo {
 }
 
 fn pr() -> Value {
-    json!({"number":7,"state":"open","merged":false,"mergeable":true,"html_url":"https://github.com/org/repo/pull/7",
- "head":{"repo":{"full_name":"org/repo"},"ref":BRANCH,"sha":HEAD},"base":{"repo":{"full_name":"org/repo"},"ref":"main","sha":BASE}})
+    json!({"id":7,"url":"https://api.github.com/repos/org/repo/pulls/7","number":7,"state":"open","merged":false,"mergeable":true,"html_url":"https://github.com/org/repo/pull/7",
+ "head":{"repo":{"id":1,"name":"repo","url":"https://api.github.com/repos/org/repo","full_name":"org/repo"},"ref":BRANCH,"sha":HEAD},"base":{"repo":{"id":1,"name":"repo","url":"https://api.github.com/repos/org/repo","full_name":"org/repo"},"ref":"main","sha":BASE}})
 }
 
 async fn get(server: &MockServer, route: &str, body: Value) {
@@ -125,7 +125,11 @@ async fn rejects_fork_retarget_and_protected_push() {
         Err(Fault::Block(_))
     ));
     for (side, key, value) in [
-        ("head", "repo", json!({"full_name":"someone/fork"})),
+        (
+            "head",
+            "repo",
+            json!({"id":2,"name":"fork","url":"https://api.github.com/repos/someone/fork","full_name":"someone/fork"}),
+        ),
         ("base", "ref", json!("other")),
     ] {
         let mut changed = pr();

@@ -1,15 +1,12 @@
 //! Linear GraphQL. Keep writes single-shot so the workflow can reconcile an
 //! uncertain response before trying again.
-use crate::{
-    config::MissingStatus,
-    domain::{Blocker, Comment, Fault, Issue, Repo, Result, Tracker},
-};
+use crate::domain::{Blocker, Comment, Fault, Issue, Repo, Result, Tracker};
 use async_trait::async_trait;
 use reqwest::{
     Client, Response,
     header::{AUTHORIZATION, HeaderValue},
 };
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -18,6 +15,42 @@ use std::{
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Mutex;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Page<T> {
+    nodes: Vec<T>,
+    page_info: PageInfo,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageInfo {
+    has_next_page: bool,
+    end_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Node {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LinearIssue {
+    id: String,
+    identifier: String,
+    title: String,
+    description: Option<String>,
+    priority: f64,
+    state: Node,
+    project: Option<Node>,
+    team: Node,
+    delegate: Option<Node>,
+    assignee: Option<Node>,
+    inverse_relations: Value,
+    created_at: String,
+}
 
 pub struct Linear {
     client: Client,
@@ -68,17 +101,8 @@ impl OAuth {
             .send()
             .await
             .map_err(|_| Fault::Retry("Linear OAuth transport failed".into(), None))?;
-        let (status, after) = response_status(&response);
-        let grant: Grant = match status {
-            200 => response.json().await.map_err(|_| malformed())?,
-            429 => return Err(Fault::RateLimited(after)),
-            408 | 500.. => return Err(Fault::Retry(format!("Linear OAuth HTTP {status}"), after)),
-            _ => {
-                return Err(Fault::Block(format!(
-                    "Linear OAuth rejected client credentials (HTTP {status})"
-                )));
-            }
-        };
+        accepted(&response, false)?;
+        let grant: Grant = response.json().await.map_err(|_| malformed())?;
         let granted = grant
             .scope
             .split(|c: char| c == ',' || c.is_ascii_whitespace());
@@ -115,7 +139,7 @@ query Issues($filter:IssueFilter!, $after:String) {
   issues(filter:$filter, first:20, after:$after) {
     pageInfo { hasNextPage endCursor }
     nodes {
-      id identifier title description priority createdAt updatedAt
+      id identifier title description priority createdAt
       team { id } project { id } state { id } assignee { id } delegate { id }
       inverseRelations(first:5) {
         pageInfo { hasNextPage endCursor }
@@ -161,14 +185,19 @@ fn optional_id(node: &Value, key: &str) -> Result<Option<String>> {
     }
 }
 
-fn response_status(response: &Response) -> (u16, Option<u64>) {
-    (
-        response.status().as_u16(),
-        response
-            .headers()
-            .get("retry-after")
-            .and_then(|h| h.to_str().ok()?.parse().ok()),
-    )
+fn accepted(response: &Response, graphql: bool) -> Result<Option<u64>> {
+    let code = response.status().as_u16();
+    let after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|h| h.to_str().ok()?.parse().ok());
+    match code {
+        200 => Ok(after),
+        400 if graphql => Ok(after),
+        429 => Err(Fault::RateLimited(after)),
+        408 | 500.. => Err(Fault::Retry(format!("Linear HTTP {code}"), after)),
+        _ => Err(Fault::Block(format!("Linear HTTP {code}"))),
+    }
 }
 
 fn comment_time(node: &Value) -> Result<OffsetDateTime> {
@@ -256,78 +285,29 @@ impl Linear {
         if project["id"] != id || project.get("archivedAt") != Some(&Value::Null) {
             return Err(Fault::Block("expected active Linear project ID".into()));
         }
-        let teams = self
-            .pages(q, variables, "/project/teams", Some(&project["teams"]))
+        let teams: Vec<Node> = self
+            .pages(
+                q,
+                variables,
+                "/project/teams",
+                Some(project["teams"].clone()),
+            )
             .await?;
-        if !teams.iter().any(|t| t["id"] == team) {
+        if !teams.iter().any(|t| t.id == team) {
             return Err(Fault::Block("team outside configured project".into()));
         }
         Ok(())
     }
 
-    /// Used only for explicitly confirmed workflow setup in the CLI.
-    pub async fn ensure_workflow_status(&self, team: &str, status: &MissingStatus) -> Result<bool> {
-        let states = self.states(team).await?;
-        let mut matching = states
-            .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case(&status.name));
-        if let Some((name, id)) = matching.next() {
-            if name == &status.name && !id.is_empty() && matching.next().is_none() {
-                return Ok(false);
-            }
-            return Err(Fault::Block(
-                "an existing Linear status conflicts with the requested name".into(),
-            ));
-        }
-
-        let q = r#"mutation CreateWorkflowStatus($input:WorkflowStateCreateInput!) {
-          workflowStateCreate(input:$input) {
-            success workflowState { id name type team { id } }
-          }
-        }"#;
-        let category = json!(status.category);
-        let data = self
-            .query(
-                q,
-                json!({"input": {
-                    "teamId": team,
-                    "name": status.name,
-                    "type": category,
-                    "color": "#5E6AD2"
-                }}),
-            )
-            .await?;
-        let created = &data["workflowStateCreate"];
-        let state = &created["workflowState"];
-        if created["success"] != true
-            || state["name"] != status.name
-            || state["type"] != category
-            || state["team"]["id"] != team
-            || text(state, "/id")?.is_empty()
-        {
-            return Err(malformed());
-        }
-        Ok(true)
-    }
-
     async fn query(&self, query: &str, variables: Value) -> Result<Value> {
         let authorization = self.authorization(None).await?;
-        let response = Self::send(
-            &self.client,
-            &self.endpoint,
-            &authorization,
-            query,
-            &variables,
-        )
-        .await?;
-        // An HTTP 401 rejects the request. Leave ambiguous writes to workflow reconciliation.
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            let renewed = self.authorization(Some(&authorization)).await?;
-            return Self::graphql(
-                Self::send(&self.client, &self.endpoint, &renewed, query, &variables).await?,
-            )
-            .await;
-        }
+        let send = |auth| Self::send(&self.client, &self.endpoint, auth, query, &variables);
+        let response = send(&authorization).await?;
+        let response = if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            send(&self.authorization(Some(&authorization)).await?).await?
+        } else {
+            response
+        };
         Self::graphql(response).await
     }
 
@@ -348,13 +328,8 @@ impl Linear {
     }
 
     async fn graphql(response: Response) -> Result<Value> {
-        let (code, after) = response_status(&response);
-        match code {
-            429 => return Err(Fault::RateLimited(after)),
-            408 | 500.. => return Err(Fault::Retry(format!("Linear HTTP {code}"), after)),
-            200 | 400 => {}
-            _ => return Err(Fault::Block(format!("Linear HTTP {code}"))),
-        }
+        let after = accepted(&response, true)?;
+        let success = response.status().is_success();
         let mut root: Value = response.json().await.map_err(|_| malformed())?;
         // Never consume partial data on GraphQL errors. Error messages may echo sensitive input.
         if let Some(errors) = root.get("errors") {
@@ -378,100 +353,91 @@ impl Linear {
                 return Err(Fault::Retry("Linear GraphQL error".into(), after));
             }
         }
-        if code != 200 || !root["data"].is_object() {
+        if !success || !root["data"].is_object() {
             return Err(malformed());
         }
         Ok(root["data"].take())
     }
 
-    // Embedded connections use their first page from the parent query.
-    async fn pages(
+    async fn pages<T: DeserializeOwned>(
         &self,
         query: &str,
         mut vars: Value,
         path: &str,
-        initial: Option<&Value>,
-    ) -> Result<Vec<Value>> {
+        mut initial: Option<Value>,
+    ) -> Result<Vec<T>> {
         let mut seen = HashSet::new();
-        let mut nodes = vec![];
-        let mut page = initial.cloned();
+        let mut nodes = Vec::new();
         loop {
-            let connection = match page.take() {
-                Some(p) => p,
-                None => {
-                    let mut data = self.query(query, vars.clone()).await?;
-                    data.pointer_mut(path).ok_or_else(malformed)?.take()
-                }
-            };
-            nodes.extend(
-                connection["nodes"]
-                    .as_array()
+            let value = match initial.take() {
+                Some(value) => value,
+                None => self
+                    .query(query, vars.clone())
+                    .await?
+                    .pointer_mut(path)
                     .ok_or_else(malformed)?
-                    .iter()
-                    .cloned(),
-            );
-            let info = &connection["pageInfo"];
-            if !info["hasNextPage"].as_bool().ok_or_else(malformed)? {
+                    .take(),
+            };
+            let page: Page<T> = serde_json::from_value(value).map_err(|_| malformed())?;
+            nodes.extend(page.nodes);
+            if !page.page_info.has_next_page {
                 return Ok(nodes);
             }
-            let cursor = text(info, "/endCursor")?;
-            if cursor.is_empty() || !seen.insert(cursor.clone()) {
-                return Err(malformed());
-            }
+            let cursor = page
+                .page_info
+                .end_cursor
+                .filter(|cursor| !cursor.is_empty() && seen.insert(cursor.clone()))
+                .ok_or_else(malformed)?;
             vars["after"] = cursor.into();
         }
     }
 
-    async fn normalize(&self, node: Value) -> Result<Issue> {
-        let id = text(&node, "/id")?;
-        let mut blockers = vec![];
-        for relation in self
+    async fn normalize(&self, node: LinearIssue) -> Result<Issue> {
+        let relations: Vec<Value> = self
             .pages(
                 RELATIONS,
-                json!({"id":id}),
+                json!({"id":node.id}),
                 "/issue/inverseRelations",
-                Some(&node["inverseRelations"]),
+                Some(node.inverse_relations),
             )
-            .await?
+            .await?;
+        let blockers = relations
+            .iter()
+            .filter(|r| r["type"] == "blocks")
+            .map(|r| {
+                Ok(Blocker {
+                    id: text(r, "/issue/id")?,
+                    completed: text(r, "/issue/state/type")? == "completed",
+                })
+            })
+            .collect::<Result<_>>()?;
+        if node.id.is_empty()
+            || !(0.0..=4.0).contains(&node.priority)
+            || node.priority.fract() != 0.0
         {
-            if text(&relation, "/type")? == "blocks" {
-                let input = &relation["issue"];
-                blockers.push(Blocker {
-                    id: text(input, "/id")?,
-                    completed: text(input, "/state/type")? == "completed",
-                });
-            }
+            return Err(malformed());
         }
-        let priority = node["priority"]
-            .as_f64()
-            .filter(|v| v.fract() == 0. && (0.0..=4.0).contains(v))
-            .ok_or_else(malformed)? as u32;
         Ok(Issue {
-            id,
-            identifier: text(&node, "/identifier")?,
-            title: text(&node, "/title")?,
-            description: serde_json::from_value::<Option<String>>(
-                node.get("description").ok_or_else(malformed)?.clone(),
-            )
-            .map_err(|_| malformed())?
-            .unwrap_or_default(),
-            state: text(&node, "/state/id")?,
-            priority,
-            project: optional_id(&node, "project")?.unwrap_or_default(),
-            team: text(&node, "/team/id")?,
-            delegate: optional_id(&node, "delegate")?,
-            assignee: optional_id(&node, "assignee")?,
+            id: node.id,
+            identifier: node.identifier,
+            title: node.title,
+            description: node.description.unwrap_or_default(),
+            state: node.state.id,
+            priority: node.priority as u32,
+            project: node.project.map_or_else(String::new, |p| p.id),
+            team: node.team.id,
+            delegate: node.delegate.map(|user| user.id),
+            assignee: node.assignee.map(|user| user.id),
             blockers,
-            updated: text(&node, "/updatedAt")?,
-            created: text(&node, "/createdAt")?,
+            created: node.created_at,
         })
     }
 }
 
 #[async_trait]
 impl Tracker for Linear {
-    fn actor_id(&self) -> Option<&str> {
-        Some(&self.actor)
+    fn actor_id(&self) -> &str {
+        &self.actor
     }
 
     async fn states(&self, team: &str) -> Result<Vec<(String, String)>> {
@@ -482,7 +448,7 @@ impl Tracker for Linear {
             }
           }
         }"#;
-        self.pages(q, json!({"team":team}), "/team/states", None)
+        self.pages::<Value>(q, json!({"team":team}), "/team/states", None)
             .await?
             .iter()
             .map(|n| Ok((text(n, "/name")?, text(n, "/id")?)))
@@ -498,64 +464,33 @@ impl Tracker for Linear {
         if !repo.linear_project_id.is_empty() {
             filter["project"] = json!({"id":{"eq":repo.linear_project_id}});
         }
-        let mut items = vec![];
-        for node in self
+        let nodes = self
             .pages(
                 ISSUES,
                 json!({"filter":filter,"after":null}),
                 "/issues",
                 None,
             )
-            .await?
-        {
-            let issue = self.normalize(node).await?;
-            if issue.team == repo.linear_team_id
-                && (repo.linear_project_id.is_empty() || issue.project == repo.linear_project_id)
-                && issue.state == todo
-                && issue.delegate.as_deref() == Some(&self.actor)
-            {
-                items.push(issue);
-            }
+            .await?;
+        let mut items = Vec::new();
+        for node in nodes {
+            items.push(self.normalize(node).await?);
         }
         Ok(items)
     }
 
     async fn issue(&self, id: &str) -> Result<Option<Issue>> {
         // Querying the connection returns an empty set for lost visibility or archival.
-        let mut list = self
+        let mut list: Vec<LinearIssue> = self
             .pages(ISSUES, json!({"filter":{"id":{"eq":id}}}), "/issues", None)
             .await?;
         let Some(node) = list.pop() else {
             return Ok(None);
         };
-        if !list.is_empty() || node["id"] != id {
+        if !list.is_empty() || node.id != id {
             return Err(malformed());
         }
         self.normalize(node).await.map(Some)
-    }
-
-    async fn comments(&self, id: &str) -> Result<Vec<Comment>> {
-        let q = r#"query Comments($id:String!, $after:String) {
-          issue(id:$id) {
-            comments(first:100, after:$after) {
-              nodes { id body user { id } } pageInfo { hasNextPage endCursor }
-            }
-          }
-        }"#;
-        let mut history = self
-            .pages(q, json!({"id":id}), "/issue/comments", None)
-            .await?;
-        history.reverse(); // Linear defaults to newest first.
-        history
-            .iter()
-            .map(|n| {
-                Ok(Comment {
-                    id: text(n, "/id")?,
-                    body: text(n, "/body")?,
-                    ours: optional_id(n, "user")?.as_deref() == Some(&self.actor),
-                })
-            })
-            .collect()
     }
 
     async fn reply(&self, issue: &str, parent: &str, authorized: &str) -> Result<Option<Comment>> {
@@ -589,8 +524,13 @@ impl Tracker for Linear {
             ));
         }
         let created = comment_time(root)?;
-        let replies = self
-            .pages(q, variables, "/comment/children", Some(&root["children"]))
+        let replies: Vec<Value> = self
+            .pages(
+                q,
+                variables,
+                "/comment/children",
+                Some(root["children"].clone()),
+            )
             .await?;
         let mut best = None::<(OffsetDateTime, Comment)>;
         for node in replies {
@@ -629,18 +569,24 @@ impl Tracker for Linear {
     }
 
     async fn comment(&self, id: &str, marker: &str, body: &str) -> Result<String> {
-        if marker.is_empty() || body.lines().next() != Some(marker) {
-            return Err(Fault::Block("invalid publication marker".into()));
-        }
-        let existing = self.comments(id).await?;
-        let mut matching = existing
-            .iter()
-            .filter(|c| c.ours && c.body.lines().next() == Some(marker));
-        if let Some(found) = matching.next() {
-            if matching.next().is_some() {
-                return Err(Fault::Block("ambiguous Linear publication".into()));
+        let query = r#"query Comments($id:String!, $after:String) {
+          issue(id:$id) {
+            comments(first:100, after:$after) {
+              nodes { id body user { id } } pageInfo { hasNextPage endCursor }
             }
-            return Ok(found.id.clone());
+          }
+        }"#;
+        let existing: Vec<Value> = self
+            .pages(query, json!({"id":id}), "/issue/comments", None)
+            .await?;
+        if let Some(comment) = existing.iter().find(|comment| {
+            comment["user"]["id"] == self.actor
+                && comment["body"]
+                    .as_str()
+                    .and_then(|body| body.lines().next())
+                    == Some(marker)
+        }) {
+            return text(comment, "/id");
         }
         // The API accepts a caller-provided UUIDv4. Reuse its bits on replay
         // even if the previous write has not appeared in the comment list yet.
@@ -668,16 +614,19 @@ impl Tracker for Linear {
     }
 
     async fn transition(&self, id: &str, expected: &str, target: &str) -> Result<()> {
-        // Linear has no compare-and-swap. Reconcile ambiguous writes by
-        // checking the current state on both sides of every mutation.
-        let issue = self.issue(id).await?.ok_or(Fault::Changed)?;
-        if issue.delegate.as_deref() != Some(&self.actor) {
+        // Linear has no compare-and-swap. Verify the live state before updating it.
+        let scope = "query Current($filter:IssueFilter!) { issues(filter:$filter,first:1) { nodes { id delegate { id } state { id } } } }";
+        let data = self
+            .query(scope, json!({"filter":{"id":{"eq":id}}}))
+            .await?;
+        let current = &data["issues"]["nodes"][0];
+        if current["id"] != id || current["delegate"]["id"] != self.actor {
             return Err(Fault::Changed);
         }
-        if issue.state == target {
+        if current["state"]["id"] == target {
             return Ok(());
         }
-        if issue.state != expected {
+        if current["state"]["id"] != expected {
             return Err(Fault::Changed);
         }
         let q = r#"mutation Transition($id:String!, $target:String!) {
@@ -688,11 +637,7 @@ impl Tracker for Linear {
         if update["success"] != true || update["issue"]["id"] != id {
             return Err(malformed());
         }
-        let observed = self.issue(id).await?.ok_or(Fault::Changed)?;
-        if update["issue"]["state"]["id"] != target
-            || observed.state != target
-            || observed.delegate.as_deref() != Some(&self.actor)
-        {
+        if update["issue"]["state"]["id"] != target {
             return Err(Fault::Changed);
         }
         Ok(())

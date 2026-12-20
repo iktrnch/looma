@@ -2,23 +2,18 @@
 //! update its title and body. Retries belong to the durable workflow.
 use crate::domain::{Checks, Fault, Forge, Pr, Repo, Result, job_branch_parts};
 use async_trait::async_trait;
-use octocrab::Octocrab;
-use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    time::{Duration, SystemTime},
+use octocrab::{
+    Octocrab,
+    models::{IssueState, Status, StatusState, pulls::PullRequest},
 };
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{collections::HashMap, future::Future, time::Duration};
 use tokio::time::timeout;
 
 pub struct Github {
     client: Octocrab,
     deadline: Duration,
-}
-
-enum Operation<'a> {
-    Read(&'a str),
-    Create(Value),
-    Edit(u64, Value),
 }
 
 fn malformed() -> Fault {
@@ -28,11 +23,37 @@ fn transport() -> Fault {
     Fault::Retry("GitHub transport failed".into(), None)
 }
 
-fn sha(value: &Value) -> Result<&str> {
-    value
-        .as_str()
-        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(malformed)
+fn sha(value: &str) -> Result<&str> {
+    if value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(value)
+    } else {
+        Err(malformed())
+    }
+}
+
+#[derive(Deserialize)]
+struct Number {
+    number: u64,
+}
+
+#[derive(Deserialize)]
+struct CheckPage {
+    total_count: usize,
+    check_runs: Vec<CheckRun>,
+}
+
+#[derive(Deserialize)]
+struct CheckRun {
+    name: String,
+    head_sha: String,
+    status: String,
+    conclusion: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Comparison {
+    status: String,
+    behind_by: u32,
 }
 
 fn validate_branch(repo: &Repo, branch: &str) -> Result<()> {
@@ -55,9 +76,6 @@ impl Github {
     }
 
     fn at(token: String, uri: &str) -> Result<Self> {
-        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(Fault::Block("invalid GitHub token".into()));
-        }
         let client = Octocrab::builder()
             .personal_token(token)
             .base_uri(uri)
@@ -69,94 +87,84 @@ impl Github {
         })
     }
 
-    async fn request(&self, repo: &Repo, op: Operation<'_>) -> Result<Value> {
-        let prefix = format!("/repos/{}", repo.github_repo);
-        timeout(self.deadline, async {
-            let response = match op {
-                Operation::Read(route) => self.client._get(format!("{prefix}/{route}")).await,
-                Operation::Create(body) => {
-                    self.client
-                        ._post(format!("{prefix}/pulls"), Some(&body))
-                        .await
+    async fn response<T>(&self, request: impl Future<Output = octocrab::Result<T>>) -> Result<T> {
+        timeout(self.deadline, request)
+            .await
+            .map_err(|_| transport())?
+            .map_err(|error| {
+                let octocrab::Error::GitHub { source, .. } = error else {
+                    return transport();
+                };
+                let status = source.status_code.as_u16();
+                let number = |key: &str| {
+                    source
+                        .headers
+                        .as_ref()?
+                        .get(key)?
+                        .to_str()
+                        .ok()?
+                        .parse::<u64>()
+                        .ok()
+                };
+                let after = number("retry-after");
+                match status {
+                    429 | 403
+                        if status == 429
+                            || after.is_some()
+                            || number("x-ratelimit-remaining") == Some(0) =>
+                    {
+                        Fault::RateLimited(after.or_else(|| {
+                            source
+                                .rate_limit_reset
+                                .map(|t| t.saturating_sub(crate::store::now() as u64))
+                        }))
+                    }
+                    408 | 409 | 422 | 500.. => Fault::Retry(format!("GitHub HTTP {status}"), after),
+                    _ => Fault::Block(format!("GitHub HTTP {status}")),
                 }
-                Operation::Edit(number, body) => {
-                    self.client
-                        ._patch(format!("{prefix}/pulls/{number}"), Some(&body))
-                        .await
-                }
-            }
-            .map_err(|_| transport())?;
-            let status = response.status().as_u16();
-            let number = |key: &str| {
-                response
-                    .headers()
-                    .get(key)?
-                    .to_str()
-                    .ok()?
-                    .parse::<u64>()
-                    .ok()
-            };
-            let after = number("retry-after");
-            let limited = number("x-ratelimit-remaining") == Some(0);
-            if status == 429 || status == 403 && (after.is_some() || limited) {
-                let now = SystemTime::UNIX_EPOCH
-                    .elapsed()
-                    .unwrap_or_default()
-                    .as_secs();
-                return Err(Fault::RateLimited(after.or_else(|| {
-                    number("x-ratelimit-reset").map(|t| t.saturating_sub(now))
-                })));
-            }
-            match status {
-                200 | 201 => {}
-                408 | 409 | 422 | 500.. => {
-                    return Err(Fault::Retry(format!("GitHub HTTP {status}"), after));
-                }
-                _ => return Err(Fault::Block(format!("GitHub HTTP {status}"))),
-            }
-            let text = self
-                .client
-                .body_to_string(response)
-                .await
-                .map_err(|_| transport())?;
-            serde_json::from_str(&text).map_err(|_| malformed())
-        })
-        .await
-        .map_err(|_| transport())?
+            })
     }
 
-    async fn get(&self, r: &Repo, path: &str) -> Result<Value> {
-        self.request(r, Operation::Read(path)).await
+    async fn get<T: DeserializeOwned>(&self, r: &Repo, path: &str) -> Result<T> {
+        self.response(
+            self.client
+                .get(format!("/repos/{}/{path}", r.github_repo), None::<&()>),
+        )
+        .await
     }
 
     async fn find(&self, r: &Repo, branch: &str) -> Result<Option<u64>> {
-        validate_branch(r, branch)?;
         let owner = r.github_repo.split_once('/').ok_or_else(malformed)?.0;
         // Include closed PRs and detect retargeting rather than creating a
         // second PR against a different base.
-        let results = self
+        let results: Vec<Number> = self
             .get(
                 r,
                 &format!("pulls?head={owner}:{branch}&state=all&per_page=2"),
             )
             .await?;
-        match results.as_array().ok_or_else(malformed)?.as_slice() {
+        match results.as_slice() {
             [] => Ok(None),
-            [pr] => pr["number"].as_u64().map(Some).ok_or_else(malformed),
+            [pr] => Ok(Some(pr.number)),
             _ => Err(Fault::Block("multiple PRs for job branch".into())),
         }
     }
 
-    async fn pull(&self, r: &Repo, branch: &str, number: u64) -> Result<Value> {
-        validate_branch(r, branch)?;
-        let data = self.get(r, &format!("pulls/{number}")).await?;
-        let matches = |side: &str, name: &str| {
-            data[side]["ref"] == name
-                && data[side]["repo"]["full_name"]
-                    .as_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(&r.github_repo))
+    async fn pull(&self, r: &Repo, branch: &str, number: u64) -> Result<PullRequest> {
+        let data: PullRequest = self.get(r, &format!("pulls/{number}")).await?;
+        let matches = |name: &str, repo: Option<&octocrab::models::Repository>, expected: &str| {
+            name == expected
+                && repo
+                    .and_then(|r| r.full_name.as_deref())
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&r.github_repo))
         };
-        if data["number"] != number || !matches("head", branch) || !matches("base", &r.base_branch)
+        if data.number != number
+            || !matches(&data.head.ref_field, data.head.repo.as_ref(), branch)
+            || !matches(
+                &data.base.ref_field,
+                data.base.repo.as_ref(),
+                &r.base_branch,
+            )
         {
             return Err(Fault::Block("GitHub PR identity changed".into()));
         }
@@ -164,38 +172,34 @@ impl Github {
     }
 
     async fn checks(&self, r: &Repo, base: &str, head: &str) -> Result<Checks> {
-        if r.required_checks.is_empty() {
-            return Err(Fault::Block("no required checks".into()));
-        }
         // A green check on a head that predates a base change is insufficient.
-        let comparison = self
+        let comparison: Comparison = self
             .get(r, &format!("compare/{base}...{head}?per_page=1"))
             .await?;
-        if comparison["behind_by"].as_u64().ok_or_else(malformed)? > 0 {
+        if comparison.behind_by > 0 {
             return Ok(Checks::Behind(format!(
                 "Operator must update the job branch to include {} at {base}, verify the local workspace and remote heads agree, then requeue",
                 r.base_branch
             )));
         }
-        if comparison["status"] != "ahead" {
+        if comparison.status != "ahead" {
             return Err(Fault::Block("PR contains no new commits".into()));
         }
 
         let mut runs = vec![];
         for page in 1..=100 {
-            let response = self
+            let response: CheckPage = self
                 .get(
                     r,
                     &format!("commits/{head}/check-runs?filter=latest&per_page=100&page={page}"),
                 )
                 .await?;
-            let total = response["total_count"].as_u64().ok_or_else(malformed)?;
-            let items = response["check_runs"].as_array().ok_or_else(malformed)?;
-            runs.extend_from_slice(items);
-            if runs.len() as u64 == total {
+            let count = response.check_runs.len();
+            runs.extend(response.check_runs);
+            if runs.len() >= response.total_count {
                 break;
             }
-            if items.len() != 100 || page == 100 {
+            if count != 100 || page == 100 {
                 return Err(malformed());
             }
         }
@@ -204,21 +208,19 @@ impl Github {
         // a required name, both must pass.
         let mut statuses = HashMap::new();
         for page in 1..=100 {
-            let response = self
+            let items: Vec<Status> = self
                 .get(
                     r,
                     &format!("commits/{head}/statuses?per_page=100&page={page}"),
                 )
                 .await?;
-            let items = response.as_array().ok_or_else(malformed)?;
-            for value in items {
-                let name = value["context"].as_str().ok_or_else(malformed)?;
-                let state = value["state"].as_str().ok_or_else(malformed)?;
-                statuses
-                    .entry(name.to_owned())
-                    .or_insert_with(|| state.to_owned());
+            let count = items.len();
+            for status in items {
+                if let Some(context) = status.context {
+                    statuses.entry(context).or_insert(status.state);
+                }
             }
-            if items.len() < 100 {
+            if count < 100 {
                 break;
             }
             if page == 100 {
@@ -232,20 +234,20 @@ impl Github {
 fn required(
     names: &[String],
     head: &str,
-    runs: &[Value],
-    statuses: &HashMap<String, String>,
+    runs: &[CheckRun],
+    statuses: &HashMap<String, StatusState>,
 ) -> Checks {
     let mut pending = false;
     let mut failures = vec![];
     for name in names {
         let mut found = false;
         let mut failed = false;
-        for run in runs.iter().filter(|run| run["name"] == *name) {
+        for run in runs.iter().filter(|run| run.name == *name) {
             found = true;
-            if run["head_sha"] != head || run["status"] != "completed" {
+            if run.head_sha != head || run.status != "completed" {
                 pending = true;
             } else {
-                match run["conclusion"].as_str() {
+                match run.conclusion.as_deref() {
                     Some("success") => {}
                     Some("failure") => failed = true,
                     _ => pending = true,
@@ -254,9 +256,9 @@ fn required(
         }
         if let Some(state) = statuses.get(name) {
             found = true;
-            match state.as_str() {
-                "success" => {}
-                "failure" => failed = true,
+            match state {
+                StatusState::Success => {}
+                StatusState::Failure => failed = true,
                 _ => pending = true,
             }
         }
@@ -277,29 +279,12 @@ fn required(
 #[async_trait]
 impl Forge for Github {
     async fn doctor(&self, repo: &Repo) -> Result<()> {
-        let base = self
-            .get(repo, &format!("branches/{}", repo.base_branch))
-            .await?;
-        let sha = sha(&base["commit"]["sha"])?;
-        if base["name"] != repo.base_branch {
-            return Err(Fault::Block("invalid GitHub target".into()));
-        }
-        self.get(repo, "pulls?per_page=1")
-            .await?
-            .as_array()
-            .ok_or_else(malformed)?;
-        self.get(repo, &format!("commits/{sha}/check-runs?per_page=1"))
-            .await?["check_runs"]
-            .as_array()
-            .ok_or_else(malformed)?;
-        self.get(repo, &format!("commits/{sha}/statuses?per_page=1"))
-            .await?
-            .as_array()
-            .ok_or_else(malformed)?;
+        let _: Vec<Number> = self.get(repo, "pulls?per_page=1").await?;
         Ok(())
     }
 
     async fn discover(&self, r: &Repo, branch: &str, number: Option<u64>) -> Result<Option<Pr>> {
+        validate_branch(r, branch)?;
         let number = match number {
             Some(n) => n,
             None => match self.find(r, branch).await? {
@@ -308,20 +293,19 @@ impl Forge for Github {
             },
         };
         let data = self.pull(r, branch, number).await?;
-        let head = sha(&data["head"]["sha"])?;
-        let base = sha(&data["base"]["sha"])?;
-        let merged = data["merged"].as_bool().ok_or_else(malformed)?;
-        let closed = match data["state"].as_str() {
-            Some("open") if !merged => false,
-            Some("closed") => true,
-            _ => return Err(malformed()),
-        };
+        let head = sha(&data.head.sha)?;
+        let base = sha(&data.base.sha)?;
+        let merged = data.merged.ok_or_else(malformed)?;
+        let closed = data.state.ok_or_else(malformed)? == IssueState::Closed;
+        if merged && !closed {
+            return Err(malformed());
+        }
         let merge_sha = if merged {
-            Some(sha(&data["merge_commit_sha"])?.into())
+            Some(sha(data.merge_commit_sha.as_deref().ok_or_else(malformed)?)?.into())
         } else {
             None
         };
-        let mergeable = data["mergeable"].as_bool();
+        let mergeable = data.mergeable;
         let checks = if closed || mergeable == Some(false) {
             Checks::Pending
         } else {
@@ -331,11 +315,11 @@ impl Forge for Github {
         // a replaced candidate or a PR closed during that interval.
         if checks != Checks::Pending {
             let current = self.pull(r, branch, number).await?;
-            if current["head"]["sha"] != head
-                || current["base"]["sha"] != base
-                || current["state"] != "open"
-                || current["merged"] != false
-                || current["mergeable"] != data["mergeable"]
+            if current.head.sha != head
+                || current.base.sha != base
+                || current.state != Some(IssueState::Open)
+                || current.merged != Some(false)
+                || current.mergeable != mergeable
             {
                 return Err(Fault::Changed);
             }
@@ -354,29 +338,30 @@ impl Forge for Github {
     }
 
     async fn publish(&self, r: &Repo, branch: &str, title: &str, body: &str) -> Result<Pr> {
+        validate_branch(r, branch)?;
         let number = if let Some(number) = self.find(r, branch).await? {
             let existing = self.pull(r, branch, number).await?;
-            if existing["state"] == "open"
-                && existing["merged"] == false
-                && (existing["title"] != title || existing["body"] != body)
+            if existing.state == Some(IssueState::Open)
+                && existing.merged == Some(false)
+                && (existing.title.as_deref() != Some(title)
+                    || existing.body.as_deref() != Some(body))
             {
-                self.request(
-                    r,
-                    Operation::Edit(number, json!({"title":title,"body":body})),
-                )
-                .await?;
+                let _: Value = self
+                    .response(self.client.patch(
+                        format!("/repos/{}/pulls/{number}", r.github_repo),
+                        Some(&json!({"title":title,"body":body})),
+                    ))
+                    .await?;
             }
             number
         } else {
-            let created = self
-                .request(
-                    r,
-                    Operation::Create(
-                        json!({"title":title,"body":body,"head":branch,"base":r.base_branch}),
-                    ),
-                )
+            let created: Number = self
+                .response(self.client.post(
+                    format!("/repos/{}/pulls", r.github_repo),
+                    Some(&json!({"title":title,"body":body,"head":branch,"base":r.base_branch})),
+                ))
                 .await?;
-            created["number"].as_u64().ok_or_else(malformed)?
+            created.number
         };
         self.discover(r, branch, Some(number))
             .await?

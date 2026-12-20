@@ -1,0 +1,2 @@
+ALTER TABLE issue_dispatch ADD COLUMN parked INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE active_issues ADD COLUMN claim TEXT;

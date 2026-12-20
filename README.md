@@ -56,7 +56,15 @@ docker compose up -d
 docker compose logs -f looma
 ```
 
-Startup validates settings, opens and migrates SQLite, checks Linear and GitHub authorization, probes local Sandboxes API capabilities and reconciles saved jobs before dispatching. The Compose volume preserves the database and the controller's bare Git repositories across replacement of the controller container. To inspect state without dispatching, run `docker compose exec looma looma --config /etc/looma/settings.toml status`.
+Startup validates settings and checks Linear, GitHub and the local Sandboxes API. The Compose volume keeps SQLite and the controller's bare Git repositories across container replacement. Run `docker compose run --rm looma --config /etc/looma/settings.toml doctor` to check setup without dispatching work.
+
+Apalis runs issue steps from a durable SQLite queue. Linear polling discovers delegated Todo issues and schedules saved checkpoints for continuation. Apalis deduplicates active deliveries by issue ID and enforces the configured concurrency. Review and CI budgets are tracked per issue. Codex usage limits pause new turns until the saved cooldown expires.
+
+### Upgrade an existing controller
+
+Stop the controller and back up its Compose state volume before starting this version. The forward migration keeps the latest checkpoint per issue, including the recorded sandbox, branch, session, pending clarification and PR. It removes the historical workflow audit and operator-control tables. Old pending queue deliveries without a checkpoint are discovered again through Linear Todo. No database reset is required. Take issues out of delegation before upgrading if they were stopped only through the old operator CLI.
+
+Remove `service.min_free_mb`, `workflow.lease_seconds` and `workflow.max_retry_backoff_seconds` from older settings if present. Active work uses Linear delegation and statuses. Legacy native checkouts remain on disk and require manual recovery before their unpublished work can be moved into a sandbox.
 
 The [publish workflow](.github/workflows/publish.yml) builds `ghcr.io/iktrnch/looma` and tags the default branch `latest`. Its first successful run publishes the package. A package administrator must set visibility to public for anonymous pulls. Set `LOOMA_IMAGE` to use a versioned tag, an image digest or an image from another namespace. [GHCR access and visibility](https://docs.github.com/en/packages/learn-github-packages/about-permissions-for-github-packages)
 
@@ -76,10 +84,10 @@ Only Looma's controller can access the host management socket and its Linear/Git
 ## Develop and verify
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features
-cargo build --release
+cargo fmt --all
+cargo check --all-targets
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
 ```
 
 See [SPEC.md](SPEC.md) for workflow invariants and [ACCEPTANCE.md](ACCEPTANCE.md) for the local runtime test and remaining live acceptance checks.

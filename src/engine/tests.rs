@@ -16,10 +16,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tempfile::TempDir;
-use tokio::{
-    sync::Notify,
-    time::{Duration, sleep, timeout},
-};
+use tokio::time::{Duration, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 fn git(path: &Path, args: &[&str]) -> String {
@@ -66,7 +63,12 @@ struct Scenario {
     moved_at_claim: bool,
     delayed_first: bool,
     slow_calls: usize,
-    stall: Option<Arc<Notify>>,
+    hide_discovery: bool,
+    probe_calls: std::collections::HashMap<String, usize>,
+    probe_active: usize,
+    probe_peak: usize,
+    pause_turn: Option<Arc<tokio::sync::Notify>>,
+    attempt_ids: Vec<String>,
 }
 
 struct External(Mutex<Scenario>);
@@ -88,11 +90,14 @@ impl Tracker for External {
         .map(|name| (name.into(), state(name)))
         .collect())
     }
-    fn actor_id(&self) -> Option<&str> {
-        Some("looma-actor")
+    fn actor_id(&self) -> &str {
+        "looma-actor"
     }
     async fn issues(&self, _: &Repo, _: &str) -> Result<Vec<Issue>> {
         let mut s = self.0.lock().unwrap();
+        if s.hide_discovery {
+            return Ok(Vec::new());
+        }
         let mut page = vec![s.issue.clone()];
         if s.moved_at_claim {
             s.issue.state = state("In Review");
@@ -108,6 +113,28 @@ impl Tracker for External {
         Ok(page)
     }
     async fn issue(&self, id: &str) -> Result<Option<Issue>> {
+        if id.starts_with("probe-") {
+            let call = {
+                let mut s = self.0.lock().unwrap();
+                let calls = s.probe_calls.entry(id.into()).or_default();
+                *calls += 1;
+                let call = *calls;
+                s.probe_active += 1;
+                s.probe_peak = s.probe_peak.max(s.probe_active);
+                call
+            };
+            let delay = if id == "probe-orphan" && call == 1 {
+                60_000
+            } else {
+                300
+            };
+            sleep(Duration::from_millis(delay)).await;
+            self.0.lock().unwrap().probe_active -= 1;
+            if id == "probe-retry" && call == 1 {
+                return Err(Fault::Retry("mock tracker unavailable".into(), None));
+            }
+            return Ok(None);
+        }
         if id == "slow" {
             self.0.lock().unwrap().slow_calls += 1;
             sleep(Duration::from_millis(350)).await;
@@ -126,9 +153,6 @@ impl Tracker for External {
                 thread == parent && author == authorized && !comment.ours
             })
             .map(|(_, _, comment)| comment.clone()))
-    }
-    async fn comments(&self, _: &str) -> Result<Vec<Comment>> {
-        Ok(self.0.lock().unwrap().comments.clone())
     }
     async fn comment(&self, _: &str, marker: &str, body: &str) -> Result<String> {
         let mut s = self.0.lock().unwrap();
@@ -233,14 +257,14 @@ const REVIEW_SESSION: &str = "4d2713c9-9749-4048-b445-ee2ad978e751";
 const SESSION: &str = "c9458ed5-a4bf-4922-9413-eae98c11866f";
 #[async_trait]
 impl Runner for External {
-    async fn doctor(&self, _: &Agent) -> Result<()> {
-        Ok(())
-    }
     async fn execute(&self, request: Request) -> Result<Run> {
-        let stall = self.0.lock().unwrap().stall.take();
-        if let Some(entered) = stall {
-            assert_eq!(request.role, Role::Developer);
-            fs::write(request.workspace.join("partial"), "uncommitted work").unwrap();
+        let pause = {
+            let mut scenario = self.0.lock().unwrap();
+            scenario.attempt_ids.push(request.attempt_id.clone());
+            scenario.pause_turn.take()
+        };
+        if let Some(entered) = pause {
+            fs::write(request.workspace.join("retained"), "partial work").unwrap();
             entered.notify_one();
             request.cancel.cancelled().await;
             return Err(Fault::Cancelled);
@@ -279,12 +303,12 @@ impl Runner for External {
                     s.developer_questions -= 1;
                     return Ok(Run {
                         session: Some(SESSION.into()),
-                        output: json!({"status":"needs_input","summary":"clarification","tests":"","human_questions":[format!("Question {}", s.developers.len())],"limitations":[],"addressed":[],"disputed":[]}),
+                        output: json!({"status":"needs_input","summary":"clarification","tests":"","human_questions":[format!("Question {}", s.developers.len())],"limitations":[],"addressed":[],"disputed":[]}).to_string(),
                     });
                 }
                 Ok(Run {
                     session: Some(SESSION.into()),
-                    output: json!({"status":"candidate","summary":"updated index PRIVATE_KEY_FOR_TEST","tests":"cargo test passed","human_questions":if s.developer_has_questions {vec!["Which tenant?"]} else {vec![]},"limitations":[],"addressed":addressed,"disputed":[]}),
+                    output: json!({"status":"candidate","summary":"updated index PRIVATE_KEY_FOR_TEST","tests":"cargo test passed","human_questions":if s.developer_has_questions {vec!["Which tenant?"]} else {vec![]},"limitations":[],"addressed":addressed,"disputed":[]}).to_string(),
                 })
             }
             Role::Reviewer => {
@@ -310,7 +334,7 @@ impl Runner for External {
                     s.reviewer_question = false;
                     return Ok(Run {
                         session: Some(REVIEW_SESSION.into()),
-                        output: json!({"schema_version":1,"head_sha":head,"base_sha":base,"verdict":"needs_input","findings":[],"summary":"Clarify review criterion?","limitations":[]}),
+                        output: json!({"schema_version":1,"head_sha":head,"base_sha":base,"verdict":"needs_input","findings":[],"summary":"Clarify review criterion?","limitations":[]}).to_string(),
                     });
                 }
                 s.reviews.push((head.clone(), base.clone()));
@@ -324,7 +348,7 @@ impl Runner for External {
                 };
                 Ok(Run {
                     session: None,
-                    output: json!({"schema_version":1,"head_sha": if s.invalid_review {"bad".to_string()} else {head},"base_sha":base,"verdict":if reject{"changes_requested"}else{"approved"},"findings":findings,"summary":"checked all changes","limitations":[]}),
+                    output: json!({"schema_version":1,"head_sha": if s.invalid_review {"bad".to_string()} else {head},"base_sha":base,"verdict":if reject{"changes_requested"}else{"approved"},"findings":findings,"summary":"checked all changes","limitations":[]}).to_string(),
                 })
             }
         }
@@ -343,7 +367,6 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::parse(include_str!("../../looma.example.toml")).unwrap();
         cfg.service.workspace_root = dir.path().join("work");
-        cfg.service.min_free_mb = 1;
         cfg.service.database = dir.path().join("state.sqlite");
         fs::create_dir(&cfg.service.workspace_root).unwrap();
         let r = &mut cfg.repositories[0];
@@ -387,7 +410,12 @@ impl Fixture {
             moved_at_claim: false,
             delayed_first: false,
             slow_calls: 0,
-            stall: None,
+            hide_discovery: false,
+            probe_calls: Default::default(),
+            probe_active: 0,
+            probe_peak: 0,
+            pause_turn: None,
+            attempt_ids: Vec::new(),
         })));
         let store = Store::open(&cfg.service.database).await.unwrap();
         Self {
@@ -399,7 +427,6 @@ impl Fixture {
     }
     async fn start(&self) -> Engine {
         let store = Store::open(&self.cfg.service.database).await.unwrap();
-        store.recover().await.unwrap();
         Engine::new(
             self.cfg.clone(),
             store,
@@ -475,6 +502,9 @@ async fn exact_review_rework_restart_human_rework_and_human_merge() {
     let merged = f.until(&engine, Phase::Merged).await;
     assert!(merged.merged_at.is_some());
     assert_eq!(f.scenario().issue.state, state("Done"));
+    engine.tick().await.unwrap();
+    assert!(f.job().await.cleaned);
+    assert!(!merged.work.path.exists());
 }
 
 #[tokio::test]
@@ -512,8 +542,6 @@ async fn ci_budget_requires_explicit_requeue() {
         s.fail_ci = false;
     }
     let ready = f.until(&engine, Phase::ReadyForHuman).await;
-    assert_eq!(ready.epoch, blocked.epoch + 1);
-    assert_eq!(ready.generation, blocked.generation);
     assert_eq!(ready.work.path, blocked.work.path);
 }
 
@@ -524,7 +552,7 @@ async fn stale_verdict_never_opens_human_review() {
     let engine = f.start().await;
     let blocked = f.until(&engine, Phase::Blocked).await;
     assert_eq!(f.scenario().issue.state, state("Blocked"));
-    assert!(blocked.ready.is_empty());
+    assert!(blocked.last_ready.is_none());
     assert_eq!(f.scenario().reviews.len(), 1);
 }
 
@@ -540,12 +568,10 @@ async fn restart_after_uncertain_comment_reconciles_before_dispatch() {
         }
     }
     drop(engine);
-    let mut interrupted = f.job().await;
-    assert_eq!(interrupted.retries, 1);
+    let interrupted = f.job().await;
     let notice = interrupted.pending.as_ref().unwrap().clone();
     assert!(f.scenario().developers.is_empty());
     // Advance the persisted deadline without relying on wall clock sleeps.
-    interrupted.next = 0;
     f.store.save(&interrupted).await.unwrap();
     let engine = f.start().await;
     f.until(&engine, Phase::ReadyForHuman).await;
@@ -622,12 +648,10 @@ async fn recover_approved_review_before_readiness_without_rerunning() {
         }
     }
     drop(engine);
-    let mut reviewed = f.job().await;
+    let reviewed = f.job().await;
     assert!(reviewed.pending.is_some());
-    assert_eq!(
-        reviewed.evidence.as_ref().unwrap().review.verdict,
-        crate::output::Verdict::Approved
-    );
+    assert_eq!(reviewed.phase, Phase::Publishing);
+    assert!(reviewed.approved_spec.is_some());
     assert!(f.scenario().pr.is_none());
     assert!(
         !f.scenario()
@@ -635,7 +659,6 @@ async fn recover_approved_review_before_readiness_without_rerunning() {
             .iter()
             .any(|c| c.body.contains("PR ready for human review"))
     );
-    reviewed.next = 0;
     f.store.save(&reviewed).await.unwrap();
     let engine = f.start().await;
     f.until(&engine, Phase::ReadyForHuman).await;
@@ -706,8 +729,7 @@ async fn durable_review_replayed_after_post_review_pr_outage() {
         }
     }
     drop(engine);
-    let mut job = f.job().await;
-    assert_eq!(job.retries, 1);
+    let job = f.job().await;
     assert_eq!(f.scenario().reviews.len(), 1);
     assert!(
         !f.scenario()
@@ -715,7 +737,6 @@ async fn durable_review_replayed_after_post_review_pr_outage() {
             .iter()
             .any(|c| c.body.contains("PR ready for human review"))
     );
-    job.next = 0;
     f.store.save(&job).await.unwrap();
     let engine = f.start().await;
     let ready = f.until(&engine, Phase::ReadyForHuman).await;
@@ -802,33 +823,10 @@ async fn explicit_requeue_after_operator_sync_revalidates_the_same_pr() {
     let ready = f.until(&engine, Phase::ReadyForHuman).await;
     let s = f.scenario();
     assert_eq!(s.creates, 1);
-    assert_eq!(ready.generation, first.generation);
+    assert_eq!(ready.work.branch, first.work.branch);
     assert_eq!(s.reviews.len(), 2);
     assert!(ready.approved(s.pr.as_ref().unwrap()));
     git(path, &["merge-base", "--is-ancestor", &operator, "HEAD"]);
-}
-
-#[tokio::test]
-async fn interrupted_developer_is_not_replaced_over_partial_work() {
-    let f = Fixture::new().await;
-    let entered = Arc::new(Notify::new());
-    f.scenario().stall = Some(entered.clone());
-    let engine = f.start().await;
-    let task = tokio::spawn(async move { engine.tick().await });
-    timeout(Duration::from_secs(5), entered.notified())
-        .await
-        .unwrap();
-    task.abort();
-    assert!(task.await.unwrap_err().is_cancelled());
-    let engine = f.start().await;
-    let blocked = f.until(&engine, Phase::Blocked).await;
-    assert_eq!(f.scenario().issue.state, state("Blocked"));
-    assert_eq!(
-        fs::read_to_string(blocked.work.path.join("partial")).unwrap(),
-        "uncommitted work"
-    );
-    assert!(f.scenario().developers.is_empty());
-    assert!(f.scenario().pr.is_none());
 }
 
 #[tokio::test]
@@ -854,10 +852,9 @@ async fn changed_spec_during_dependency_wait_invalidates_saved_run() {
     f.scenario().lose_reply = Some("checked all changes");
     engine.tick().await.unwrap();
     engine.tick().await.unwrap();
-    let mut j = f.job().await;
-    assert!(j.evidence.is_some());
+    let j = f.job().await;
+    assert!(j.approved_spec.is_some());
     assert!(j.pending.is_some());
-    j.next = 0;
     f.store.save(&j).await.unwrap();
     {
         let mut s = f.scenario();
@@ -871,23 +868,6 @@ async fn changed_spec_during_dependency_wait_invalidates_saved_run() {
     f.scenario().issue.blockers.clear();
     f.until(&engine, Phase::ReadyForHuman).await;
     assert_eq!(f.scenario().reviews.len(), 2);
-}
-
-#[tokio::test]
-async fn opt_out_discards_pending_messages_and_state_writes() {
-    let f = Fixture::new().await;
-    let engine = f.start().await;
-    f.scenario().lose_reply = Some("Implementation started");
-    engine.tick().await.unwrap();
-    let mut j = f.job().await;
-    j.next = 0;
-    f.store.save(&j).await.unwrap();
-    f.scenario().issue.delegate = None;
-    engine.tick().await.unwrap();
-    f.scenario().issue.delegate = Some("looma-actor".into());
-    engine.tick().await.unwrap();
-    assert_eq!(f.scenario().issue.state, state("Todo"));
-    assert!(f.job().await.pending.is_none());
 }
 
 #[tokio::test]
@@ -921,7 +901,6 @@ async fn failing_manual_sync_does_not_repeat_requeue() {
     for _ in 0..4 {
         engine.tick().await.unwrap();
     }
-    assert_eq!(f.job().await.epoch, 1);
     assert_eq!(f.scenario().issue.state, state("Blocked"));
 }
 
@@ -940,7 +919,7 @@ async fn early_merge(native_done: bool) {
     let engine = f.start().await;
     let mut j = f.until(&engine, Phase::AwaitingCI).await;
     j.phase = Phase::Publishing;
-    j.stage = "publish PR".into();
+    j.published_attempt = true;
     j.pr = None;
     f.store.save(&j).await.unwrap();
     {
@@ -969,10 +948,7 @@ async fn invalid_developer_output_retains_the_session_for_requeue() {
     let engine = f.start().await;
     f.scenario().developer_has_questions = true;
     let blocked = f.until(&engine, Phase::Blocked).await;
-    assert_eq!(
-        blocked.session.as_ref().map(|(_, id)| id.as_str()),
-        Some(SESSION)
-    );
+    assert_eq!(blocked.session.as_deref(), Some(SESSION));
     assert!(blocked.work.path.join("change").is_file());
     assert_eq!(f.scenario().creates, 0);
 
@@ -1014,7 +990,6 @@ async fn resumes_two_developer_questions_and_a_reviewer_question_across_restarts
         .unwrap();
     let first_id = first.comment_id.unwrap();
     assert_eq!(first.session, SESSION);
-    assert!(f.store.active().await.unwrap().is_empty());
     reply(&f, "different-thread", "human", false, "unrelated");
     reply(&f, &first_id, "different-user", false, "unauthorized");
     reply(&f, &first_id, "human", true, "automation");
@@ -1063,23 +1038,6 @@ async fn resumes_two_developer_questions_and_a_reviewer_question_across_restarts
 }
 
 #[tokio::test]
-async fn cancellation_takes_effect_during_a_github_outage() {
-    let f = Fixture::new().await;
-    let engine = f.start().await;
-    let ready = f.until(&engine, Phase::ReadyForHuman).await;
-    {
-        let mut scenario = f.scenario();
-        scenario.deny_pr = true;
-        scenario.issue.state = state("Canceled");
-    }
-    let canceled = f.until(&engine, Phase::Cancelled).await;
-    assert_eq!(canceled.pr.unwrap().number, ready.pr.unwrap().number);
-    assert!(canceled.work.path.exists());
-    assert!(!canceled.cleaned);
-    assert_eq!(f.scenario().issue.state, state("Canceled"));
-}
-
-#[tokio::test]
 async fn todo_requeue_preserves_undelivered_review_findings() {
     let f = Fixture::new().await;
     f.scenario().request_change = true;
@@ -1091,13 +1049,12 @@ async fn todo_requeue_preserves_undelivered_review_findings() {
             break;
         }
     }
-    let mut job = f.job().await;
+    let job = f.job().await;
     assert_eq!(job.phase, Phase::Developing);
     assert_eq!(
         job.feedback.as_deref(),
-        job.pending.as_ref().map(|notice| notice.marker.as_str())
+        job.pending.as_ref().map(|notice| notice.body.as_str())
     );
-    job.next = 0;
     f.store.save(&job).await.unwrap();
     f.scenario().issue.state = state("Todo");
     let engine = f.start().await;
@@ -1113,4 +1070,269 @@ async fn todo_requeue_preserves_undelivered_review_findings() {
             .count(),
         1
     );
+}
+
+async fn wait_for(f: &Fixture, predicate: impl Fn(&Scenario) -> bool) {
+    timeout(Duration::from_secs(12), async {
+        while !predicate(&f.scenario()) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("dispatch did not reach the expected state");
+}
+
+#[tokio::test]
+async fn apalis_retries_failed_delivery_and_enforces_worker_capacity() {
+    let mut f = Fixture::new().await;
+    f.cfg.service.max_concurrent_issues = 2;
+    f.scenario().hide_discovery = true;
+    let engine = f.start().await;
+    let repo = &f.cfg.repositories[0].key;
+    for issue in ["probe-retry", "probe-first", "probe-second", "probe-third"] {
+        enqueue(&f, issue, repo).await;
+    }
+    let stop = CancellationToken::new();
+    let shutdown = stop.clone();
+    let daemon = tokio::spawn(async move { engine.run(shutdown).await });
+    wait_for(&f, |s| {
+        s.probe_calls.len() == 4
+            && s.probe_calls.get("probe-retry") == Some(&2)
+            && s.probe_active == 0
+    })
+    .await;
+    stop.cancel();
+    daemon.await.unwrap().unwrap();
+    assert_eq!(f.scenario().probe_peak, 2);
+}
+
+#[tokio::test]
+async fn apalis_recovers_orphaned_delivery_after_controller_restart() {
+    let f = Fixture::new().await;
+    f.scenario().hide_discovery = true;
+    let first = f.start().await;
+    let issue = "probe-orphan";
+    let repo = &f.cfg.repositories[0].key;
+    enqueue(&f, issue, repo).await;
+
+    let crashed = tokio::spawn(async move { first.run(CancellationToken::new()).await });
+    wait_for(&f, |s| s.probe_calls.get(issue) == Some(&1)).await;
+    crashed.abort();
+    assert!(crashed.await.unwrap_err().is_cancelled());
+    f.scenario().probe_active = 0;
+
+    let engine = f.start().await;
+    let stop = CancellationToken::new();
+    let shutdown = stop.clone();
+    let daemon = tokio::spawn(async move { engine.run(shutdown).await });
+    wait_for(&f, |s| {
+        s.probe_calls.get(issue) == Some(&2) && s.probe_active == 0
+    })
+    .await;
+    stop.cancel();
+    daemon.await.unwrap().unwrap();
+}
+
+async fn enqueue(f: &Fixture, issue: &str, repo: &str) {
+    use crate::store::Dispatch;
+    f.store
+        .enqueue(
+            &[Dispatch {
+                issue: issue.into(),
+                repository: repo.into(),
+            }],
+            4,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_discovery_keeps_one_active_apalis_delivery() {
+    let mut f = Fixture::new().await;
+    f.cfg.service.poll_interval_seconds = 1;
+    f.scenario().hide_discovery = true;
+    let engine = f.start().await;
+    let repo = &f.cfg.repositories[0].key;
+    enqueue(&f, "probe-orphan", repo).await;
+    let stop = CancellationToken::new();
+    let daemon = tokio::spawn({
+        let stop = stop.clone();
+        async move { engine.run(stop).await }
+    });
+    wait_for(&f, |s| s.probe_calls.get("probe-orphan") == Some(&1)).await;
+    enqueue(&f, "probe-orphan", repo).await;
+    enqueue(&f, "probe-orphan", repo).await;
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(f.scenario().probe_calls["probe-orphan"], 1);
+    daemon.abort();
+    let _ = daemon.await;
+}
+
+#[tokio::test]
+async fn restoring_delegation_resumes_the_retained_issue() {
+    let f = Fixture::new().await;
+    let engine = f.start().await;
+    let reviewing = f.until(&engine, Phase::Reviewing).await;
+    f.scenario().issue.delegate = None;
+    f.until(&engine, Phase::Cancelled).await;
+    assert!(f.scenario().reviews.is_empty());
+    assert!(f.scenario().pr.is_none());
+    f.scenario().issue.delegate = Some("looma-actor".into());
+    let resumed = f.until(&engine, Phase::ReadyForHuman).await;
+    assert_eq!(resumed.work.path, reviewing.work.path);
+    assert_eq!(resumed.work.branch, reviewing.work.branch);
+    assert_eq!(resumed.session, reviewing.session);
+    assert_eq!(f.scenario().creates, 1);
+}
+
+#[tokio::test]
+async fn crash_during_development_redelivers_the_saved_turn() {
+    restart_during_development(false).await;
+}
+
+#[tokio::test]
+async fn controller_shutdown_preserves_the_saved_turn_for_reattachment() {
+    restart_during_development(true).await;
+}
+
+async fn restart_during_development(graceful: bool) {
+    let mut f = Fixture::new().await;
+    f.cfg.service.poll_interval_seconds = 1;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    f.scenario().pause_turn = Some(entered.clone());
+    let engine = f.start().await;
+    let shutdown = CancellationToken::new();
+    let first = tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move { engine.run(shutdown).await }
+    });
+    timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    let active = f.job().await;
+    assert_eq!(active.phase, Phase::Developing);
+    if graceful {
+        shutdown.cancel();
+        first.await.unwrap().unwrap();
+        assert_eq!(f.job().await.attempt, active.attempt);
+    } else {
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+    }
+
+    let engine = f.start().await;
+    let stop = CancellationToken::new();
+    let second = tokio::spawn({
+        let stop = stop.clone();
+        async move { engine.run(stop).await }
+    });
+    wait_for(&f, |s| {
+        s.comments
+            .iter()
+            .any(|c| c.body.contains("PR ready for human review"))
+    })
+    .await;
+    stop.cancel();
+    second.await.unwrap().unwrap();
+    let ready = f.job().await;
+    assert_eq!(ready.work.path, active.work.path);
+    assert_eq!(
+        fs::read_to_string(ready.work.path.join("retained")).unwrap(),
+        "partial work"
+    );
+    let scenario = f.scenario();
+    assert_eq!(scenario.attempt_ids[0], scenario.attempt_ids[1]);
+    assert_eq!(scenario.creates, 1);
+}
+
+#[tokio::test]
+async fn migrates_latest_active_checkpoint_with_sandbox_and_session() {
+    use sqlx::sqlite::SqliteConnectOptions;
+    let fixture = Fixture::new().await;
+    let engine = fixture.start().await;
+    let job = fixture.until(&engine, Phase::ReadyForHuman).await;
+    let migrations = tempfile::tempdir().unwrap();
+    for file in fs::read_dir("migrations").unwrap() {
+        let file = file.unwrap();
+        if !file.file_name().to_string_lossy().starts_with("0008") {
+            fs::copy(file.path(), migrations.path().join(file.file_name())).unwrap();
+        }
+    }
+    let db = fixture._dir.path().join("old.sqlite");
+    let pool = sqlx::SqlitePool::connect_with(
+        SqliteConnectOptions::new()
+            .filename(&db)
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
+    sqlx::migrate::Migrator::new(migrations.path())
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    let mut data = serde_json::to_value(&job).unwrap();
+    data["session"] = json!(["codex", SESSION]);
+    let (head, base) = (job.head.as_deref().unwrap(), job.base.as_deref().unwrap());
+    data["evidence"] = json!({"specification": job.approved_spec,
+        "review":{"verdict":"approved","head_sha":head,"base_sha":base}});
+    data["ready"] = json!([format!("{head}:{base}")]);
+
+    for generation in [1, 2] {
+        data["work"]["sandbox"] = json!(format!("worker-{generation}"));
+        sqlx::query("INSERT INTO issue_jobs VALUES(?,?,?)")
+            .bind(&job.issue.id)
+            .bind(generation)
+            .bind(data.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let store = Store::open(&db).await.unwrap();
+    let migrated = store.checkpoint(&job.issue.id).await.unwrap().unwrap();
+    assert_eq!(migrated.work.sandbox.as_deref(), Some("worker-2"));
+    assert_eq!(migrated.session.as_deref(), Some(SESSION));
+    assert_eq!(migrated.work.branch, job.work.branch);
+    assert!(migrated.approved(migrated.pr.as_ref().unwrap()));
+    assert_eq!(migrated.last_ready, Some((head.into(), base.into())));
+    assert_eq!(migrated.pr.unwrap().number, job.pr.unwrap().number);
+}
+
+#[tokio::test]
+async fn removing_delegation_interrupts_an_active_turn() {
+    let mut f = Fixture::new().await;
+    f.cfg.service.poll_interval_seconds = 1;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    f.scenario().pause_turn = Some(entered.clone());
+    let engine = f.start().await;
+    let stop = CancellationToken::new();
+    let daemon = tokio::spawn({
+        let stop = stop.clone();
+        async move { engine.run(stop).await }
+    });
+    timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    f.scenario().issue.delegate = None;
+    timeout(Duration::from_secs(5), async {
+        while f.job().await.phase != Phase::Cancelled {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(f.scenario().developers.is_empty());
+    assert!(f.scenario().pr.is_none());
+    f.scenario().issue.delegate = Some("looma-actor".into());
+    wait_for(&f, |s| {
+        s.comments
+            .iter()
+            .any(|c| c.body.contains("PR ready for human review"))
+    })
+    .await;
+    stop.cancel();
+    daemon.await.unwrap().unwrap();
+    assert_eq!(f.scenario().creates, 1);
 }

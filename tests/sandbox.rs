@@ -109,11 +109,6 @@ async fn adopts_named_sandbox_across_pages_without_creating_another() {
             "/v0/sandboxes?limit=100&filter=display_name%3Dissue-a&page_cursor=next+%2F",
             json!({"sandboxes": [{"id": "id-a", "display_name": "issue-a", "status": "stopped"}]}),
         ),
-        response(
-            "GET",
-            "/v0/sandboxes/id-a",
-            json!({"id": "id-a", "display_name": "issue-a", "status": "stopped"}),
-        ),
     ])
     .await;
     assert_eq!(
@@ -155,18 +150,11 @@ async fn polls_only_operation_locations_on_the_management_socket() {
         ];
         let valid = location.starts_with("/v0/operations/sandbox-create-");
         if valid {
-            exchanges.extend([
-                response(
-                    "GET",
-                    location,
-                    json!({"resource":"/v0/sandboxes/id-a", "status":"succeeded", "done":true}),
-                ),
-                response(
-                    "GET",
-                    "/v0/sandboxes/id-a",
-                    json!({"id":"id-a", "display_name":"issue-a", "status":"running"}),
-                ),
-            ]);
+            exchanges.extend([response(
+                "GET",
+                location,
+                json!({"resource":"/v0/sandboxes/id-a", "status":"succeeded", "done":true}),
+            )]);
         }
         let (_directory, client, mock) = unix_mock(exchanges).await;
         let result = client
@@ -248,6 +236,55 @@ async fn rejects_oversize_download_and_malformed_output() {
             .is_err()
     );
     assert!(client.output("id-a", "proc-a", 0).await.is_err());
+    mock.await.unwrap();
+}
+
+#[tokio::test]
+async fn cleanup_checks_the_saved_worker_identity_before_deleting() {
+    use looma::{
+        config::{Config, hash},
+        domain::Work,
+        workspace::Git,
+    };
+
+    let stem = "TEST-1-worker";
+    let deployment = "fixture";
+    let name = format!("looma-{:.48}", hash(format!("{deployment}/{stem}")));
+    let (dir, sandbox, mock) = unix_mock(vec![
+        response(
+            "GET",
+            "/v0/sandboxes/saved",
+            json!({"id":"saved","display_name":"another-issue","status":"stopped"}),
+        ),
+        response(
+            "GET",
+            "/v0/sandboxes/saved",
+            json!({"id":"saved","display_name":name,"status":"stopped"}),
+        ),
+        response("DELETE", "/v0/sandboxes/saved?force=true", json!({})),
+    ])
+    .await;
+    let cfg = Config::parse(include_str!("../looma.example.toml")).unwrap();
+    let git = Git::for_sandbox(
+        dir.path().into(),
+        "Looma".into(),
+        "looma@example.org".into(),
+        Duration::from_secs(5),
+        sandbox,
+        String::new(),
+        String::new(),
+    );
+    let work = Work {
+        sandbox: Some("saved".into()),
+        path: dir.path().join(stem),
+        branch: format!("looma/{stem}"),
+    };
+    std::fs::create_dir(&work.path).unwrap();
+    let repo = &cfg.repositories[0];
+    assert!(git.cleanup(repo, &work, deployment).await.is_err());
+    assert!(work.path.is_dir());
+    git.cleanup(repo, &work, deployment).await.unwrap();
+    assert!(!work.path.exists());
     mock.await.unwrap();
 }
 
@@ -453,7 +490,7 @@ async fn real_codex_session_resumes_after_stop() {
             ))
             .await
             .unwrap();
-        assert_eq!(first.output["summary"], marker);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&first.output).unwrap()["summary"], marker);
         let session = first.session.expect("developer session ID");
         client.stop(&id).await.unwrap();
         client.start(&id).await.unwrap();
@@ -467,7 +504,7 @@ async fn real_codex_session_resumes_after_stop() {
             ))
             .await
             .unwrap();
-        assert_eq!(resumed.output["summary"], marker);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&resumed.output).unwrap()["summary"], marker);
         assert_eq!(resumed.session.as_deref(), Some(session.as_str()));
 
         let review = runner
@@ -482,7 +519,7 @@ async fn real_codex_session_resumes_after_stop() {
             ))
             .await
             .unwrap();
-        assert_eq!(review.output["summary"], "fresh reviewer");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&review.output).unwrap()["summary"], "fresh reviewer");
     })
     .await;
     let cleanup = client.delete(&id).await;

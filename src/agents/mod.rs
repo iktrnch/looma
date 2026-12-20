@@ -1,7 +1,7 @@
 //! Run Codex inside a persistent issue sandbox and consume its JSONL events.
 
 use crate::{
-    domain::{Agent, Fault, Request, Result, Run, Runner},
+    domain::{Fault, Request, Result, Run, Runner},
     output,
     sandbox::{Process, Sandbox},
 };
@@ -12,7 +12,6 @@ use uuid::Uuid;
 
 mod codex;
 mod stream;
-mod strict;
 #[cfg(test)]
 mod tests;
 
@@ -81,9 +80,6 @@ impl Codex {
             .await
             .map_err(|_| retry("Codex idle deadline"))??;
             let received = out.stdout.len() + out.stderr.len();
-            if out.next < cursor || (received != 0 && out.next == cursor) {
-                return Err(block("Codex output cursor did not advance"));
-            }
             total += received;
             if total > MAX_OUTPUT {
                 return Err(block("Codex output exceeds the transport limit"));
@@ -108,9 +104,11 @@ impl Codex {
             cursor = out.next;
         }
     }
-
-    async fn cancel_known(&self, r: &Request, process: &Process) -> Result<()> {
-        self.sandbox.cancel(&r.sandbox_id, &process.id).await
+    async fn cancel_attempt(&self, sandbox_id: &str, attempt_id: &str) -> Result<()> {
+        if let Some(process) = self.sandbox.find_process(sandbox_id, attempt_id).await? {
+            self.sandbox.cancel(sandbox_id, &process.id).await?;
+        }
+        Ok(())
     }
 }
 
@@ -124,29 +122,8 @@ fn block(reason: &str) -> Fault {
 
 #[async_trait]
 impl Runner for Codex {
-    async fn doctor(&self, agent: &Agent) -> Result<()> {
-        if agent.model.as_ref().is_some_and(|name| {
-            name.is_empty()
-                || name.len() > 128
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_./:".contains(&b))
-        }) {
-            return Err(block("invalid Codex model name"));
-        }
-        Ok(())
-    }
-
-    async fn cancel_attempt(&self, sandbox_id: &str, attempt_id: &str) -> Result<()> {
-        if let Some(process) = self.sandbox.find_process(sandbox_id, attempt_id).await? {
-            self.sandbox.cancel(sandbox_id, &process.id).await?;
-        }
-        Ok(())
-    }
-
     #[tracing::instrument(skip_all, fields(attempt_id=%r.attempt_id, role=?r.role))]
     async fn execute(&self, r: Request) -> Result<Run> {
-        self.doctor(&r.agent).await?;
         if r.prompt.len() > MAX_PROMPT {
             return Err(block("Codex prompt exceeds the transport limit"));
         }
@@ -162,33 +139,28 @@ impl Runner for Codex {
         {
             return Err(Fault::Resume);
         }
-        let deadline = Instant::now() + r.timeout;
-        let start = tokio::select! {
-            biased;
-            _ = r.cancel.cancelled() => Err(Fault::Cancelled),
-            _ = sleep_until(deadline) => Err(retry("Codex launch deadline")),
-            process = self.start(&r, attempt, cwd) => process,
-        };
-        let process = match start {
-            Ok(process) => process,
-            Err(error) => {
-                // The daemon might have received the start request before the
-                // client stopped waiting. Reconcile by the persisted tag.
-                self.cancel_attempt(&r.sandbox_id, &r.attempt_id).await?;
-                return Err(error);
-            }
-        };
+        let mut process = None;
         let result = tokio::select! {
             biased;
             _ = r.cancel.cancelled() => Err(Fault::Cancelled),
-            _ = sleep_until(deadline) => Err(retry("Codex run deadline")),
-            result = self.collect(&r, &process) => result,
+            _ = sleep_until(Instant::now() + r.timeout) => Err(retry("Codex deadline")),
+            result = async {
+                let running = self.start(&r, attempt, cwd).await?;
+                let running = process.insert(running);
+                self.collect(&r, running).await
+            } => result,
         };
         if result.is_err() {
-            self.cancel_known(&r, &process).await?;
+            if let Some(process) = &process {
+                self.sandbox.cancel(&r.sandbox_id, &process.id).await?;
+            } else if matches!(result, Err(Fault::Cancelled)) {
+                self.cancel_attempt(&r.sandbox_id, &r.attempt_id).await?;
+            }
         }
         match result {
-            Err(Fault::Retry(reason, after)) => Err(Fault::TurnRetry(reason, after)),
+            Err(Fault::Retry(reason, after)) if process.is_some() => {
+                Err(Fault::TurnRetry(reason, after))
+            }
             other => other,
         }
     }

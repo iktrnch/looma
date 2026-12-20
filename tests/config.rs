@@ -15,10 +15,6 @@ fn validates_scope_and_execution_settings() {
         ("= 2\n", "= 0\n"),
         ("[\"test\"]", "[]"),
         ("client_secret", "api_key"),
-        (
-            "max_review_rounds = 5",
-            "max_review_rounds = 5\nauto_merge = true",
-        ),
     ] {
         assert!(Config::parse(&SAMPLE.replace(from, to)).is_err(), "{from}");
     }
@@ -31,25 +27,4 @@ fn validates_scope_and_execution_settings() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(Config::parse(&format!("{SAMPLE}\n[[repositories]]\n{team_wide}")).is_err());
-}
-
-#[test]
-fn reports_missing_statuses_with_linear_categories() {
-    use looma::config::{MissingStatuses, StatusCategory::*};
-    let cfg = Config::parse(SAMPLE).unwrap();
-    let states = ["Todo", "In Progress", "Done", "Canceled"]
-        .into_iter()
-        .enumerate()
-        .map(|(id, name)| (name.into(), id.to_string()))
-        .collect::<Vec<_>>();
-    let error = cfg.linear.resolve(&states).unwrap_err();
-    let missing = error.downcast_ref::<MissingStatuses>().unwrap();
-    assert_eq!(
-        missing
-            .0
-            .iter()
-            .map(|s| (s.name.as_str(), s.category))
-            .collect::<Vec<_>>(),
-        [("In Review", Started), ("Blocked", Started)]
-    );
 }

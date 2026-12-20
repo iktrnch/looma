@@ -10,17 +10,13 @@ pub enum Status {
     Failed,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Development {
     pub status: Status,
     pub summary: String,
     pub tests: String,
     pub limitations: Vec<String>,
-    // Older stored developer results called these "decisions".
     #[serde(alias = "decisions")]
     pub human_questions: Vec<String>,
-    pub addressed: Vec<String>,
-    pub disputed: Vec<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -82,9 +78,7 @@ pub fn schema(role: Role) -> Value {
                 "type": "array",
                 "items": string,
                 "description": "Return exactly one question for needs_input. Otherwise return an empty array."
-            },
-            "addressed": list,
-            "disputed": list
+            }
         })),
         Role::Reviewer => {
             let finding = object(
@@ -99,13 +93,13 @@ pub fn schema(role: Role) -> Value {
 fn invalid() -> Fault {
     Fault::Block("missing, contradictory or invalid structured agent output".into())
 }
-fn decode<T: serde::de::DeserializeOwned>(v: Value) -> Result<T> {
-    if v.to_string().len() > 20000 {
+fn decode<T: serde::de::DeserializeOwned>(v: &str) -> Result<T> {
+    if v.len() > 20000 {
         return Err(invalid());
     }
-    serde_json::from_value(v).map_err(|_| invalid())
+    serde_json::from_str(v).map_err(|_| invalid())
 }
-pub fn development(v: Value) -> Result<Development> {
+pub fn development(v: &str) -> Result<Development> {
     let d: Development = decode(v).map_err(|_| {
         Fault::Block("developer response did not match the structured output contract".into())
     })?;
@@ -135,7 +129,7 @@ pub fn development(v: Value) -> Result<Development> {
     }
     Ok(d)
 }
-pub fn review(v: Value, head: &str, base: &str) -> Result<Review> {
+pub fn review(v: &str, head: &str, base: &str) -> Result<Review> {
     let r: Review = decode(v)?;
     let blocked = r.findings.iter().any(|f| f.severity != Severity::Advisory);
     if r.schema_version != 1
@@ -158,4 +152,37 @@ pub fn review(v: Value, head: &str, base: &str) -> Result<Review> {
         return Err(invalid());
     }
     Ok(r)
+}
+
+impl Development {
+    pub(crate) fn redact(&mut self, clean: impl Fn(&str) -> String) {
+        for value in [&mut self.summary, &mut self.tests]
+            .into_iter()
+            .chain(&mut self.human_questions)
+            .chain(&mut self.limitations)
+        {
+            *value = clean(value);
+        }
+    }
+}
+
+impl Review {
+    pub(crate) fn redact(&mut self, clean: impl Fn(&str) -> String) {
+        self.summary = clean(&self.summary);
+        for value in self
+            .limitations
+            .iter_mut()
+            .chain(self.findings.iter_mut().flat_map(|f| {
+                [
+                    &mut f.title,
+                    &mut f.path,
+                    &mut f.evidence,
+                    &mut f.impact,
+                    &mut f.requested_change,
+                ]
+            }))
+        {
+            *value = clean(value);
+        }
+    }
 }

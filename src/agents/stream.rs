@@ -1,4 +1,4 @@
-use super::{block, codex, strict};
+use super::block;
 use crate::domain::{Fault, Request, Result, Run};
 use serde_json::Value;
 use uuid::Uuid;
@@ -9,18 +9,18 @@ const MAX_EVENT: usize = 4 * 1024 * 1024;
 pub(super) struct Stream {
     line: Vec<u8>,
     session: Option<String>,
-    pub result: Option<Value>,
-    pub complete: bool,
-    pub started: bool,
-    pub failure: Option<Fault>,
+    result: Option<String>,
+    complete: bool,
+    started: bool,
+    failure: Option<Fault>,
 }
 
-pub(super) fn invalid() -> Fault {
+fn invalid() -> Fault {
     block("incomplete or invalid Codex event stream")
 }
 
 impl Stream {
-    pub fn session(&mut self, r: &Request, id: &Value) -> Result<()> {
+    fn session(&mut self, r: &Request, id: &Value) -> Result<()> {
         let id = id
             .as_str()
             .filter(|s| Uuid::parse_str(s).is_ok())
@@ -39,16 +39,17 @@ impl Stream {
     pub fn finish(mut self, r: &Request, exit: i32, stderr: &[u8]) -> Result<Run> {
         if exit != 0 {
             // A launch error before any JSONL is reported on stderr.
-            return Err(self.failure.take().unwrap_or_else(|| {
-                codex::exit_failure(r, &String::from_utf8_lossy(stderr), exit)
-            }));
+            return Err(self
+                .failure
+                .take()
+                .unwrap_or_else(|| failure(r, &String::from_utf8_lossy(stderr), None)));
         }
         let line = std::mem::take(&mut self.line);
         self.event_line(r, &line)?;
         if !self.complete {
             return Err(self.failure.take().unwrap_or_else(invalid));
         }
-        let output = self.result.filter(Value::is_object).ok_or_else(invalid)?;
+        let output = self.result.ok_or_else(invalid)?;
         let session = self.session.ok_or_else(invalid)?;
         Ok(Run {
             session: Some(session),
@@ -62,11 +63,9 @@ impl Stream {
                 return Err(block("Codex event exceeds the transport limit"));
             }
             self.line.extend_from_slice(bytes);
-            if self.line.last() == Some(&b'\n') {
-                let mut line = std::mem::take(&mut self.line);
+            if bytes.ends_with(b"\n") {
+                let line = std::mem::take(&mut self.line);
                 self.event_line(r, &line)?;
-                line.clear();
-                self.line = line;
             }
         }
         Ok(())
@@ -76,23 +75,41 @@ impl Stream {
         if bytes.iter().all(u8::is_ascii_whitespace) {
             return Ok(());
         }
-        let event = strict::parse(bytes).map_err(|_| invalid())?;
+        let event = serde_json::from_slice::<Value>(bytes).map_err(|_| invalid())?;
         let kind = event["type"].as_str().ok_or_else(invalid)?;
-        codex::event(self, r, kind, &event)?;
         if self.complete {
-            let usage = &event["usage"];
-            tracing::info!(
-                input_tokens = usage["input_tokens"].as_u64(),
-                output_tokens = usage["output_tokens"].as_u64(),
-                usage_unknown = !usage.is_object(),
-                "Codex usage"
-            );
+            return Err(invalid());
+        }
+        match kind {
+            "thread.started" => self.session(r, &event["thread_id"])?,
+            "turn.started" if !self.started => self.started = true,
+            "turn.started" => return Err(invalid()),
+            "item.completed" if event["item"]["type"] == "agent_message" => {
+                let text = event["item"]["text"].as_str().ok_or_else(invalid)?;
+                self.result = Some(text.to_owned());
+            }
+            "turn.completed" if self.started => self.complete = true,
+            "error" | "turn.failed" => {
+                let error = failure(
+                    r,
+                    &event.to_string(),
+                    event["retry_after"]
+                        .as_u64()
+                        .or_else(|| event["error"]["retry_after"].as_u64()),
+                );
+                // A reconnect can emit an error event before a successful turn.
+                // Keep the classification until seeing the final process status.
+                if kind == "turn.failed" || !matches!(error, Fault::Retry(..)) {
+                    self.failure = Some(error);
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
 }
 
-pub(super) fn failure(r: &Request, text: &str, after: Option<u64>) -> Fault {
+fn failure(r: &Request, text: &str, after: Option<u64>) -> Fault {
     let msg = text.to_ascii_lowercase();
     let has = |keys: &[&str]| keys.iter().any(|key| msg.contains(key));
     if has(&[

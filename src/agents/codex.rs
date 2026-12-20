@@ -1,6 +1,4 @@
-use super::stream::{Stream, failure, invalid};
-use crate::domain::{Fault, Request, Result, Role};
-use serde_json::Value;
+use crate::domain::{Request, Role};
 
 // All input reaches the wrapper as arguments or a file in the worker. The
 // prompt is consumed on stdin and unlinked before any model tools can run.
@@ -48,13 +46,16 @@ pub(super) fn launch(r: &Request, prompt: &str, schema: &str) -> Vec<String> {
     match r.role {
         Role::Developer => args.push("--yolo".into()),
         Role::Reviewer => args.extend(
-            ["-c", "approval_policy=\"never\"", "--sandbox", "read-only"]
-                .into_iter()
-                .map(str::to_owned),
+            [
+                "-c",
+                "approval_policy=\"never\"",
+                "--sandbox",
+                "read-only",
+                "--skip-git-repo-check",
+            ]
+            .into_iter()
+            .map(str::to_owned),
         ),
-    }
-    if r.role == Role::Reviewer {
-        args.push("--skip-git-repo-check".into());
     }
     if let Some(model) = &r.agent.model {
         args.extend(["--model".into(), model.clone()]);
@@ -63,53 +64,4 @@ pub(super) fn launch(r: &Request, prompt: &str, schema: &str) -> Vec<String> {
         args.extend(["resume".into(), id.clone()]);
     }
     args
-}
-
-pub(super) fn exit_failure(r: &Request, stderr: &str, code: i32) -> Fault {
-    if code == 2
-        && stderr.lines().any(|line| {
-            [
-                "error: a value is required",
-                "error: unexpected argument",
-                "error: invalid value",
-            ]
-            .iter()
-            .any(|prefix| line.starts_with(prefix))
-        })
-    {
-        return Fault::Block("Codex rejected Looma's launch arguments (exit code 2)".into());
-    }
-    failure(r, stderr, None)
-}
-
-pub(super) fn event(stream: &mut Stream, r: &Request, kind: &str, e: &Value) -> Result<()> {
-    if stream.complete {
-        return Err(invalid());
-    }
-    match kind {
-        "thread.started" => stream.session(r, &e["thread_id"])?,
-        "turn.started" if !stream.started => stream.started = true,
-        "turn.started" => return Err(invalid()),
-        "item.completed" if e["item"]["type"] == "agent_message" => {
-            let text = e["item"]["text"].as_str().ok_or_else(invalid)?;
-            stream.result = super::strict::parse(text.as_bytes()).ok();
-        }
-        "turn.completed" if stream.started => stream.complete = true,
-        "error" | "turn.failed" => {
-            let error = failure(
-                r,
-                &e.to_string(),
-                e["retry_after"]
-                    .as_u64()
-                    .or_else(|| e["error"]["retry_after"].as_u64()),
-            );
-            // A reconnect can emit an error event before a successful turn.
-            // Keep the classification until seeing the final process status.
-            if kind == "turn.failed" || !matches!(error, Fault::Retry(..)) {
-                stream.failure = Some(error);
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }
