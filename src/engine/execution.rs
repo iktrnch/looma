@@ -103,6 +103,7 @@ impl Engine {
 
         j.attempt = Some((role, id.clone()));
         self.store.save(j).await?;
+        tracing::info!(issue = %j.issue.identifier, ?role, round = j.round + 1, "Codex session started");
         let run = self.runner.execute(request);
         tokio::pin!(run);
         let snapshot_job = j.clone();
@@ -147,6 +148,9 @@ impl Engine {
                 }
             }
         };
+        if result.is_ok() {
+            tracing::info!(issue = %j.issue.identifier, ?role, "Codex session completed");
+        }
         let session = result
             .as_ref()
             .ok()

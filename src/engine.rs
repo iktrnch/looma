@@ -17,7 +17,7 @@ use std::{
 };
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 mod execution;
@@ -287,6 +287,7 @@ impl Engine {
                 let work = self.git.work(repo, &issue.id, &issue.identifier);
                 let job = Job::new(issue, repo, work);
                 self.store.save(&job).await?;
+                info!(issue = %job.issue.identifier, repository = %repo.key, "Issue picked up");
                 job
             }
         };
@@ -310,6 +311,9 @@ impl Engine {
                 };
             }
             self.store.save(&job).await?;
+            if job.phase != phase {
+                info!(issue = %job.issue.identifier, from = ?phase, to = ?job.phase, "Workflow progressed");
+            }
             if !continuous
                 || job.phase == phase
                 || !matches!(job.phase, Developing | Reviewing | Publishing)

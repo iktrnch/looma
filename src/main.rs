@@ -20,14 +20,11 @@ enum Command {
 async fn main() -> anyhow::Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "looma=info".into());
-    if std::io::stdout().is_terminal() {
-        tracing_subscriber::fmt().with_env_filter(filter).init();
-    } else {
-        tracing_subscriber::fmt()
-            .json()
-            .with_env_filter(filter)
-            .init();
-    }
+    tracing_subscriber::fmt()
+        .with_ansi(std::io::stdout().is_terminal())
+        .with_target(false)
+        .with_env_filter(filter)
+        .init();
     let args = Cli::parse();
     let cfg = looma::config::Config::load(&args.config)?;
     let db = &cfg.service.database;
@@ -45,6 +42,7 @@ async fn main() -> anyhow::Result<()> {
         println!("Configuration, Linear, GitHub and Docker Sandboxes checks passed");
         return Ok(());
     }
+    tracing::info!("Looma started; polling Linear for delegated issues");
     let stop = tokio_util::sync::CancellationToken::new();
     let shutdown = stop.clone();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
