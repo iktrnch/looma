@@ -6,7 +6,7 @@ use wiremock::{
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const BRANCH: &str = "twillom/x";
+const BRANCH: &str = "looma/x";
 fn repo() -> Repo {
     Repo {
         key: "repo".into(),
@@ -42,7 +42,7 @@ async fn discovers_rechecks_and_never_merges() {
     let c = Github::at("api-key".into(), &s.uri()).unwrap();
     Mock::given(method("GET"))
         .and(path("/repos/org/repo/pulls"))
-        .and(query_param("head", "org:twillom/x"))
+        .and(query_param("head", "org:looma/x"))
         .and(query_param("state", "all"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"number":7}])))
         .mount(&s)
@@ -259,4 +259,12 @@ async fn pr_change_while_reading_checks_invalidates_observation() {
         c.discover(&repo(), BRANCH, Some(7)).await,
         Err(Fault::Changed)
     ));
+}
+
+#[test]
+fn branch_validation_retains_existing_pull_request_refs() {
+    let repo = repo();
+    assert!(validate_branch(&repo, "looma/existing").is_ok());
+    assert!(validate_branch(&repo, "twillom/existing").is_ok());
+    assert!(validate_branch(&repo, "other/existing").is_err());
 }

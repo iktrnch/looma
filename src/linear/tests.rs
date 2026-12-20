@@ -5,7 +5,7 @@ use wiremock::{
 };
 
 fn client(s: &MockServer) -> Linear {
-    let mut c = Linear::new("private-key".into(), "factory".into()).unwrap();
+    let mut c = Linear::new("private-key".into(), "looma".into()).unwrap();
     c.endpoint = s.uri();
     c
 }
@@ -17,9 +17,9 @@ fn page(nodes: Value) -> Value {
 fn issue_data() -> Value {
     json!({"id":"i","identifier":"A-1","team":{"id":"t"},"project":{"id":"p"},"title":"abc","description":null,"assignee":null,
     "createdAt":"2026","updatedAt":"2026","priority":1.0,"state":{"id":"todo"},
-    "labels":page(json!([{"name":"factory"}])),
+    "labels":page(json!([{"name":"looma"}])),
     "inverseRelations":page(json!([
-    {"type":"blocks","issue":{"id":"blocker","state":{"type":"completed"},"labels":page(json!([{"name":"factory"}]))}},
+    {"type":"blocks","issue":{"id":"blocker","state":{"type":"completed"},"labels":page(json!([{"name":"looma"}]))}},
     {"type":"related","issue":{"id":"unrelated"}}
     ]))})
 }
@@ -47,12 +47,12 @@ async fn scoped_issues_follow_pages_and_only_incoming_blocks() {
         ),
         (json!("next"), page(json!([issue_data()]))),
     ] {
-        Mock::given(method("POST")).and(header("authorization","private-key")).and(body_partial_json(json!({"variables":{"filter":{"project":{"id":{"eq":"p"}},"team":{"id":{"eq":"t"}},"labels":{"some":{"name":{"eq":"factory"}}}},"after":cursor}}))).respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{"issues":issues}}))).expect(1).mount(&s).await;
+        Mock::given(method("POST")).and(header("authorization","private-key")).and(body_partial_json(json!({"variables":{"filter":{"project":{"id":{"eq":"p"}},"team":{"id":{"eq":"t"}},"labels":{"some":{"name":{"eq":"looma"}}}},"after":cursor}}))).respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{"issues":issues}}))).expect(1).mount(&s).await;
     }
     let i = c.issues(&repo).await.unwrap().pop().unwrap();
     assert_eq!(i.priority, 1);
     assert_eq!(i.blockers.len(), 1);
-    assert!(i.blockers[0].completed && i.blockers[0].factory);
+    assert!(i.blockers[0].completed && i.blockers[0].looma_managed);
 }
 
 #[tokio::test]
@@ -95,11 +95,11 @@ async fn dedupes_only_own_publications_and_reuses_id_on_replay() {
     Mock::given(body_string_contains("query Comments"))
         .respond_with(move |_: &Request| {
             let mut comments =
-                vec![json!({"id":"fake","body":"factory-id\n\nSummary","user":{"id":"human"}})];
+                vec![json!({"id":"fake","body":"looma-id\n\nSummary","user":{"id":"human"}})];
             let ids = seen.lock().unwrap();
             if ids.len() > 1 {
                 comments
-                    .push(json!({"id":ids[0],"body":"factory-id\n\nSummary","user":{"id":"bot"}}));
+                    .push(json!({"id":ids[0],"body":"looma-id\n\nSummary","user":{"id":"bot"}}));
             }
             ResponseTemplate::new(200)
                 .set_body_json(json!({"data":{"issue":{"comments":page(json!(comments))}}}))
@@ -123,7 +123,7 @@ async fn dedupes_only_own_publications_and_reuses_id_on_replay() {
         .await;
     for _ in 0..3 {
         let id = c
-            .comment("i", "factory-id", "factory-id\n\nSummary")
+            .comment("i", "looma-id", "looma-id\n\nSummary")
             .await
             .unwrap();
         assert_ne!(id, "fake");

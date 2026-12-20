@@ -1,6 +1,6 @@
 //! GitHub.com REST. The only mutating routes create a pull request or
 //! update its title and body. Retries belong to the durable workflow.
-use crate::domain::{Checks, Fault, Forge, Pr, Repo, Result};
+use crate::domain::{Checks, Fault, Forge, Pr, Repo, Result, job_branch_parts};
 use async_trait::async_trait;
 use octocrab::Octocrab;
 use serde_json::{Value, json};
@@ -37,7 +37,7 @@ fn sha(value: &Value) -> Result<&str> {
 
 fn validate_branch(repo: &Repo, branch: &str) -> Result<()> {
     if branch == repo.base_branch
-        || !branch.strip_prefix("twillom/").is_some_and(|n| {
+        || !job_branch_parts(branch).is_some_and(|(_, n)| {
             !n.is_empty()
                 && !n.contains("..")
                 && n.bytes()

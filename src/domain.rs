@@ -62,7 +62,8 @@ pub struct Issue {
 pub struct Blocker {
     pub id: String,
     pub completed: bool,
-    pub factory: bool,
+    #[serde(alias = "factory")]
+    pub looma_managed: bool,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Comment {
@@ -145,6 +146,14 @@ pub struct Run {
 pub trait Runner: Send + Sync {
     async fn doctor(&self, agent: &Agent) -> Result<()>;
     async fn execute(&self, request: Request) -> Result<Run>;
+}
+
+pub(crate) const JOB_BRANCH_NAMESPACE: &str = "looma";
+
+pub(crate) fn job_branch_parts(branch: &str) -> Option<(&str, &str)> {
+    let (namespace, stem) = branch.split_once('/')?;
+    // Recorded jobs retain their original remote branch and PR identity.
+    matches!(namespace, JOB_BRANCH_NAMESPACE | "twillom").then_some((namespace, stem))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

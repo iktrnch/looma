@@ -91,7 +91,7 @@ impl StagedAuth {
         let original = Cache::read(&dir.join("auth.json"))?;
         // Keep temporary credentials under the already private auth directory.
         let home = tempfile::Builder::new()
-            .prefix(".twillom-codex-")
+            .prefix(".looma-codex-")
             .tempdir_in(dir)
             .map_err(io_fault)?;
         OpenOptions::new()

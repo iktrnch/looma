@@ -105,11 +105,11 @@ impl Job {
         }
     }
     pub fn notice(&mut self, body: String) -> String {
-        let marker = format!("factory-{}", Uuid::new_v4());
+        let marker = format!("looma-{}", Uuid::new_v4());
         self.pending = Some(Notice {
             marker: marker.clone(),
             body: format!(
-                "{marker}\n\n**Twillom · {} · generation {}**\n\n{body}",
+                "{marker}\n\n**Looma · {} · generation {}**\n\n{body}",
                 self.issue.identifier, self.generation
             ),
         });

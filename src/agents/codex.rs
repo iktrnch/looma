@@ -69,7 +69,7 @@ pub(super) fn exit_failure(r: &Request, stderr: &str, code: Option<i32>) -> Faul
             .any(|prefix| line.starts_with(prefix))
         })
     {
-        return Fault::Block("Codex rejected Twillom's launch arguments (exit code 2)".into());
+        return Fault::Block("Codex rejected Looma's launch arguments (exit code 2)".into());
     }
     failure(r, stderr, None)
 }

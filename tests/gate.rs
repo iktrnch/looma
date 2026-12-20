@@ -1,5 +1,5 @@
+use looma::output::*;
 use serde_json::json;
-use twillom::output::*;
 #[test]
 fn exact_binding() {
     let h = "a".repeat(40);
@@ -22,7 +22,7 @@ fn exact_binding() {
 
 #[test]
 fn developer_contract_distinguishes_implementation_choices_from_human_questions() {
-    use twillom::domain::Role;
+    use looma::domain::Role;
 
     let schema = schema(Role::Developer);
     assert!(schema["properties"]["human_questions"]["description"].is_string());

@@ -1,13 +1,13 @@
 use anyhow::Context;
 use clap::{Parser, Subcommand};
+use looma::engine::WorkflowSetupRequired;
 use std::path::PathBuf;
-use twillom::engine::WorkflowSetupRequired;
 
 mod doctor;
 #[derive(Parser)]
-#[command(version, about = "Twillom software factory")]
+#[command(version, about = "Looma software factory")]
 struct Cli {
-    #[arg(short, long, global = true, default_value = "factory.toml")]
+    #[arg(short, long, global = true, default_value = "looma.toml")]
     config: PathBuf,
     #[command(subcommand)]
     command: Command,
@@ -32,14 +32,14 @@ async fn main() -> anyhow::Result<()> {
         .json()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "twillom=info,factory=info".into()),
+                .unwrap_or_else(|_| "looma=info".into()),
         )
         .init();
     let args = Cli::parse();
-    let cfg = twillom::config::Config::load(&args.config)?;
+    let cfg = looma::config::Config::load(&args.config)?;
     let db = &cfg.service.database;
+    use looma::{agents, engine::Engine, github::Github, guard, linear::Linear, store::Store};
     use std::sync::Arc;
-    use twillom::{agents, engine::Engine, github::Github, guard, linear::Linear, store::Store};
     let _lock = if matches!(args.command, Command::Run) {
         Some(guard::acquire(db).with_context(|| format!("locking state for {}", db.display()))?)
     } else {

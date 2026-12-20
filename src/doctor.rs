@@ -1,5 +1,5 @@
+use looma::engine::WorkflowSetupRequired;
 use std::io::{self, BufRead, IsTerminal, Write};
-use twillom::engine::WorkflowSetupRequired;
 
 pub fn offer(setup: &WorkflowSetupRequired) -> io::Result<bool> {
     let input = io::stdin();
@@ -34,7 +34,7 @@ fn confirm(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use twillom::config::{MissingStatus, MissingStatuses, StatusCategory};
+    use looma::config::{MissingStatus, MissingStatuses, StatusCategory};
 
     #[test]
     fn writes_require_an_explicit_yes_to_the_displayed_statuses() {

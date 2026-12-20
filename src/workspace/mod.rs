@@ -1,7 +1,7 @@
 //! Separate Git repositories. The control plane validates Git metadata before
 //! writing or publishing. Agent processes run with the service user's permissions.
 use crate::{
-    domain::{Candidate, Fault, Repo, Result, Work},
+    domain::{Candidate, Fault, JOB_BRANCH_NAMESPACE, Repo, Result, Work, job_branch_parts},
     guard,
 };
 use nix::{
@@ -87,16 +87,14 @@ impl Git {
         );
         Work {
             path: self.root.join(&stem),
-            branch: format!("twillom/{stem}"),
+            branch: format!("{JOB_BRANCH_NAMESPACE}/{stem}"),
         }
     }
 
-    fn location(&self, w: &Work) -> Result<()> {
+    fn location<'a>(&self, w: &'a Work) -> Result<(&'a str, &'a str)> {
         canonical_dir(&self.root)?;
-        let stem = w
-            .branch
-            .strip_prefix("twillom/")
-            .ok_or_else(|| block("invalid branch prefix"))?;
+        let (namespace, stem) =
+            job_branch_parts(&w.branch).ok_or_else(|| block("invalid branch prefix"))?;
         ensure(
             !stem.is_empty()
                 && stem
@@ -104,7 +102,8 @@ impl Git {
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
                 && w.path == self.root.join(stem),
             "invalid job path or branch",
-        )
+        )?;
+        Ok((namespace, stem))
     }
 
     // Never load host Git configuration, execute a repository hook, or echo
@@ -243,7 +242,7 @@ impl Git {
             canonical_dir(Path::new(u))?;
         }
         ensure(
-            !r.base_branch.starts_with('-') && !r.base_branch.starts_with("twillom/"),
+            !r.base_branch.starts_with('-') && job_branch_parts(&r.base_branch).is_none(),
             "unsafe base branch",
         )?;
         self.git(
@@ -291,8 +290,8 @@ impl Git {
         )
     }
 
-    async fn verify(&self, r: &Repo, w: &Work) -> Result<()> {
-        self.location(w)?;
+    async fn verify<'a>(&self, r: &Repo, w: &'a Work) -> Result<(&'a str, &'a str)> {
+        let (namespace, stem) = self.location(w)?;
         self.validate_repo(r).await?;
         canonical_dir(&w.path)?;
         let gd = w.path.join(".git");
@@ -302,17 +301,17 @@ impl Git {
         for p in [
             "FETCH_HEAD",
             "packed-refs",
-            "twillom-published",
-            "twillom-ready",
+            &format!("{namespace}-published"),
+            &format!("{namespace}-ready"),
             "objects/info",
             "objects/pack",
             "refs/heads",
-            "refs/heads/twillom",
+            &format!("refs/heads/{namespace}"),
             "logs",
             "logs/HEAD",
             "logs/refs",
             "logs/refs/heads",
-            "logs/refs/heads/twillom",
+            &format!("logs/refs/heads/{namespace}"),
             &format!("refs/heads/{}", w.branch),
             &format!("logs/refs/heads/{}", w.branch),
         ] {
@@ -353,7 +352,8 @@ impl Git {
         ensure(
             head.trim_end() == format!("refs/heads/{}", w.branch) && w.branch != r.base_branch,
             "unexpected job branch",
-        )
+        )?;
+        Ok((namespace, stem))
     }
 
     async fn fetch(&self, r: &Repo, path: &Path) -> Result<String> {
@@ -380,12 +380,13 @@ impl Git {
     }
 
     pub async fn prepare(&self, r: &Repo, w: &Work) -> Result<()> {
-        self.location(w)?;
+        let (namespace, _) = self.location(w)?;
+        let ready = w.path.join(format!(".git/{namespace}-ready"));
         self.validate_repo(r).await?;
         if w.path.try_exists().map_err(io_fault)? {
             self.verify(r, w).await?;
             ensure(
-                w.path.join(".git/twillom-ready").is_file(),
+                ready.is_file(),
                 "incomplete workspace setup, inspect before reuse",
             )?;
             self.fetch(r, &w.path).await?;
@@ -405,7 +406,7 @@ impl Git {
                 self.hook(w, script).await?;
             }
             self.verify(r, w).await?;
-            fs::write(w.path.join(".git/twillom-ready"), b"").map_err(io_fault)?;
+            fs::write(ready, b"").map_err(io_fault)?;
         }
         Ok(())
     }
@@ -501,24 +502,24 @@ impl Git {
     }
 
     pub async fn accept_remote(&self, r: &Repo, w: &Work, head: &str) -> Result<()> {
-        self.verify(r, w).await?;
+        let (namespace, _) = self.verify(r, w).await?;
         ensure(
             self.remote(r, &w.branch).await?.as_deref() == Some(head)
                 && self.rev(&w.path, "HEAD").await? == head
                 && self.clean(w).await?,
             "synchronized branch required",
         )?;
-        fs::write(w.path.join(".git/twillom-published"), head).map_err(io_fault)
+        fs::write(w.path.join(format!(".git/{namespace}-published")), head).map_err(io_fault)
     }
 
     pub async fn push(&self, r: &Repo, w: &Work, head: &str) -> Result<()> {
-        self.verify(r, w).await?;
+        let (namespace, _) = self.verify(r, w).await?;
         ensure(
             head == self.rev(&w.path, "HEAD").await? && self.clean(w).await?,
             "candidate changed before push",
         )?;
         let previous = self.remote(r, &w.branch).await?;
-        let published = w.path.join(".git/twillom-published");
+        let published = w.path.join(format!(".git/{namespace}-published"));
         if previous.as_deref() != Some(head) {
             let expected = match fs::read_to_string(&published) {
                 Ok(sha) => Some(sha),
@@ -623,7 +624,7 @@ impl Git {
         if !w.path.try_exists().map_err(io_fault)? {
             return Ok(());
         }
-        self.verify(r, w).await?;
+        let (namespace, stem) = self.verify(r, w).await?;
         if let Some(script) = &r.hooks.cleanup {
             self.hook(w, script).await?;
             self.verify(r, w).await?;
@@ -645,7 +646,8 @@ impl Git {
             "retaining untracked or dirty work",
         )?;
         ensure(
-            fs::read_to_string(w.path.join(".git/twillom-published")).map_err(io_fault)?
+            fs::read_to_string(w.path.join(format!(".git/{namespace}-published")))
+                .map_err(io_fault)?
                 == self.rev(&w.path, "HEAD").await?,
             "retaining unpublished commits",
         )?;
@@ -658,7 +660,6 @@ impl Git {
             !modes.lines().any(|mode| mode == "160000"),
             "retaining workspace with Git submodules",
         )?;
-        let stem = w.branch.strip_prefix("twillom/").unwrap();
         for suffix in [".codex-home", ".claude-home"] {
             let p = self.root.join(format!("{stem}{suffix}"));
             if p.try_exists().map_err(io_fault)? {

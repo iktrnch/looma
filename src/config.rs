@@ -52,8 +52,8 @@ impl Default for Service {
             workspace_root: PathBuf::new(),
             database: PathBuf::new(),
             max_concurrent_issues: 2,
-            git_name: "Twillom".into(),
-            git_email: "factory@localhost".into(),
+            git_name: "Looma".into(),
+            git_email: "looma@localhost".into(),
             retention_days: None,
             min_free_mb: 2048,
             command_timeout_seconds: 120,
@@ -355,7 +355,7 @@ impl Config {
             ensure!(
                 r.base_branch.split('/').all(atom)
                     && !r.base_branch.contains("..")
-                    && !r.base_branch.starts_with("twillom/")
+                    && job_branch_parts(&r.base_branch).is_none()
                     && !r.base_branch.ends_with('.')
                     && !r.base_branch.ends_with(".lock"),
                 "invalid base branch"

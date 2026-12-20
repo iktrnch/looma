@@ -1,15 +1,15 @@
 //! Simulate an abrupt supervisor exit with a surviving process.
+use looma::guard;
 use std::{
     fs::File,
     path::Path,
     process::{Command, Stdio},
     time::Duration,
 };
-use twillom::guard;
 
 #[tokio::test]
 async fn lock_survives_supervisor() {
-    if let Ok(path) = std::env::var("TWILLOM_LOCK_FIXTURE") {
+    if let Ok(path) = std::env::var("LOOMA_LOCK_FIXTURE") {
         let _lock = guard::acquire(Path::new(&path)).unwrap();
         let mut child = tokio::process::Command::new("sleep");
         child.arg("1").stdout(Stdio::null()).stderr(Stdio::null());
@@ -21,7 +21,7 @@ async fn lock_survives_supervisor() {
     let db = dir.path().join("db");
     let result = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "lock_survives_supervisor"])
-        .env("TWILLOM_LOCK_FIXTURE", &db)
+        .env("LOOMA_LOCK_FIXTURE", &db)
         .status()
         .unwrap();
     assert!(result.success());

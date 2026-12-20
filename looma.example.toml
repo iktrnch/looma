@@ -1,10 +1,10 @@
 [service]
 poll_interval_seconds = 30
-workspace_root = "/var/lib/twillom/workspaces"
-database = "/var/lib/twillom/state.sqlite3"
+workspace_root = "/var/lib/looma/workspaces"
+database = "/var/lib/looma/state.sqlite3"
 max_concurrent_issues = 2
-git_name = "Twillom"
-git_email = "factory@example.org"
+git_name = "Looma"
+git_email = "looma@example.org"
 # Omit retention_days to keep all workspaces.
 retention_days = 30
 min_free_mb = 2048
@@ -12,7 +12,7 @@ command_timeout_seconds = 120
 
 [linear]
 api_key_env = "LINEAR_API_KEY"
-required_label = "factory"
+required_label = "looma"
 todo_state = "Todo"
 development_state = "In Progress"
 review_state = "AI Review"
@@ -27,12 +27,12 @@ api_key_env = "GITHUB_TOKEN"
 [agents.developer]
 provider = "codex"
 binary = "/usr/bin/codex"
-codex_auth_dir = "/var/lib/twillom/codex-auth"
+codex_auth_dir = "/var/lib/looma/codex-auth"
 
 [agents.reviewer]
 provider = "codex"
 binary = "/usr/bin/codex"
-codex_auth_dir = "/var/lib/twillom/codex-auth"
+codex_auth_dir = "/var/lib/looma/codex-auth"
 
 [workflow]
 max_transient_retries = 3
@@ -56,7 +56,7 @@ developer_prompt = "prompts/developer.md"
 reviewer_prompt = "prompts/reviewer.md"
 
 # [repositories.hooks]
-# setup = "/opt/twillom/setup"
-# before = "/opt/twillom/before"
-# after = "/opt/twillom/after"
-# cleanup = "/opt/twillom/cleanup"
+# setup = "/opt/looma/setup"
+# before = "/opt/looma/before"
+# after = "/opt/looma/after"
+# cleanup = "/opt/looma/cleanup"

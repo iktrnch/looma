@@ -283,7 +283,7 @@ impl Linear {
                 blockers.push(Blocker {
                     id: text(input, "/id")?,
                     completed: text(input, "/state/type")? == "completed",
-                    factory: self.labels(input).await?.contains(&self.label),
+                    looma_managed: self.labels(input).await?.contains(&self.label),
                 });
             }
         }

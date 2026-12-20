@@ -1,4 +1,4 @@
-# Software Factory — Service Specification
+# Looma Service Specification
 
 **Status:** Proposed v0.1, for design review before implementation  
 **Target:** Self-hosted Rust service, initially on one Linux machine  
@@ -69,20 +69,20 @@ Review identity binds the reviewer output to both the candidate commit and its c
 
 ## 4. Configuration contract
 
-Configuration is operator-owned and versioned independently of an agent-editable worktree. The MVP uses `factory.toml` plus Markdown prompt templates. Per-repository `AGENTS.md` and `CLAUDE.md` can provide implementation guidance but cannot override this service's gates. Secrets MUST be supplied via operator-controlled credentials or environment references, never literal values in configuration tracked by Git.
+Configuration is operator-owned and versioned independently of an agent-editable worktree. The MVP uses `looma.toml` plus Markdown prompt templates. Per-repository `AGENTS.md` and `CLAUDE.md` can provide implementation guidance but cannot override this service's gates. Secrets MUST be supplied via operator-controlled credentials or environment references, never literal values in configuration tracked by Git.
 
 Illustrative configuration (IDs and model names are placeholders, not a prescribed account setup):
 
 ```toml
 [service]
 poll_interval_seconds = 30
-workspace_root = "/var/lib/software-factory/workspaces"
-database = "/var/lib/software-factory/state.sqlite3"
+workspace_root = "/var/lib/looma/workspaces"
+database = "/var/lib/looma/state.sqlite3"
 max_concurrent_issues = 2
 
 [linear]
 api_key_env = "LINEAR_API_KEY"
-required_label = "factory"
+required_label = "looma"
 todo_state = "Todo"
 development_state = "In Progress"
 review_state = "AI Review"
@@ -141,13 +141,13 @@ The example defaults are proposals. Operators may tune concurrency and budgets. 
 
 Humans use Linear statuses to pause, request rework, or cancel. If a human moves an issue out of an actionable state, the service cancels the running attempt and stops dispatching it. A human may requeue a blocked issue by moving it to Todo or Rework after resolving the problem; the corresponding attempt budget starts a new explicit retry epoch, not an infinite automatic loop. Moving an issue to Done manually terminates work but MUST NOT fabricate a merge record.
 
-The integration MUST not fight GitHub-to-Linear status automation. Configure native status mapping only where compatible (for example, merge -> Done), or disable it for the factory-managed phases. The orchestrator MUST avoid overwriting concurrent human changes; re-fetch before state mutations, compare observed state, and abort/reconcile if changed. Where Linear provides no atomic compare-and-set, acknowledge that remote races cannot be eliminated; re-read and converge without blindly retrying writes.
+The integration MUST not fight GitHub-to-Linear status automation. Configure native status mapping only where compatible (for example, merge -> Done), or disable it for the Looma-managed phases. The orchestrator MUST avoid overwriting concurrent human changes; re-fetch before state mutations, compare observed state, and abort/reconcile if changed. Where Linear provides no atomic compare-and-set, acknowledge that remote races cannot be eliminated; re-read and converge without blindly retrying writes.
 
 ## 6. Scheduling and lifecycle
 
 ### 6.1 Eligibility
 
-A job may be selected only when its issue is in a configured actionable state, scoped to an enabled repository/project, has the required opt-in label, has all blocking issues completed according to the configured dependency policy, is not paused or terminal, has no active lease or unexpired retry delay, and fits the concurrency budget. A dependent issue MUST wait for a blocker to be Done with the required code available on the intended base branch when that blocker is a factory code task.
+A job may be selected only when its issue is in a configured actionable state, scoped to an enabled repository/project, has the required opt-in label, has all blocking issues completed according to the configured dependency policy, is not paused or terminal, has no active lease or unexpired retry delay, and fits the concurrency budget. A dependent issue MUST wait for a blocker to be Done with the required code available on the intended base branch when that blocker is a Looma-managed code task.
 
 Priority order: explicit Linear priority (highest first, unset last), creation time (oldest first), immutable ID to break ties. Resume active/rework jobs before starting new jobs of equal priority. A registered existing job must be reconciled and cannot be treated as a new Todo assignment accidentally.
 
@@ -327,7 +327,7 @@ The workspace manager MUST:
 - Retain failed/blocked workspaces for inspection; remove terminal workspaces only under the configured retention policy and never remove paths outside the verified root.
 - Support optional trusted operator hooks for setup, before/after execution, and cleanup, each with bounded timeouts and logged outcomes.
 
-Separate repository credentials from model credentials. The service or controlled publication subprocess may push only job branches and create/update the single associated PR. Agents SHOULD NOT receive GitHub write tokens. Validate commands, branch identity, repository URL and allowed destination before push. No force-push, merge, direct base push, tag creation, or deployment by factory credentials in the MVP.
+Separate repository credentials from model credentials. The service or controlled publication subprocess may push only job branches and create/update the single associated PR. Agents SHOULD NOT receive GitHub write tokens. Validate commands, branch identity, repository URL and allowed destination before push. No force-push, merge, direct base push, tag creation, or deployment by Looma credentials in the MVP.
 
 Cargo downloads and compilation caches may be shared under controlled paths for efficiency, but concurrent jobs must not share mutable source trees or unsafe mutable build destinations. Size-limit logs and caches, and monitor disk exhaustion.
 
@@ -372,11 +372,11 @@ Never automatically delete untracked or dirty work after an unexpected crash. Pr
 ## 13. Observability and operations
 
 The binary SHOULD provide:
-- `factory doctor`: validate config, state mapping, installed agent capabilities, GitHub/Linear access and workspace paths. In an interactive terminal, offer to create missing Linear statuses with explicit confirmation.
-- `factory run`: foreground daemon suitable for systemd.
-- `factory status`: read local durable state; show jobs, phase, PR, review round, attempts, reason blocked, and next retry.
-- `factory pause` / `factory resume`: persistently change dispatch policy; active work may drain or be canceled according to an explicit flag.
-- `factory cancel <issue-id>`: stop the active run and persist its cancellation without silently deleting unmerged work.
+- `looma doctor`: validate config, state mapping, installed agent capabilities, GitHub/Linear access and workspace paths. In an interactive terminal, offer to create missing Linear statuses with explicit confirmation.
+- `looma run`: foreground daemon suitable for systemd.
+- `looma status`: read local durable state; show jobs, phase, PR, review round, attempts, reason blocked, and next retry.
+- `looma pause` / `looma resume`: persistently change dispatch policy; active work may drain or be canceled according to an explicit flag.
+- `looma cancel <issue-id>`: stop the active run and persist its cancellation without silently deleting unmerged work.
 
 Use tracing-style structured logs with issue ID, repository key, generation, job/attempt ID, role, provider, stage, timing, and classified outcome. Metrics SHOULD include active jobs, queue depth, agent time, CI wait, review rounds, failures, rate limits and known token/cost data. Do not estimate precise spend from unknown usage. A small HTTP status endpoint or dashboard is a later optional extension; Linear remains the operator interface.
 
@@ -402,7 +402,7 @@ Real end-to-end acceptance (opt-in test project and expendable repository):
 2. Observe automatic branch, PR, issue comments and CI checks.
 3. Use a controlled change that triggers at least one known review finding; verify the developer receives the exact finding via Linear and updates the same PR.
 4. Verify the next independent review is bound to the new SHA; require all checks passing.
-5. Verify Human Review notification and that code cannot be merged by the factory.
+5. Verify Human Review notification and that code cannot be merged by Looma.
 6. Restart mid-run and after review approval; verify no duplicate PR/comments or lost state.
 7. Cancel a stalled issue, simulate rate limiting, and demonstrate bounded retry/escalation.
 8. Manually merge, observe Done and retention-based cleanup.
@@ -468,7 +468,7 @@ Extensions must preserve workspace and session separation, the human merge gate,
 
 These defaults are intentionally proposed rather than inferred as immutable requirements:
 - MVP is local/single-node; distributed workers are deferred.
-- Linear state changes and an opt-in label authorize the factory to work on an issue.
+- Linear state changes and an opt-in label authorize Looma to work on an issue.
 - Use one PR per issue per generation; preserve the PR for iterative rework instead of closing/restarting it.
 - Poll every 30 seconds, two concurrent issues, five review rounds, separate CI/transient retry limits.
 - Store machine state in SQLite; TOML config and separate Markdown prompts; no dashboard initially.

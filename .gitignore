@@ -1,4 +1,6 @@
 /target/
+/looma.toml
+# Keep configuration from older installs ignored during upgrades.
 /factory.toml
 *.sqlite*
 .env

@@ -182,7 +182,7 @@ impl Engine {
                 if j.remote != r.github_repo || !self.git.contains(r, sha).await? {
                     return Ok(false);
                 }
-            } else if b.factory {
+            } else if b.looma_managed {
                 return Ok(false);
             }
         }

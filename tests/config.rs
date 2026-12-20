@@ -1,5 +1,5 @@
-use twillom::config::Config;
-const SAMPLE: &str = include_str!("../factory.example.toml");
+use looma::config::Config;
+const SAMPLE: &str = include_str!("../looma.example.toml");
 
 #[test]
 fn defaults_and_closed_policy() {
@@ -38,8 +38,8 @@ fn codex_subscription_roles_require_no_model_key_reference() {
     );
     assert!(
         Config::parse(&SAMPLE.replace(
-            "/var/lib/twillom/codex-auth",
-            "/var/lib/twillom/workspaces/auth"
+            "/var/lib/looma/codex-auth",
+            "/var/lib/looma/workspaces/auth"
         ))
         .is_err()
     );
@@ -52,7 +52,7 @@ fn codex_subscription_roles_require_no_model_key_reference() {
     );
 
     let legacy = SAMPLE.replacen(
-        "codex_auth_dir = \"/var/lib/twillom/codex-auth\"",
+        "codex_auth_dir = \"/var/lib/looma/codex-auth\"",
         "api_key_env = \"OPENAI_API_KEY\"",
         1,
     );
@@ -62,7 +62,7 @@ fn codex_subscription_roles_require_no_model_key_reference() {
 
 #[test]
 fn reports_all_missing_statuses_with_their_linear_categories() {
-    use twillom::config::{MissingStatuses, StatusCategory::*};
+    use looma::config::{MissingStatuses, StatusCategory::*};
     let cfg = Config::parse(SAMPLE).unwrap();
     let states = ["Todo", "In Progress", "Done", "Canceled"]
         .into_iter()

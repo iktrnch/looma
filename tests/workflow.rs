@@ -1,6 +1,13 @@
 //! Exercise full polls and restart against real Git and SQLite. The three
 //! external services are deterministic and observe the same published refs.
 use async_trait::async_trait;
+use looma::{
+    config::Config,
+    domain::*,
+    engine::Engine,
+    job::{Job, Phase},
+    store::Store,
+};
 use serde_json::json;
 use std::{
     fs,
@@ -14,13 +21,6 @@ use tokio::{
     time::{Duration, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
-use twillom::{
-    config::Config,
-    domain::*,
-    engine::Engine,
-    job::{Job, Phase},
-    store::Store,
-};
 
 fn git(path: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -300,7 +300,7 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = Config::parse(include_str!("../factory.example.toml")).unwrap();
+        let mut cfg = Config::parse(include_str!("../looma.example.toml")).unwrap();
         cfg.service.workspace_root = dir.path().join("work");
         cfg.service.min_free_mb = 1;
         cfg.service.database = dir.path().join("state.sqlite");
@@ -556,7 +556,7 @@ async fn scheduler_waits_for_scope_and_dependency_proof() {
         s.issue.blockers.push(Blocker {
             id: "other".into(),
             completed: false,
-            factory: true,
+            looma_managed: true,
         });
     }
     engine.tick().await.unwrap();
@@ -566,7 +566,7 @@ async fn scheduler_waits_for_scope_and_dependency_proof() {
         engine.tick().await.unwrap();
     }
     assert!(f.scenario().developers.is_empty());
-    f.scenario().issue.blockers[0].factory = false;
+    f.scenario().issue.blockers[0].looma_managed = false;
     f.until(&engine, Phase::ReadyForHuman).await;
     assert_eq!(f.scenario().developers.len(), 1);
 }
@@ -811,7 +811,7 @@ async fn changed_spec_during_dependency_wait_invalidates_saved_run() {
         s.issue.blockers.push(Blocker {
             id: "dep".into(),
             completed: false,
-            factory: false,
+            looma_managed: false,
         });
     }
     engine.tick().await.unwrap();
@@ -831,7 +831,7 @@ async fn opt_out_discards_pending_messages_and_state_writes() {
     f.store.save(&j).await.unwrap();
     f.scenario().issue.labels.clear();
     engine.tick().await.unwrap();
-    f.scenario().issue.labels.push("factory".into());
+    f.scenario().issue.labels.push("looma".into());
     engine.tick().await.unwrap();
     assert_eq!(f.scenario().issue.state, state("Todo"));
     assert!(f.job().await.pending.is_none());

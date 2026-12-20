@@ -1,4 +1,4 @@
-use twillom::{config::Config, domain::*, engine::order};
+use looma::{config::Config, domain::*, engine::order};
 #[test]
 fn deterministic_dispatch() {
     let issue = |priority, created: &str, id: &str| Issue {
@@ -22,7 +22,7 @@ fn deterministic_dispatch() {
 }
 #[test]
 fn ambiguous_states() {
-    let l = Config::parse(include_str!("../factory.example.toml"))
+    let l = Config::parse(include_str!("../looma.example.toml"))
         .unwrap()
         .linear;
     let mut pairs: Vec<_> = [

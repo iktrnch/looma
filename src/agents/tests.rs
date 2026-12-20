@@ -530,7 +530,7 @@ exit 2
     );
     let result = supervise(&request, direct(&request)).await;
     assert!(
-        matches!(result, Err(Fault::Block(ref message)) if message.contains("rejected Twillom's launch arguments") && !message.contains("sensitive-example")),
+        matches!(result, Err(Fault::Block(ref message)) if message.contains("rejected Looma's launch arguments") && !message.contains("sensitive-example")),
         "{result:?}"
     );
 }

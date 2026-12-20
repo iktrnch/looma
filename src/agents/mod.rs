@@ -143,7 +143,7 @@ fn launch(r: &Request, scratch: &Path, auth: Option<&codex_auth::StagedAuth>) ->
                     private_directory(&sessions)?;
                     std::os::unix::fs::symlink(sessions, auth.home().join("sessions"))
                         .map_err(io_fault)?;
-                    // Older Twillom runs kept SQLite state alongside the
+                    // Older Looma runs kept SQLite state alongside the
                     // rollouts. Retain both for a developer's next attempt.
                     let path = state
                         .to_str()

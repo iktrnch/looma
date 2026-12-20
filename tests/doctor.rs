@@ -1,7 +1,7 @@
 use std::{fs, path::Path, process::Command};
 
 fn doctor_error(directory: &Path) -> String {
-    let result = Command::new(env!("CARGO_BIN_EXE_factory"))
+    let result = Command::new(env!("CARGO_BIN_EXE_looma"))
         .arg("doctor")
         .current_dir(directory)
         .output()
@@ -15,7 +15,7 @@ fn doctor_names_the_missing_configuration_file() {
     let temp = tempfile::tempdir().unwrap();
     let error = doctor_error(temp.path());
     assert!(
-        error.contains("read configuration") && error.contains("factory.toml"),
+        error.contains("read configuration") && error.contains("looma.toml"),
         "{error}"
     );
 }
@@ -25,13 +25,13 @@ fn doctor_identifies_missing_startup_paths() {
     let temp = tempfile::tempdir().unwrap();
     let state = temp.path().join("state");
     let workspace = temp.path().join("workspaces");
-    let config = include_str!("../factory.example.toml")
-        .replace("/var/lib/twillom/workspaces", workspace.to_str().unwrap())
+    let config = include_str!("../looma.example.toml")
+        .replace("/var/lib/looma/workspaces", workspace.to_str().unwrap())
         .replace(
-            "/var/lib/twillom/state.sqlite3",
+            "/var/lib/looma/state.sqlite3",
             state.join("state.sqlite3").to_str().unwrap(),
         );
-    fs::write(temp.path().join("factory.toml"), config).unwrap();
+    fs::write(temp.path().join("looma.toml"), config).unwrap();
 
     let error = doctor_error(temp.path());
     assert!(
