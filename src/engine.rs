@@ -24,6 +24,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, info, warn};
 use uuid::Uuid;
 mod execution;
+#[cfg(test)]
+mod tests;
 mod workflow;
 
 #[derive(Debug, thiserror::Error)]
@@ -51,11 +53,13 @@ pub struct Engine {
     runner: Arc<dyn Runner>,
     secrets: Arc<Vec<String>>,
     git: Git,
+    deployment: String,
     states: Arc<HashMap<String, States>>,
     stop: CancellationToken,
 }
 impl Engine {
-    pub async fn new(
+    #[cfg(test)]
+    async fn new(
         cfg: Config,
         store: Store,
         tracker: Arc<dyn Tracker>,
@@ -63,27 +67,32 @@ impl Engine {
         runner: Arc<dyn Runner>,
         secrets: Vec<String>,
     ) -> Result<Self> {
-        let s = &cfg.service;
+        let service = &cfg.service;
         let git = Git::new(
-            s.workspace_root.clone(),
-            s.git_name.clone(),
-            s.git_email.clone(),
-            Duration::from_secs(s.command_timeout_seconds),
+            service.workspace_root.clone(),
+            service.git_name.clone(),
+            service.git_email.clone(),
+            Duration::from_secs(service.command_timeout_seconds),
         );
+        Self::with_git(cfg, store, tracker, forge, runner, secrets, git).await
+    }
+
+    pub async fn with_git(
+        cfg: Config,
+        store: Store,
+        tracker: Arc<dyn Tracker>,
+        forge: Arc<dyn Forge>,
+        runner: Arc<dyn Runner>,
+        secrets: Vec<String>,
+        git: Git,
+    ) -> Result<Self> {
+        let deployment = store.deployment().await?;
         let mut states = HashMap::new();
         let mut missing = BTreeMap::new();
-        for (role, agent) in [
-            ("developer", &cfg.agents.developer),
-            ("reviewer", &cfg.agents.reviewer),
-        ] {
-            runner.doctor(agent).await.with_context(|| {
-                format!(
-                    "checking {role} agent {:?} at {}",
-                    agent.provider,
-                    agent.binary.display()
-                )
-            })?;
-        }
+        runner
+            .doctor(&cfg.codex)
+            .await
+            .context("checking Codex runtime")?;
         for r in &cfg.repositories {
             git.doctor(r).await.with_context(|| {
                 format!(
@@ -133,6 +142,7 @@ impl Engine {
             forge,
             runner,
             git,
+            deployment,
             states: Arc::new(states),
             secrets: Arc::new(secrets),
             stop: CancellationToken::new(),
@@ -156,8 +166,11 @@ impl Engine {
     }
     fn scoped(&self, i: &Issue, r: &Repo) -> bool {
         i.team == r.linear_team_id
-            && i.project == r.linear_project_id
-            && i.labels.contains(&self.cfg.linear.required_label)
+            && (r.linear_project_id.is_empty() || i.project == r.linear_project_id)
+            && self
+                .tracker
+                .actor_id()
+                .is_some_and(|actor| i.delegate.as_deref() == Some(actor))
     }
     async fn eligible(&self, i: &Issue, r: &Repo) -> Result<bool> {
         if !self.scoped(i, r) {
@@ -179,11 +192,9 @@ impl Engine {
                 else {
                     return Ok(false);
                 };
-                if j.remote != r.github_repo || !self.git.contains(r, sha).await? {
+                if j.remote == r.github_repo && !self.git.contains(r, sha).await? {
                     return Ok(false);
                 }
-            } else if b.looma_managed {
-                return Ok(false);
             }
         }
         Ok(true)
@@ -240,7 +251,7 @@ impl Engine {
         let mut q = vec![];
         for r in &self.cfg.repositories {
             let s = &self.states[&r.key];
-            let issues = match self.tracker.issues(r).await {
+            let issues = match self.tracker.issues(r, &s.todo).await {
                 Ok(v) => v,
                 Err(Fault::RateLimited(after)) => {
                     self.defer("control", after).await?;
@@ -268,11 +279,30 @@ impl Engine {
         jobs.retain(|j| self.states.contains_key(&j.repository));
         let n = jobs.len();
         jobs.extend(q);
-        jobs.retain(|j| !busy.contains(&j.issue.id));
+        jobs.retain(|j| !(busy.contains(&j.issue.id) || j.phase == Merged && j.cleaned));
         jobs.sort_by_key(|j| order(&j.issue, j.stage != "reserve"));
         info!(existing = n, queue = jobs.len(), "poll");
         Ok(jobs)
     }
+    pub async fn reconcile(&self) -> Result<()> {
+        for mut j in self.store.jobs().await? {
+            if !j.cleaned && !j.legacy {
+                match self
+                    .git
+                    .reconcile_worker(&mut j.work, &self.deployment)
+                    .await
+                {
+                    Ok(true) => self.store.save(&j).await?,
+                    Ok(false) => (),
+                    Err(error) => {
+                        warn!(issue = j.issue.id, %error, "sandbox reconciliation deferred")
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn tick(&self) -> Result<()> {
         let mut tasks = JoinSet::new();
         let result = self.dispatch(&mut tasks).await;
@@ -298,6 +328,21 @@ impl Engine {
             }
             if self.stop.is_cancelled() || self.store.paused().await? {
                 break;
+            }
+            if self.store.cancelled(&j.issue.id).await? {
+                if !matches!(j.phase, Merged | Cancelled) {
+                    let mut cancelled = j;
+                    if let Err(error) = self.git.stop(&cancelled.work).await {
+                        warn!(issue = cancelled.issue.id, %error, "retrying sandbox stop after operator cancellation");
+                    } else {
+                        cancelled.phase = Cancelled;
+                        cancelled.reason = Some("operator cancellation".into());
+                        cancelled.attempt = None;
+                        cancelled.clarification = None;
+                        self.store.save(&cancelled).await?;
+                    }
+                }
+                continue;
             }
             let id = j.issue.id.clone();
             if !self
@@ -353,14 +398,6 @@ impl Engine {
             return Ok(());
         };
         let s = &self.states[&r.key];
-        if self.store.cancelled(&j.issue.id).await? {
-            if j.phase != Merged {
-                j.phase = Cancelled;
-                j.reason = Some("operator cancellation".into());
-                self.store.save(&j).await?
-            }
-            return Ok(());
-        }
         if j.next > now() || self.store.cooldown("control").await?.is_some() {
             return Ok(());
         }
@@ -375,10 +412,16 @@ impl Engine {
             match fault {
                 Fault::Changed | Fault::Cancelled => return Ok(()),
                 Fault::Resume => {
+                    if j.clarification.is_some() {
+                        j.phase = Blocked;
+                        j.notice("**Clarification session expired**\n\nMove this issue to Todo to resume work from the retained checkout.".into());
+                        j.desired = Some(s.blocked.clone());
+                    }
+                    j.attempt = None;
                     j.session = None;
                     j.reason = Some("resume unavailable, reconstructing".into());
                 }
-                Fault::Retry(_, after) | Fault::RateLimited(after)
+                Fault::Retry(_, after) | Fault::TurnRetry(_, after) | Fault::RateLimited(after)
                     if j.retries < self.cfg.workflow.max_transient_retries =>
                 {
                     j.retries += 1;
@@ -396,9 +439,10 @@ impl Engine {
                         j.reason = Some(reason);
                         j.next = now() + self.cfg.workflow.max_retry_backoff_seconds as i64;
                     } else {
+                        let already_ready = j.phase == ReadyForHuman;
                         j.phase = Blocked;
                         j.reason = Some(reason.clone());
-                        if j.pending.is_none() || j.desired.as_ref() == Some(&s.human) {
+                        if already_ready || j.pending.is_none() {
                             j.notice(format!("**Human input required**\n\n{reason}"));
                         }
                         j.desired = Some(s.blocked.clone());

@@ -9,6 +9,8 @@ pub enum Fault {
     Block(String),
     #[error("temporary: {0}")]
     Retry(String, Option<u64>),
+    #[error("temporary completed turn: {0}")]
+    TurnRetry(String, Option<u64>),
     #[error("rate limited")]
     RateLimited(Option<u64>),
     #[error("cancelled")]
@@ -24,23 +26,13 @@ pub type Result<T> = std::result::Result<T, Fault>;
 pub struct Repo {
     pub key: String,
     pub linear_team_id: String,
+    #[serde(default)]
     pub linear_project_id: String,
     pub github_repo: String,
+    #[serde(skip)]
     pub clone_url: String,
     pub base_branch: String,
     pub required_checks: Vec<String>,
-    pub developer_prompt: PathBuf,
-    pub reviewer_prompt: PathBuf,
-    #[serde(default)]
-    pub hooks: Hooks,
-}
-#[derive(Default, Clone, Debug, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Hooks {
-    pub setup: Option<PathBuf>,
-    pub before: Option<PathBuf>,
-    pub after: Option<PathBuf>,
-    pub cleanup: Option<PathBuf>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, Default)]
 pub struct Issue {
@@ -52,7 +44,8 @@ pub struct Issue {
     pub priority: u32,
     pub project: String,
     pub team: String,
-    pub labels: Vec<String>,
+    #[serde(default)]
+    pub delegate: Option<String>,
     pub assignee: Option<String>,
     pub blockers: Vec<Blocker>,
     pub updated: String,
@@ -62,8 +55,6 @@ pub struct Issue {
 pub struct Blocker {
     pub id: String,
     pub completed: bool,
-    #[serde(alias = "factory")]
-    pub looma_managed: bool,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Comment {
@@ -73,8 +64,14 @@ pub struct Comment {
 }
 #[async_trait]
 pub trait Tracker: Send + Sync {
+    fn actor_id(&self) -> Option<&str> {
+        None
+    }
+    async fn reply(&self, _: &str, _: &str, _: &str) -> Result<Option<Comment>> {
+        Ok(None)
+    }
     async fn states(&self, team: &str) -> Result<Vec<(String, String)>>; // (name,id)
-    async fn issues(&self, repo: &Repo) -> Result<Vec<Issue>>;
+    async fn issues(&self, repo: &Repo, todo: &str) -> Result<Vec<Issue>>;
     async fn issue(&self, id: &str) -> Result<Option<Issue>>;
     async fn comments(&self, id: &str) -> Result<Vec<Comment>>;
     async fn comment(&self, id: &str, marker: &str, body: &str) -> Result<String>; // dedupe own, marker included in body
@@ -110,7 +107,6 @@ pub trait Forge: Send + Sync {
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
     Codex,
-    Claude,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Role {
@@ -118,19 +114,19 @@ pub enum Role {
     Reviewer,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Default)]
 pub struct Agent {
-    pub provider: Provider,
     pub model: Option<String>,
-    pub binary: PathBuf,
-    pub api_key_env: Option<String>,
-    pub codex_auth_dir: Option<PathBuf>,
 }
 pub struct Request {
     pub attempt_id: String,
     pub agent: Agent,
     pub role: Role,
     pub workspace: PathBuf,
+    pub sandbox_id: String,
+    pub review_round: u32,
+    pub session_updates: tokio::sync::watch::Sender<Option<String>>,
     pub prompt: String,
     pub resume: Option<String>,
     pub timeout: Duration,
@@ -144,6 +140,9 @@ pub struct Run {
 }
 #[async_trait]
 pub trait Runner: Send + Sync {
+    async fn cancel_attempt(&self, _: &str, _: &str) -> Result<()> {
+        Ok(())
+    }
     async fn doctor(&self, agent: &Agent) -> Result<()>;
     async fn execute(&self, request: Request) -> Result<Run>;
 }
@@ -158,6 +157,8 @@ pub(crate) fn job_branch_parts(branch: &str) -> Option<(&str, &str)> {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Work {
+    #[serde(default)]
+    pub sandbox: Option<String>,
     pub path: PathBuf,
     pub branch: String,
 }

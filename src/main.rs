@@ -1,13 +1,11 @@
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use looma::engine::WorkflowSetupRequired;
 use std::path::PathBuf;
 
-mod doctor;
 #[derive(Parser)]
-#[command(version, about = "Looma software factory")]
+#[command(version, about = "Looma autonomous software developer")]
 struct Cli {
-    #[arg(short, long, global = true, default_value = "looma.toml")]
+    #[arg(short, long, global = true, default_value = "settings.toml")]
     config: PathBuf,
     #[command(subcommand)]
     command: Command,
@@ -61,62 +59,58 @@ async fn main() -> anyhow::Result<()> {
             store.cancel(&job.issue.id).await?
         }
         Command::Doctor | Command::Run => {
-            let keys = cfg.credentials()?;
-            let linear = Arc::new(Linear::new(
-                keys[0].clone(),
-                cfg.linear.required_label.clone(),
-            )?);
-            for r in &cfg.repositories {
-                linear
-                    .project(&r.linear_project_id, &r.linear_team_id)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "checking Linear project {} and team {} for repository {}",
-                            r.linear_project_id, r.linear_team_id, r.key
-                        )
-                    })?;
-            }
-            let github = Arc::new(Github::new(keys[1].clone())?);
-            let initialize = || {
-                Engine::new(
-                    cfg.clone(),
-                    store.clone(),
-                    linear.clone(),
-                    github.clone(),
-                    Arc::new(agents::Cli),
-                    keys.clone(),
+            use looma::{sandbox::Sandbox, workspace::Git};
+            let sandbox = Sandbox::new(&cfg.sandbox.socket)?;
+            sandbox
+                .check()
+                .await
+                .context("checking the local Docker Sandboxes API")?;
+            sandbox
+                .check_credential(&cfg.sandbox.credential)
+                .await
+                .context("checking Docker-managed Codex authentication")?;
+            let linear = Arc::new(
+                Linear::new(
+                    cfg.linear.client_id.clone(),
+                    cfg.linear.client_secret.clone(),
                 )
-            };
-            let engine = match initialize().await {
-                Err(error) if matches!(args.command, Command::Doctor) => {
-                    let Some(setup) = error.downcast_ref::<WorkflowSetupRequired>() else {
-                        return Err(error);
-                    };
-                    if !doctor::offer(setup)? {
-                        return Err(error);
-                    }
-                    for (team, missing) in &setup.0 {
-                        for status in &missing.0 {
-                            let created = linear.ensure_workflow_status(team, status).await
-                                .with_context(|| format!(
-                                    "creating Linear status {:?} for team {team}. Rerun doctor to check which statuses still need setup",
-                                    status.name
-                                ))?;
-                            if created {
-                                println!("Created Linear status {:?} for team {team}", status.name);
-                            }
-                        }
-                    }
-                    initialize().await?
+                .await?,
+            );
+            for r in &cfg.repositories {
+                if !r.linear_project_id.is_empty() {
+                    linear
+                        .project(&r.linear_project_id, &r.linear_team_id)
+                        .await
+                        .with_context(|| format!("checking Linear scope for {}", r.key))?;
                 }
-                result => result?,
-            };
+            }
+            let github = Arc::new(Github::new(cfg.github.token.clone())?);
+            let service = &cfg.service;
+            let git = Git::for_sandbox(
+                service.workspace_root.clone(),
+                service.git_name.clone(),
+                service.git_email.clone(),
+                std::time::Duration::from_secs(service.command_timeout_seconds),
+                sandbox.clone(),
+                cfg.sandbox.credential.clone(),
+                cfg.github.token.clone(),
+            );
+            let engine = Engine::with_git(
+                cfg.clone(),
+                store.clone(),
+                linear,
+                github,
+                Arc::new(agents::Codex::new(sandbox)),
+                vec![cfg.linear.client_secret.clone(), cfg.github.token.clone()],
+                git,
+            )
+            .await?;
             if matches!(args.command, Command::Doctor) {
-                println!("Configuration, agent, Git and API checks passed");
+                println!("Configuration, Linear, GitHub and Docker Sandboxes checks passed");
                 return Ok(());
             }
             store.recover().await?;
+            engine.reconcile().await?;
             let stop = tokio_util::sync::CancellationToken::new();
             let shutdown = stop.clone();
             let mut term =

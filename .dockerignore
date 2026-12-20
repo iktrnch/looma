@@ -1,0 +1,10 @@
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!migrations
+!migrations/**
+!prompts
+!prompts/**
+!src
+!src/**

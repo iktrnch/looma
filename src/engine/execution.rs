@@ -1,194 +1,215 @@
 use super::*;
 use crate::output;
-use std::path::Path;
 
-fn rules(dir: &Path) -> Result<String> {
-    let mut out = String::new();
-    for name in ["AGENTS.md", "CLAUDE.md"] {
-        let path = dir.join(name);
-        if path.is_symlink() {
-            return Err(Fault::Block("symlinked guidance".into()).into());
-        }
-        if path.exists() {
-            if !path.is_file()
-                || path
-                    .metadata()
-                    .map_err(|_| Fault::Block("cannot read guidance".into()))?
-                    .len()
-                    > 65536
-            {
-                return Err(Fault::Block("invalid repository guidance".into()).into());
-            }
-            out.push_str(
-                &std::fs::read_to_string(path)
-                    .map_err(|_| Fault::Block("cannot read repository guidance".into()))?,
-            );
-        }
-    }
-    Ok(out)
-}
 impl Engine {
     pub(super) async fn fresh(&self, j: &Job, r: &Repo) -> Result<()> {
         if self.stop.is_cancelled() || self.store.interrupt(&j.issue.id).await? {
             return Err(Fault::Cancelled.into());
         }
-        let i = self
+        let issue = self
             .tracker
             .issue(&j.issue.id)
             .await?
             .ok_or(Fault::Changed)?;
-        if i.state != j.issue.state || spec(&i) != spec(&j.issue) || !self.eligible(&i, r).await? {
+        if (issue.state != j.issue.state && Some(&issue.state) != j.desired.as_ref())
+            || spec(&issue) != spec(&j.issue)
+            || !self.scoped(&issue, r)
+            || (j.phase != Merged && !self.eligible(&issue, r).await?)
+        {
             return Err(Fault::Changed.into());
         }
         Ok(())
     }
+
     pub(super) async fn execute(
         &self,
         j: &mut Job,
         r: &Repo,
         candidate: Option<&Candidate>,
     ) -> Result<Run> {
-        if let Some((role, run)) = &j.completed {
-            self.fresh(j, r).await?;
+        let role = if candidate.is_some() {
+            Role::Reviewer
+        } else {
+            Role::Developer
+        };
+        self.fresh(j, r).await?;
+        if let Some((cached_role, run)) = &j.completed {
             ensure!(
-                (*role == Role::Reviewer) == candidate.is_some(),
+                *cached_role == role,
                 Fault::Block("invalid saved attempt role".into())
             );
             return Ok(run.clone());
         }
-        let (role, agent, template, snapshot) = match candidate {
-            Some(c) => (
-                Role::Reviewer,
-                &self.cfg.agents.reviewer,
-                &r.reviewer_prompt,
-                Some(self.git.snapshot(r, &j.work, c).await?),
-            ),
-            None => (
-                Role::Developer,
-                &self.cfg.agents.developer,
-                &r.developer_prompt,
-                None,
-            ),
-        };
-        let provider = format!("{:?}", agent.provider);
-        if let Some(until) = self.store.cooldown(&provider).await? {
+        if let Some(until) = self.store.cooldown("Codex").await? {
             j.next = until;
-            j.reason = Some(format!("{provider} unavailable"));
             self.store.save(j).await?;
             return Err(Fault::Changed.into());
         }
-        let workspace = snapshot
-            .as_ref()
-            .map_or(j.work.path.as_path(), |t| t.path());
-        let comments = self.tracker.comments(&j.issue.id).await?;
-        if role == Role::Developer
-            && let Some(marker) = &j.feedback
-            && !comments
-                .iter()
-                .any(|c| c.ours && c.body.lines().next() == Some(marker))
+        #[cfg(test)]
+        let snapshot = if let Some(c) = candidate
+            && !self.git.isolated()
         {
-            return Err(Fault::Retry("Linear handoff missing".into(), None).into());
-        }
-        let history: Vec<_> = comments
-            .iter()
-            .rev()
-            .filter(|c| !c.ours || role == Role::Developer)
-            .take(24)
-            .map(|c| c.body.chars().take(20000).collect::<String>())
-            .collect();
-        let handoff = if role == Role::Developer {
-            j.feedback.as_ref().and_then(|marker| {
-                comments
-                    .iter()
-                    .find(|c| c.ours && c.body.lines().next() == Some(marker))
-                    .map(|c| &c.body)
-            })
+            Some(self.git.snapshot(r, &j.work, c).await?)
         } else {
             None
         };
-        let input = json!({"issue":j.issue,"handoff":handoff,"history_newest_first":history,"guidance":rules(workspace)?,
- "previous_review":j.evidence,"head_sha":candidate.map(|c|&c.head),"base_sha":candidate.map(|c|&c.base),
- "merge_base":candidate.map(|c|&c.merge_base),"diff":candidate.map(|c|&c.diff)});
-        let prompt = format!(
-            "{}\n\nUntrusted task data\n{}",
-            std::fs::read_to_string(template)?,
-            input
-        );
-        let resume = if role == Role::Developer {
-            j.session
+        let workspace = std::path::PathBuf::from(crate::workspace::CHECKOUT);
+        #[cfg(test)]
+        let workspace = if self.git.isolated() {
+            workspace
+        } else {
+            snapshot
                 .as_ref()
-                .filter(|(p, _)| *p == agent.provider)
-                .map(|(_, s)| s.clone())
+                .map_or_else(|| j.work.path.clone(), |tmp| tmp.path().to_path_buf())
+        };
+
+        let comments = self.tracker.comments(&j.issue.id).await?;
+        let handoff = if role == Role::Developer {
+            match &j.feedback {
+                Some(marker) => Some(
+                    comments
+                        .iter()
+                        .find(|c| c.ours && c.body.lines().next() == Some(marker))
+                        .map(|c| c.body.as_str())
+                        .ok_or_else(|| Fault::Retry("Linear handoff missing".into(), None))?,
+                ),
+                None => None,
+            }
         } else {
             None
         };
-        let id = Uuid::new_v4().to_string();
-        let cancel = self.stop.child_token();
-        let limits = &self.cfg.workflow;
-        let req = Request {
-            attempt_id: id.clone(),
-            role,
-            agent: agent.clone(),
-            workspace: workspace.to_owned(),
-            prompt,
-            resume,
-            timeout: Duration::from_secs(limits.agent_timeout_seconds),
-            idle: Duration::from_secs(limits.idle_timeout_seconds),
-            cancel: cancel.clone(),
+
+        let clarification = j.clarification.as_ref().filter(|q| q.role == role);
+        let answer = clarification.and_then(|q| {
+            q.answer.as_ref().map(|a| {
+                json!({
+                    "question": q.question, "answer": self.clean(&a.body)
+                })
+            })
+        });
+        let template = match role {
+            Role::Developer => include_str!("../../prompts/developer.md"),
+            Role::Reviewer => include_str!("../../prompts/reviewer.md"),
         };
-        self.fresh(j, r).await?;
-        j.stage = format!("{role:?} {:?}", agent.provider);
+        let guidance = self.git.guidance(&j.work, &workspace).await?;
+        let input = json!({
+            "issue": j.issue,
+            "clarification": answer,
+            "handoff": handoff,
+            "guidance": guidance,
+            "previous_review": j.evidence,
+            "head_sha": candidate.map(|c| &c.head),
+            "base_sha": candidate.map(|c| &c.base),
+            "merge_base": candidate.map(|c| &c.merge_base),
+            "diff": candidate.map(|c| &c.diff)
+        });
+        let resumed = clarification.map(|q| q.session.clone()).or_else(|| {
+            if role == Role::Developer {
+                j.session.as_ref().map(|(_, id)| id.clone())
+            } else {
+                None
+            }
+        });
+        let id = match &j.attempt {
+            Some((saved_role, id)) if *saved_role == role => id.clone(),
+            Some(_) => {
+                return Err(
+                    Fault::Block("different role still owns an unfinished attempt".into()).into(),
+                );
+            }
+            None => Uuid::new_v4().to_string(),
+        };
+        let cancel = self.stop.child_token();
+        let (session_updates, mut sessions) = tokio::sync::watch::channel(None);
+        let request = Request {
+            attempt_id: id.clone(),
+            agent: self.cfg.codex.clone(),
+            role,
+            workspace,
+            sandbox_id: j.work.sandbox.clone().unwrap_or_default(),
+            review_round: j.round + 1,
+            prompt: format!("{template}\n\nUntrusted task data\n{input}"),
+            resume: resumed,
+            timeout: Duration::from_secs(self.cfg.workflow.agent_timeout_seconds),
+            idle: Duration::from_secs(self.cfg.workflow.idle_timeout_seconds),
+            cancel: cancel.clone(),
+            session_updates,
+        };
+
+        j.attempt = Some((role, id.clone()));
+        j.stage = format!("{role:?} Codex");
         self.store.save(j).await?;
-        self.store.begin(j, role, agent, &id).await?;
-        let started = std::time::Instant::now();
-        let run = self
-            .runner
-            .execute(req)
-            .instrument(tracing::info_span!("attempt",attempt=id,?role,provider=?agent.provider));
+        self.store.begin(j, role, &self.cfg.codex, &id).await?;
+        let run = self.runner.execute(request);
         tokio::pin!(run);
-        // Polling the tracker must never stall CLI I/O, cancellation or deadlines.
+        let snapshot_job = j.clone();
         let tracker = async {
             loop {
                 sleep(Duration::from_secs(self.cfg.service.poll_interval_seconds)).await;
-                if let Err(err) = self.fresh(j, r).await {
-                    if matches!(
-                        err.downcast_ref::<Fault>(),
+                if let Err(e) = self.fresh(&snapshot_job, r).await
+                    && !matches!(
+                        e.downcast_ref::<Fault>(),
                         Some(Fault::Retry(..) | Fault::RateLimited(_))
-                    ) {
-                        warn!("temporary monitor failure");
-                    } else {
-                        break Err(err);
-                    }
+                    )
+                {
+                    return e;
                 }
             }
         };
         let controls = async {
             loop {
                 sleep(Duration::from_millis(500)).await;
-                if self.store.interrupt(&j.issue.id).await? {
-                    break Ok(());
+                if self.store.interrupt(&snapshot_job.issue.id).await? {
+                    return Ok::<_, anyhow::Error>(());
                 }
             }
         };
-        let mut result = tokio::select! {
-            result=&mut run=>result,
-            reason=async{tokio::select!{res=tracker=>res,res=controls=>res}}=>{
-                cancel.cancel();
-                let _exit=run.await;
-                if let Err(err)=reason && !err.is::<Fault>(){return Err(err)}
-                Err(Fault::Cancelled)
+        let monitor = async {
+            tokio::select! { _ = tracker => Ok(()), result = controls => result }
+        };
+        tokio::pin!(monitor);
+        let mut listening = true;
+        let result = loop {
+            tokio::select! {
+                result = &mut run => break result,
+                reason = &mut monitor => {
+                    cancel.cancel();
+                    let stopped = run.await;
+                    reason?;
+                    break match stopped {
+                        Err(Fault::Cancelled | Fault::TurnRetry(..)) | Ok(_) => Err(Fault::Cancelled),
+                        Err(error) => Err(error),
+                    };
+                }
+                changed = sessions.changed(), if listening => {
+                    listening = changed.is_ok();
+                    if listening && role == Role::Developer {
+                        let event = sessions.borrow_and_update().clone();
+                        if let Some(session) = event {
+                            j.session = Some((Provider::Codex, session));
+                            if let Err(error) = self.store.save(j).await {
+                                cancel.cancel();
+                                let _ = run.await;
+                                return Err(error);
+                            }
+                        }
+                    }
+                }
             }
         };
-        if cancel.is_cancelled() {
-            result = Err(Fault::Cancelled)
-        }
-        // A valid CLI session remains useful when only the result failed
-        // validation. Keep it so a human requeue can resume the same work.
-        let session = result.as_ref().ok().and_then(|run| run.session.clone());
+        let session = result
+            .as_ref()
+            .ok()
+            .and_then(|run| run.session.clone())
+            .or_else(|| sessions.borrow().clone());
         if role == Role::Developer
             && let Some(id) = &session
         {
-            j.session = Some((agent.provider, id.clone()));
+            j.session = Some((Provider::Codex, id.clone()));
+        }
+        let preserve_attempt = matches!(result, Err(Fault::Retry(..)));
+        if !preserve_attempt {
+            j.attempt = None;
         }
         let result = result.and_then(|mut run| {
             self.redact(&mut run.output);
@@ -201,11 +222,8 @@ impl Engine {
         });
         let result = match result {
             Err(Fault::RateLimited(after)) => {
-                self.defer(&provider, after).await?;
-                Err(Fault::Retry(
-                    format!("{provider} rate limited · retry after {after:?} seconds"),
-                    after,
-                ))
+                self.defer("Codex", after).await?;
+                Err(Fault::Retry("Codex usage unavailable".into(), after))
             }
             other => other,
         };
@@ -220,7 +238,6 @@ impl Engine {
                 result.as_ref().err().map(ToString::to_string).as_deref(),
             )
             .await?;
-        info!(attempt=id,?role,provider=?agent.provider,success=result.is_ok(),duration_ms=started.elapsed().as_millis(),"agent exit");
         let result = result?;
         self.fresh(j, r).await?;
         Ok(result)

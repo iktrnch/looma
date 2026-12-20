@@ -10,17 +10,19 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 nix = { version = "0.32", features = ["signal","process","fs","user"] }
 octocrab = {version="0.55", default-features=false, features=["default-client","rustls","rustls-aws-lc-rs","timeout"]}
-reqwest = {version="0.13", default-features=false, features=["json","rustls"]}
+reqwest = {version="0.13", default-features=false, features=["json","rustls","form","stream"]}
 serde = {version="1", features=["derive"]}
 serde_json = "1"
 sha2 = "0.11"
 sqlx = {version="0.9", default-features=false, features=["runtime-tokio","sqlite","migrate","macros"]}
 tempfile = "3"
 thiserror = "2"
+time = { version = "0.3", features = ["parsing"] }
 tokio = {version="1",features=["full"]}
 tokio-util = "0.7"
 toml = "1"

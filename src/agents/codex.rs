@@ -1,64 +1,72 @@
 use super::stream::{Stream, failure, invalid};
 use crate::domain::{Fault, Request, Result, Role};
 use serde_json::Value;
-use std::path::Path;
-use tokio::process::Command;
 
-pub(super) const FLAGS: &[&str] = &[
-    "--dangerously-bypass-approvals-and-sandbox",
-    "--ephemeral",
-    "--json",
-    "--output-schema",
-    "--cd",
-    "--skip-git-repo-check",
-    "--ignore-user-config",
-    "--ignore-rules",
-    "--model",
-];
+// All input reaches the wrapper as arguments or a file in the worker. The
+// prompt is consumed on stdin and unlinked before any model tools can run.
+const READ_PROMPT: &str = r#"set -eu
+umask 077
+prompt=$1
+role_home=$2
+shift 2
+kit_home=${CODEX_HOME:-"$HOME/.codex"}
+export CODEX_HOME="$kit_home/looma/$role_home"
+mkdir -p -- "$CODEX_HOME"
+if [ -f "$kit_home/config.toml" ]; then
+    cp -- "$kit_home/config.toml" "$CODEX_HOME/config.toml"
+fi
+# Reuse the authentication marker injected by the Docker kit within this VM.
+# Its model proxy owns the actual credential; Looma never reads the marker.
+if [ -f "$kit_home/auth.json" ] && [ ! -e "$CODEX_HOME/auth.json" ]; then
+    ln -s -- "$kit_home/auth.json" "$CODEX_HOME/auth.json"
+fi
+exec 3<"$prompt"
+rm -f -- "$prompt"
+exec codex "$@" - <&3 3<&-
+"#;
 
-pub(super) const CHATGPT_CONFIG: &[&str] = &[
-    "-c",
-    "cli_auth_credentials_store=\"file\"",
-    "-c",
-    "forced_login_method=\"chatgpt\"",
-];
-
-pub(super) fn configure(cmd: &mut Command, r: &Request, schema: &Path, key: Option<String>) {
-    cmd.args([
+pub(super) fn launch(r: &Request, prompt: &str, schema: &str) -> Vec<String> {
+    let role_home = match r.role {
+        Role::Developer => "developer".to_owned(),
+        Role::Reviewer => format!("review-{}", r.review_round),
+    };
+    let mut args: Vec<_> = [
+        "sh",
+        "-c",
+        READ_PROMPT,
+        "looma-codex",
+        prompt,
+        &role_home,
         "exec",
         "--json",
-        "--ignore-user-config",
-        "--ignore-rules",
-        "--dangerously-bypass-approvals-and-sandbox",
-        "-c",
-        "shell_environment_policy.ignore_default_excludes=false",
         "--output-schema",
-    ])
-    .arg(schema);
-    if let Some(key) = key {
-        cmd.env("CODEX_API_KEY", key);
-    } else {
-        cmd.args(CHATGPT_CONFIG)
-            .args(["-c", "model_provider=\"openai\""]);
+        schema,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    match r.role {
+        Role::Developer => args.push("--yolo".into()),
+        Role::Reviewer => args.extend(
+            ["-c", "approval_policy=\"never\"", "--sandbox", "read-only"]
+                .into_iter()
+                .map(str::to_owned),
+        ),
     }
     if r.role == Role::Reviewer {
-        cmd.args(["--ephemeral", "--skip-git-repo-check"]);
+        args.push("--skip-git-repo-check".into());
     }
     if let Some(model) = &r.agent.model {
-        cmd.arg("--model").arg(model);
+        args.extend(["--model".into(), model.clone()]);
     }
     if let Some(id) = &r.resume {
-        // Sessions created under the old launcher can still refer to /work.
-        cmd.arg("--cd")
-            .arg(&r.workspace)
-            .args(["resume", "--all"])
-            .arg(id);
+        args.extend(["resume".into(), id.clone()]);
     }
-    cmd.arg("-");
+    args
 }
 
-pub(super) fn exit_failure(r: &Request, stderr: &str, code: Option<i32>) -> Fault {
-    if code == Some(2)
+pub(super) fn exit_failure(r: &Request, stderr: &str, code: i32) -> Fault {
+    if code == 2
         && stderr.lines().any(|line| {
             [
                 "error: a value is required",
@@ -95,9 +103,10 @@ pub(super) fn event(stream: &mut Stream, r: &Request, kind: &str, e: &Value) -> 
                     .as_u64()
                     .or_else(|| e["error"]["retry_after"].as_u64()),
             );
-            // The CLI also emits recoverable reconnect notices as error events.
+            // A reconnect can emit an error event before a successful turn.
+            // Keep the classification until seeing the final process status.
             if kind == "turn.failed" || !matches!(error, Fault::Retry(..)) {
-                return Err(error);
+                stream.failure = Some(error);
             }
         }
         _ => {}

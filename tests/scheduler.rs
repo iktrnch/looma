@@ -28,7 +28,7 @@ fn ambiguous_states() {
     let mut pairs: Vec<_> = [
         "Todo",
         "Rework",
-        "AI Review",
+        "In Review",
         "Human Review",
         "Blocked",
         "Done",

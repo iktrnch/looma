@@ -1,62 +1,41 @@
-[service]
-poll_interval_seconds = 30
-workspace_root = "/var/lib/looma/workspaces"
-database = "/var/lib/looma/state.sqlite3"
-max_concurrent_issues = 2
-git_name = "Looma"
-git_email = "looma@example.org"
-# Omit retention_days to keep all workspaces.
-retention_days = 30
-min_free_mb = 2048
-command_timeout_seconds = 120
+# Copy to settings.toml. Keep the real file private to the controller UID.
 
 [linear]
-api_key_env = "LINEAR_API_KEY"
-required_label = "looma"
+client_id = "REPLACE_WITH_LINEAR_CLIENT_ID"
+client_secret = "REPLACE_WITH_LINEAR_CLIENT_SECRET"
 todo_state = "Todo"
 development_state = "In Progress"
-review_state = "AI Review"
-rework_state = "Rework"
-human_review_state = "Human Review"
+review_state = "In Review"
 blocked_state = "Blocked"
+# The first status means completed. The second means canceled.
 terminal_states = ["Done", "Canceled"]
 
 [github]
-api_key_env = "GITHUB_TOKEN"
+token = "REPLACE_WITH_GITHUB_TOKEN"
 
-[agents.developer]
-provider = "codex"
-binary = "/usr/bin/codex"
-codex_auth_dir = "/var/lib/looma/codex-auth"
+[sandbox]
+# This is the container path. Configure the host source in compose.yml.
+socket = "/run/looma/sandboxes/sandboxd.sock"
+# Host-managed Docker Sandboxes secret ID for the openai service.
+credential = "openai"
 
-[agents.reviewer]
-provider = "codex"
-binary = "/usr/bin/codex"
-codex_auth_dir = "/var/lib/looma/codex-auth"
+# [codex]
+# model = "REPLACE_WITH_MODEL"
+
+[service]
+poll_interval_seconds = 30
+max_concurrent_issues = 2
 
 [workflow]
-max_transient_retries = 3
+max_review_rounds = 5
 max_ci_rework_rounds = 3
-lease_seconds = 120
-agent_timeout_seconds = 3600
-idle_timeout_seconds = 600
-max_retry_backoff_seconds = 300
-ci_timeout_seconds = 3600
-auto_merge = false
+max_transient_retries = 3
 
 [[repositories]]
-key = "core"
-linear_team_id = "REPLACE_TEAM_ID"
-linear_project_id = "REPLACE_PROJECT_ID"
-github_repo = "example/core"
-clone_url = "git@github.com:example/core.git"
+key = "example"
+linear_team_id = "REPLACE_WITH_LINEAR_TEAM_ID"
+# Omit linear_project_id to match the entire team.
+linear_project_id = "REPLACE_WITH_LINEAR_PROJECT_ID"
+github_repo = "your-org/your-repository"
 base_branch = "main"
 required_checks = ["test"]
-developer_prompt = "prompts/developer.md"
-reviewer_prompt = "prompts/reviewer.md"
-
-# [repositories.hooks]
-# setup = "/opt/looma/setup"
-# before = "/opt/looma/before"
-# after = "/opt/looma/after"
-# cleanup = "/opt/looma/cleanup"

@@ -1,8 +1,5 @@
 use super::*;
-use std::{
-    os::unix::fs::{PermissionsExt, symlink},
-    process::Command as Shell,
-};
+use std::{os::unix::fs::symlink, process::Command as Shell};
 
 fn git(p: &Path, args: &[&str]) -> String {
     let out = Shell::new("git")
@@ -44,9 +41,6 @@ fn fixture() -> (TempDir, Git, Repo) {
         required_checks: vec!["test".into()],
         linear_team_id: "team".into(),
         linear_project_id: "project".into(),
-        developer_prompt: PathBuf::new(),
-        reviewer_prompt: PathBuf::new(),
-        hooks: Default::default(),
     };
     (tmp, manager, repo)
 }
@@ -145,30 +139,6 @@ async fn reject_branch_and_head_changes_and_protected_push() {
 }
 
 #[tokio::test]
-async fn trusted_hooks_are_bounded_and_setup_runs_once() {
-    let (tmp, mut g, mut r) = fixture();
-    let w = g.work(&r, "job", "JOB-1", 1);
-    let script = tmp.path().join("setup");
-    fs::write(
-        &script,
-        "#!/bin/sh\ntest -z \"$HOME\" && echo ran >> count\n",
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-    r.hooks.setup = Some(script.clone());
-    for _ in 0..2 {
-        g.prepare(&r, &w).await.unwrap();
-    }
-    assert_eq!(fs::read_to_string(w.path.join("count")).unwrap(), "ran\n");
-    fs::write(&script, "#!/bin/sh\nsleep 90\n").unwrap();
-    g.timeout = Duration::from_millis(100);
-    assert!(matches!(
-        g.hook(&w, &script).await,
-        Err(Fault::Retry(_, None))
-    ));
-}
-
-#[tokio::test]
 async fn refuse_tampered_metadata_and_retain_unpublished_work() {
     let (tmp, g, r) = fixture();
     let w = g.work(&r, "job", "TASK", 1);
@@ -223,4 +193,77 @@ async fn disallow_redefining_actions_in_the_candidate() {
     assert!(
         matches!(g.candidate(&r,&w,true).await,Err(Fault::Block(reason)) if reason.contains("workflow"))
     );
+}
+
+#[tokio::test]
+#[ignore = "requires an authenticated local Docker Sandboxes daemon"]
+async fn real_worker_transfers_and_publishes_only_git_objects() {
+    use crate::sandbox::Sandbox;
+    use serde_json::{Value, json};
+
+    let (_temp, git_fixture, repo) = fixture();
+    let socket = PathBuf::from(std::env::var_os("LOOMA_SANDBOX_TEST_SOCKET").unwrap());
+    let sandbox = Sandbox::new(&socket).unwrap();
+    let http = reqwest::Client::builder()
+        .unix_socket(socket)
+        .no_proxy()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .unwrap();
+    let name = format!("looma-git-test-{}", uuid::Uuid::new_v4());
+    let created: Value = http
+        .post("http://localhost/v0/sandboxes")
+        .json(&json!({"display_name": name}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap().to_owned();
+    let controller = Git::for_sandbox(
+        git_fixture.root,
+        git_fixture.name,
+        git_fixture.email,
+        Duration::from_secs(30),
+        sandbox.clone(),
+        String::new(),
+        String::new(),
+    );
+    let worker = sandbox.clone();
+    let worker_id = id.clone();
+    let result = tokio::spawn(async move {
+        worker.start(&worker_id).await.unwrap();
+        let mut work = controller.work(&repo, "issue", "TEST-1", 1);
+        work.sandbox = Some(worker_id.clone());
+        controller.prepare(&repo, &work).await.unwrap();
+        assert!(!work.path.join(".git").exists());
+        assert!(!work.path.join("initial").exists());
+        let guest_change = worker.exec(
+            &worker_id,
+            &["sh".into(), "-eu".into(), "-c".into(),
+                "test -f initial; printf result > change; git config core.hooksPath hooks; mkdir hooks; printf '#!/bin/sh\nprintf untrusted > ran\n' > hooks/pre-commit; chmod +x hooks/pre-commit; git add -A".into()],
+            Some(CHECKOUT),
+        ).await.unwrap();
+        assert_eq!(guest_change.exit_code, 0);
+        let candidate = controller.candidate(&repo, &work, true).await.unwrap();
+        assert!(candidate.diff.contains("+result"));
+        let hooks = worker.exec(
+            &worker_id, &["test".into(), "!".into(), "-e".into(), "ran".into()], Some(CHECKOUT),
+        ).await.unwrap();
+        assert_eq!(hooks.exit_code, 0);
+        worker.stop(&worker_id).await.unwrap();
+        worker.start(&worker_id).await.unwrap();
+        let resumed = controller.candidate(&repo, &work, false).await.unwrap();
+        assert_eq!(resumed.head, candidate.head);
+        controller.push(&repo, &work, &candidate.head).await.unwrap();
+        assert_eq!(git(Path::new(&repo.clone_url), &["rev-parse", &work.branch]), candidate.head);
+        assert!(!work.path.join("hooks/pre-commit").exists());
+        assert!(!work.path.join("change").exists());
+    }).await;
+    let deleted = sandbox.delete(&id).await;
+    result.unwrap();
+    deleted.unwrap();
 }

@@ -14,7 +14,10 @@ pub struct Config {
     pub service: Service,
     pub linear: LinearConfig,
     pub github: Key,
-    pub agents: Agents,
+    #[serde(default)]
+    pub codex: Agent,
+    #[serde(default)]
+    pub sandbox: SandboxConfig,
     #[serde(default)]
     pub workflow: Limits,
     pub repositories: Vec<Repo>,
@@ -24,13 +27,21 @@ pub struct Config {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Key {
-    pub api_key_env: String,
+    pub token: String,
 }
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Agents {
-    pub developer: Agent,
-    pub reviewer: Agent,
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxConfig {
+    pub socket: PathBuf,
+    pub credential: String,
+}
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            socket: "/run/looma/sandboxes/sandboxd.sock".into(),
+            credential: "openai".into(),
+        }
+    }
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -41,7 +52,6 @@ pub struct Service {
     pub max_concurrent_issues: usize,
     pub git_name: String,
     pub git_email: String,
-    pub retention_days: Option<u32>,
     pub min_free_mb: u64,
     pub command_timeout_seconds: u64,
 }
@@ -49,12 +59,11 @@ impl Default for Service {
     fn default() -> Self {
         Self {
             poll_interval_seconds: 30,
-            workspace_root: PathBuf::new(),
-            database: PathBuf::new(),
+            workspace_root: "/var/lib/looma/git".into(),
+            database: "/var/lib/looma/state.sqlite3".into(),
             max_concurrent_issues: 2,
             git_name: "Looma".into(),
             git_email: "looma@localhost".into(),
-            retention_days: None,
             min_free_mb: 2048,
             command_timeout_seconds: 120,
         }
@@ -91,13 +100,11 @@ impl Default for Limits {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinearConfig {
-    pub api_key_env: String,
-    pub required_label: String,
+    pub client_id: String,
+    pub client_secret: String,
     pub todo_state: String,
     pub development_state: String,
     pub review_state: String,
-    pub rework_state: String,
-    pub human_review_state: String,
     pub blocked_state: String,
     pub terminal_states: Vec<String>,
 }
@@ -106,8 +113,6 @@ pub struct States {
     pub todo: String,
     pub dev: String,
     pub review: String,
-    pub rework: String,
-    pub human: String,
     pub blocked: String,
     pub terminal: Vec<String>,
 }
@@ -149,8 +154,6 @@ impl LinearConfig {
             (&self.todo_state, Unstarted),
             (&self.development_state, Started),
             (&self.review_state, Started),
-            (&self.rework_state, Started),
-            (&self.human_review_state, Started),
             (&self.blocked_state, Started),
         ]
         .into_iter()
@@ -201,8 +204,6 @@ impl LinearConfig {
             todo: lookup(&self.todo_state),
             dev: lookup(&self.development_state),
             review: lookup(&self.review_state),
-            rework: lookup(&self.rework_state),
-            human: lookup(&self.human_review_state),
             blocked: lookup(&self.blocked_state),
             terminal: self.terminal_states.iter().map(lookup).collect(),
         })
@@ -225,17 +226,6 @@ fn absolute(path: &Path) -> bool {
         })
 }
 impl Config {
-    pub fn keys(&self) -> Vec<&str> {
-        [&self.linear.api_key_env, &self.github.api_key_env]
-            .into_iter()
-            .map(String::as_str)
-            .chain(
-                [&self.agents.developer, &self.agents.reviewer]
-                    .into_iter()
-                    .filter_map(|agent| agent.api_key_env.as_deref()),
-            )
-            .collect()
-    }
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
         let mut cfg: Self = toml::from_str(raw).map_err(|error| {
             // TOML diagnostics can include the source line or a rejected value.
@@ -253,7 +243,6 @@ impl Config {
                 anyhow::anyhow!("invalid TOML configuration")
             }
         })?;
-        cfg.digest = hash(raw);
         let s = &cfg.service;
         let w = &cfg.workflow;
         ensure!(!w.auto_merge, "auto_merge is prohibited");
@@ -287,50 +276,32 @@ impl Config {
         ensure!(
             !s.git_name.trim().is_empty()
                 && s.git_email.contains('@')
-                && !cfg.linear.terminal_states.is_empty()
-                && !cfg.linear.required_label.trim().is_empty(),
-            "invalid identity or Linear scope"
+                && cfg.linear.terminal_states.len() == 2
+                && absolute(&cfg.sandbox.socket)
+                && !cfg.sandbox.credential.trim().is_empty()
+                && cfg
+                    .codex
+                    .model
+                    .as_ref()
+                    .is_none_or(|m| !m.is_empty() && !m.starts_with('-')),
+            "invalid Git identity, state mapping or Codex settings"
         );
-        let keys = cfg.keys();
-        for &k in &keys {
-            ensure!(
-                !k.is_empty()
-                    && k.bytes()
-                        .all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit()),
-                "invalid environment reference"
-            )
-        }
-        let (l, g) = (keys[0], keys[1]);
         ensure!(
-            l != g && !keys[2..].contains(&l) && !keys[2..].contains(&g),
-            "agent and control credentials must be distinct"
+            [
+                &cfg.linear.client_id,
+                &cfg.linear.client_secret,
+                &cfg.github.token
+            ]
+            .into_iter()
+            .all(|v| !v.trim().is_empty() && !v.chars().any(char::is_whitespace)),
+            "Linear OAuth and GitHub credentials are required"
         );
-        for a in [&cfg.agents.developer, &cfg.agents.reviewer] {
-            match (&a.api_key_env, &a.codex_auth_dir) {
-                (Some(_), None) => {}
-                (None, Some(dir)) if a.provider == Provider::Codex => {
-                    ensure!(
-                        absolute(dir)
-                            && !dir.starts_with(&s.workspace_root)
-                            && !s.workspace_root.starts_with(dir)
-                            && !s.database.starts_with(dir),
-                        "Codex auth requires a separate private directory outside workspaces and database state"
-                    );
-                }
-                _ => bail!("select api_key_env or, for Codex, codex_auth_dir"),
-            }
-            ensure!(
-                absolute(&a.binary)
-                    && a.model
-                        .as_ref()
-                        .is_none_or(|m| !m.is_empty() && !m.starts_with('-')),
-                "invalid agent path/model"
-            )
-        }
         ensure!(!cfg.repositories.is_empty(), "no enabled repositories");
         let mut keys = HashSet::new();
         let mut scopes = HashSet::new();
-        for r in &cfg.repositories {
+        let mut teams = HashSet::new();
+        let mut all_team = HashSet::new();
+        for r in &mut cfg.repositories {
             let atom = |v: &str| {
                 !v.is_empty()
                     && !v.starts_with(['-', '.'])
@@ -341,17 +312,25 @@ impl Config {
                 atom(&r.key)
                     && keys.insert(&r.key)
                     && !r.linear_team_id.is_empty()
-                    && !r.linear_project_id.is_empty()
                     && scopes.insert((&r.linear_team_id, &r.linear_project_id)),
                 "invalid or duplicate repository mapping"
             );
             ensure!(
                 r.github_repo
                     .split_once('/')
-                    .is_some_and(|(a, b)| atom(a) && atom(b))
-                    && r.clone_url == format!("git@github.com:{}.git", r.github_repo),
-                "expected an exact GitHub SSH remote"
+                    .is_some_and(|(a, b)| atom(a) && atom(b)),
+                "expected a GitHub owner/repository"
             );
+            ensure!(
+                !all_team.contains(&r.linear_team_id)
+                    && (!r.linear_project_id.is_empty() || !teams.contains(&r.linear_team_id)),
+                "team-wide mapping overlaps another repository"
+            );
+            teams.insert(r.linear_team_id.clone());
+            if r.linear_project_id.is_empty() {
+                all_team.insert(r.linear_team_id.clone());
+            }
+            r.clone_url = format!("https://github.com/{}.git", r.github_repo);
             ensure!(
                 r.base_branch.split('/').all(atom)
                     && !r.base_branch.contains("..")
@@ -368,19 +347,17 @@ impl Config {
                 "require distinct named checks"
             );
         }
+        cfg.digest = hash(serde_json::to_vec(&(&cfg.repositories, &cfg.codex))?);
         Ok(cfg)
     }
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("could not read configuration {}", path.display()))?;
-        let mut cfg = Self::parse(&raw)
+        let cfg = Self::parse(&raw)
             .with_context(|| format!("loading configuration {}", path.display()))?;
         let config_path = path
             .canonicalize()
             .with_context(|| format!("could not resolve configuration {}", path.display()))?;
-        let dir = config_path
-            .parent()
-            .context("configuration has no parent directory")?;
         let root = &cfg.service.workspace_root;
         let workspace = root.canonicalize().with_context(|| {
             format!(
@@ -416,68 +393,6 @@ impl Config {
             !config_path.starts_with(root),
             "configuration cannot be inside the workspace root"
         );
-        for r in &mut cfg.repositories {
-            for (field, p) in [
-                ("developer_prompt", &mut r.developer_prompt),
-                ("reviewer_prompt", &mut r.reviewer_prompt),
-            ] {
-                let prompt = dir.join(&*p);
-                let description = format!("{} {field} {}", r.key, prompt.display());
-                *p = prompt
-                    .canonicalize()
-                    .with_context(|| format!("could not resolve {description}"))?;
-                let text = fs::read_to_string(&*p)
-                    .with_context(|| format!("could not read {description}"))?;
-                ensure!(
-                    !p.starts_with(root) && !text.trim().is_empty() && text.len() < 65536,
-                    "invalid {description}"
-                );
-                cfg.digest = hash(cfg.digest + &text);
-            }
-            for (hook, path) in [
-                ("setup", &r.hooks.setup),
-                ("before", &r.hooks.before),
-                ("after", &r.hooks.after),
-                ("cleanup", &r.hooks.cleanup),
-            ] {
-                let Some(p) = path else { continue };
-                let description = format!("{} hooks.{hook} {}", r.key, p.display());
-                let resolved = p
-                    .canonicalize()
-                    .with_context(|| format!("could not resolve {description}"))?;
-                ensure!(
-                    absolute(p) && resolved.is_file() && !resolved.starts_with(root),
-                    "invalid trusted hook {description}"
-                );
-            }
-        }
-        for a in [&cfg.agents.developer, &cfg.agents.reviewer] {
-            if a.binary.starts_with(root)
-                || a.binary.canonicalize().is_ok_and(|p| p.starts_with(root))
-            {
-                bail!(
-                    "agent executable {} cannot be inside the workspace root",
-                    a.binary.display()
-                )
-            }
-        }
         Ok(cfg)
-    }
-    pub fn credentials(&self) -> anyhow::Result<Vec<String>> {
-        let values = self
-            .keys()
-            .into_iter()
-            .map(|k| {
-                std::env::var(k)
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-                    .with_context(|| format!("missing credential {k}"))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        ensure!(
-            !values[2..].iter().any(|v| values[..2].contains(v)),
-            "control credential reused by agent"
-        );
-        Ok(values)
     }
 }

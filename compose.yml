@@ -1,0 +1,29 @@
+services:
+  looma:
+    image: ${LOOMA_IMAGE:-ghcr.io/iktrnch/looma:latest}
+    command: [--config, /etc/looma/settings.toml, run]
+    user: "${LOOMA_UID:-1000}:1000"
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 90s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:mode=1777,nosuid,nodev
+    volumes:
+      - type: bind
+        source: ./settings.toml
+        target: /etc/looma/settings.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${LOOMA_SANDBOX_SOCKET_DIR:-${HOME}/.local/state/sandboxes/sandboxes/sandboxd}
+        target: /run/looma/sandboxes
+        read_only: true
+        bind:
+          create_host_path: false
+      - looma-state:/var/lib/looma
+volumes:
+  looma-state:

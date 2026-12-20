@@ -41,7 +41,16 @@ impl Store {
             instance: Uuid::new_v4().to_string(),
         })
     }
-    // Caller holds both daemon and process locks.
+    pub async fn deployment(&self) -> Result<String> {
+        query("INSERT OR IGNORE INTO controller (id,deployment) VALUES(1,?)")
+            .bind(Uuid::new_v4().to_string())
+            .execute(&self.pool)
+            .await?;
+        Ok(query_scalar("SELECT deployment FROM controller WHERE id=1")
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
     pub async fn recover(&self) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         query("UPDATE jobs SET data=json_set(data,'$.interrupted',json('true')) WHERE EXISTS(SELECT 1 FROM attempts a WHERE a.issue=jobs.issue AND a.generation=jobs.generation AND a.ended IS NULL)").execute(&mut *tx).await?;
@@ -200,7 +209,7 @@ impl Store {
                 == 1,
             crate::domain::Fault::Cancelled
         );
-        query("INSERT INTO attempts(id,issue,generation,role,provider,model,started,status) VALUES(?,?,?,?,?,?,?,'running')").bind(id).bind(&j.issue.id).bind(j.generation).bind(format!("{role:?}")).bind(format!("{:?}",a.provider)).bind(&a.model).bind(now()).execute(&mut *tx).await?;
+        query("INSERT INTO attempts(id,issue,generation,role,provider,model,started,status) VALUES(?,?,?,?,?,?,?,'running') ON CONFLICT(id) DO UPDATE SET status='running',ended=NULL,error=NULL").bind(id).bind(&j.issue.id).bind(j.generation).bind(format!("{role:?}")).bind("Codex").bind(&a.model).bind(now()).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }

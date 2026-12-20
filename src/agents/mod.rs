@@ -1,384 +1,195 @@
-//! Noninteractive CLI boundary. Only the runner knows provider transports and event names.
+//! Run Codex inside a persistent issue sandbox and consume its JSONL events.
+
 use crate::{
-    domain::{Agent, Fault, Provider, Request, Result, Role, Run, Runner},
-    guard, output,
+    domain::{Agent, Fault, Request, Result, Run, Runner},
+    output,
+    sandbox::{Process, Sandbox},
 };
 use async_trait::async_trait;
-use nix::{
-    sys::signal::{Signal, killpg},
-    unistd::Pid,
-};
-use std::{fs, io, os::unix::fs::DirBuilderExt, path::Path, process::Stdio, time::Duration};
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::Command,
-    sync::Notify,
-    time::{sleep, timeout},
-};
+use std::{collections::BTreeMap, time::Duration};
+use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use uuid::Uuid;
 
-mod claude;
 mod codex;
-mod codex_auth;
 mod stream;
 mod strict;
 #[cfg(test)]
 mod tests;
 
-pub struct Cli;
+const POLL_INTERVAL: Duration = Duration::from_millis(300);
+const MAX_OUTPUT: usize = 32 * 1024 * 1024;
+const MAX_PROMPT: usize = 10_000_000;
+
+pub struct Codex {
+    sandbox: Sandbox,
+}
+
+impl Codex {
+    pub fn new(sandbox: Sandbox) -> Self {
+        Self { sandbox }
+    }
+
+    async fn start(&self, r: &Request, id: Uuid, cwd: &str) -> Result<Process> {
+        if let Some(process) = self
+            .sandbox
+            .find_process(&r.sandbox_id, &r.attempt_id)
+            .await?
+        {
+            return Ok(process);
+        }
+        let prompt = format!("/tmp/looma-{id}.prompt");
+        let schema = match r.role {
+            crate::domain::Role::Developer => "/tmp/looma-developer.schema.json",
+            crate::domain::Role::Reviewer => "/tmp/looma-reviewer.schema.json",
+        };
+        let cmd = codex::launch(r, &prompt, schema);
+        self.sandbox
+            .upload(
+                &r.sandbox_id,
+                schema,
+                output::schema(r.role).to_string().into_bytes(),
+            )
+            .await?;
+        self.sandbox
+            .upload(&r.sandbox_id, &prompt, r.prompt.clone().into_bytes())
+            .await?;
+        if r.cancel.is_cancelled() {
+            return Err(Fault::Cancelled);
+        }
+        self.sandbox
+            .start_process(
+                &r.sandbox_id,
+                &r.attempt_id,
+                &cmd,
+                Some(cwd),
+                &BTreeMap::new(),
+            )
+            .await
+    }
+
+    async fn collect(&self, r: &Request, process: &Process) -> Result<Run> {
+        let mut cursor = 0;
+        let mut total = 0;
+        let mut diagnostics = Vec::new();
+        let mut events = stream::Stream::default();
+        let mut idle = Instant::now() + r.idle;
+        loop {
+            let out = timeout_at(
+                idle,
+                self.sandbox.output(&r.sandbox_id, &process.id, cursor),
+            )
+            .await
+            .map_err(|_| retry("Codex idle deadline"))??;
+            let received = out.stdout.len() + out.stderr.len();
+            if out.next < cursor || (received != 0 && out.next == cursor) {
+                return Err(block("Codex output cursor did not advance"));
+            }
+            total += received;
+            if total > MAX_OUTPUT {
+                return Err(block("Codex output exceeds the transport limit"));
+            }
+            if received != 0 {
+                idle = Instant::now() + r.idle;
+            }
+            let remaining = 8192_usize.saturating_sub(diagnostics.len());
+            diagnostics.extend(out.stderr.iter().take(remaining));
+            events.feed(r, &out.stdout)?;
+
+            // An exited process can have more output after the current
+            // bounded page. Drain the cursor before accepting the result.
+            if out.next == cursor {
+                if let Some(code) = out.exit_code {
+                    return events.finish(r, code, &diagnostics);
+                }
+                timeout_at(idle, sleep(POLL_INTERVAL))
+                    .await
+                    .map_err(|_| retry("Codex idle deadline"))?;
+            }
+            cursor = out.next;
+        }
+    }
+
+    async fn cancel_known(&self, r: &Request, process: &Process) -> Result<()> {
+        self.sandbox.cancel(&r.sandbox_id, &process.id).await
+    }
+}
+
+fn retry(reason: &str) -> Fault {
+    Fault::Retry(reason.into(), None)
+}
 
 fn block(reason: &str) -> Fault {
     Fault::Block(reason.into())
 }
-fn io_fault(_: io::Error) -> Fault {
-    Fault::Retry("agent I/O failure".into(), None)
-}
-fn key(a: &Agent) -> Result<String> {
-    std::env::var(
-        a.api_key_env
-            .as_deref()
-            .ok_or_else(|| block("missing model API key reference"))?,
-    )
-    .ok()
-    .filter(|s| !s.trim().is_empty())
-    .ok_or_else(|| block("missing model API key"))
-}
-
-// Keep the host user and toolchain while forwarding only selected
-// environment variables and the current provider credential.
-fn command(agent: &Agent) -> Result<Command> {
-    let binary = agent.binary.canonicalize().map_err(|err| {
-        block(&format!(
-            "cannot resolve agent binary {} ({err})",
-            agent.binary.display()
-        ))
-    })?;
-    if !binary.is_file() || !agent.binary.is_absolute() {
-        return Err(block("invalid agent binary"));
-    }
-    let mut cmd = Command::new(binary);
-    let host = [
-        "HOME",
-        "USER",
-        "PATH",
-        "SHELL",
-        "LANG",
-        "LC_ALL",
-        "LC_CTYPE",
-        "TMPDIR",
-        "CARGO_HOME",
-        "RUSTUP_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-    ];
-    cmd.env_clear()
-        .envs(
-            host.into_iter()
-                .filter_map(|key| std::env::var_os(key).map(|value| (key, value))),
-        )
-        .kill_on_drop(true)
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    guard::protect(&mut cmd)?;
-    Ok(cmd)
-}
-
-fn real_dir(path: &Path) -> Result<()> {
-    if !path.is_dir() || path.canonicalize().ok().as_deref() != Some(path) {
-        return Err(block("missing or unsafe agent directory"));
-    }
-    Ok(())
-}
-
-fn private_directory(path: &Path) -> Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => real_dir(path),
-        Err(err) => Err(io_fault(err)),
-    }
-}
-
-fn launch(r: &Request, scratch: &Path, auth: Option<&codex_auth::StagedAuth>) -> Result<Command> {
-    let mut cmd = command(&r.agent)?;
-    cmd.current_dir(&r.workspace);
-    let (suffix, directory) = match r.agent.provider {
-        Provider::Codex => ("codex-home", ".codex"),
-        Provider::Claude => ("claude-home", ".claude"),
-    };
-    let home = match r.role {
-        Role::Developer => {
-            real_dir(&r.workspace.join(".git"))?;
-            let name = r
-                .workspace
-                .file_name()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| block("invalid workspace name"))?;
-            let home = r.workspace.with_file_name(format!("{name}.{suffix}"));
-            if let Some(id) = &r.resume
-                && (Uuid::try_parse(id).is_err() || !home.exists())
-            {
-                return Err(Fault::Resume);
-            }
-            private_directory(&home)?;
-            home
-        }
-        Role::Reviewer => {
-            if r.resume.is_some() {
-                return Err(block("review sessions cannot be resumed"));
-            }
-            scratch.to_owned()
-        }
-    };
-    let state = home.join(directory);
-    private_directory(&state)?;
-    match r.agent.provider {
-        Provider::Codex => {
-            if let Some(auth) = auth {
-                cmd.env("CODEX_HOME", auth.home());
-                if r.role == Role::Developer {
-                    let sessions = state.join("sessions");
-                    private_directory(&sessions)?;
-                    std::os::unix::fs::symlink(sessions, auth.home().join("sessions"))
-                        .map_err(io_fault)?;
-                    // Older Looma runs kept SQLite state alongside the
-                    // rollouts. Retain both for a developer's next attempt.
-                    let path = state
-                        .to_str()
-                        .ok_or_else(|| block("invalid Codex state path"))?;
-                    cmd.args([
-                        "-c",
-                        &format!("sqlite_home={}", toml::Value::String(path.to_owned())),
-                    ]);
-                }
-            } else {
-                cmd.env("CODEX_HOME", state);
-            }
-            codex::configure(
-                &mut cmd,
-                r,
-                &scratch.join("schema.json"),
-                if auth.is_none() {
-                    Some(key(&r.agent)?)
-                } else {
-                    None
-                },
-            );
-        }
-        Provider::Claude => {
-            cmd.env("CLAUDE_CONFIG_DIR", state);
-            claude::configure(&mut cmd, r, key(&r.agent)?);
-        }
-    }
-    Ok(cmd)
-}
-
-// Keep only a bounded diagnostic prefix for classifying startup failures.
-// Never copy diagnostics, event payloads or prompts into logs/errors.
-async fn diagnostics(mut pipe: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
-    let mut data = Vec::new();
-    (&mut pipe)
-        .take(8192)
-        .read_to_end(&mut data)
-        .await
-        .map_err(io_fault)?;
-    tokio::io::copy(&mut pipe, &mut tokio::io::sink())
-        .await
-        .map_err(io_fault)?;
-    Ok(data)
-}
-
-struct AgentGroup(Pid);
-
-impl Drop for AgentGroup {
-    fn drop(&mut self) {
-        if let Err(error) = killpg(self.0, Signal::SIGKILL)
-            && error != nix::errno::Errno::ESRCH
-        {
-            tracing::error!(%error, "agent process group termination failed");
-        }
-    }
-}
-
-async fn supervise(r: &Request, mut cmd: Command) -> Result<Run> {
-    if r.cancel.is_cancelled() {
-        return Err(Fault::Cancelled);
-    }
-    let mut child = cmd.spawn().map_err(|err| {
-        block(&format!(
-            "cannot launch agent {} ({err})",
-            r.agent.binary.display()
-        ))
-    })?;
-    let group = AgentGroup(Pid::from_raw(child.id().expect("just spawned") as i32));
-    let mut input = child.stdin.take().expect("piped");
-    let out = child.stdout.take().expect("piped");
-    let err = child.stderr.take().expect("piped");
-    let activity = Notify::new();
-    let progress = &activity;
-    let idle = async {
-        while timeout(r.idle, activity.notified()).await.is_ok() {}
-        Fault::Retry("agent idle deadline".into(), None)
-    };
-    let transfer = async move {
-        let send = async move {
-            let status = input.write_all(r.prompt.as_bytes()).await.map_err(io_fault);
-            drop(input);
-            Ok::<_, Fault>(status)
-        };
-        tokio::try_join!(send, stream::decode(r, out, progress), diagnostics(err))
-    };
-    let run = async {
-        let (sent, events, stderr) = transfer.await?;
-        let status = child.wait().await.map_err(io_fault)?;
-        if !status.success() {
-            let diagnostics = String::from_utf8_lossy(&stderr);
-            return Err(match r.agent.provider {
-                Provider::Codex => codex::exit_failure(r, &diagnostics, status.code()),
-                Provider::Claude => stream::failure(r, &diagnostics, None),
-            });
-        }
-        sent?;
-        events.finish(r)
-    };
-    let result = tokio::select! {
-        biased;
-        _=r.cancel.cancelled()=>Err(Fault::Cancelled),
-        _=sleep(r.timeout)=>Err(Fault::Retry("agent deadline".into(),None)),
-        error=idle=>Err(error),
-        result=run=>result,
-    };
-    // Even a successful CLI can leave background children with closed pipes.
-    drop(group);
-    if child.id().is_some() {
-        child.start_kill().map_err(io_fault)?;
-        child.wait().await.map_err(io_fault)?;
-    }
-    result
-}
-
-async fn probe(agent: &Agent, scratch: &Path, args: &[&str]) -> Result<String> {
-    let mut cmd = command(agent)?;
-    cmd.current_dir(scratch)
-        .env("CODEX_HOME", scratch)
-        .env("CLAUDE_CONFIG_DIR", scratch)
-        .args(args);
-    probe_command(cmd).await.map_err(|error| {
-        block(&format!(
-            "agent probe '{}' failed ({error})",
-            args.join(" ")
-        ))
-    })
-}
-
-async fn probe_command(mut cmd: Command) -> Result<String> {
-    cmd.stdin(Stdio::null());
-    let out = timeout(Duration::from_secs(12), cmd.output())
-        .await
-        .map_err(|_| block("agent version/help timed out"))?
-        .map_err(|err| block(&format!("cannot launch agent CLI ({err})")))?;
-    if !out.status.success() {
-        return Err(block(&format!("agent CLI failed ({})", out.status)));
-    }
-    String::from_utf8(out.stdout).map_err(|_| block("invalid agent help"))
-}
 
 #[async_trait]
-impl Runner for Cli {
-    async fn doctor(&self, a: &Agent) -> Result<()> {
-        if a.provider == Provider::Codex
-            && let Some(dir) = &a.codex_auth_dir
-        {
-            let _lock = codex_auth::USE_AUTH.lock().await;
-            let auth = codex_auth::StagedAuth::new(dir)?;
-            let mut cmd = command(a)?;
-            cmd.current_dir(auth.home())
-                .env("CODEX_HOME", auth.home())
-                .args(["login", "status"])
-                .args(codex::CHATGPT_CONFIG);
-            probe_command(cmd).await.map_err(|error| {
-                block(&format!(
-                    "Codex login status failed for {} ({error})",
-                    dir.display()
-                ))
-            })?;
-        } else {
-            key(a)?;
+impl Runner for Codex {
+    async fn doctor(&self, agent: &Agent) -> Result<()> {
+        if agent.model.as_ref().is_some_and(|name| {
+            name.is_empty()
+                || name.len() > 128
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_./:".contains(&b))
+        }) {
+            return Err(block("invalid Codex model name"));
         }
-        let scratch = tempfile::tempdir().map_err(io_fault)?;
-        let version = probe(a, scratch.path(), &["--version"]).await?;
-        let (args, flags): (&[&str], &[&str]) = match a.provider {
-            Provider::Codex => (&["exec", "--help"], codex::FLAGS),
-            Provider::Claude => (&["--help"], claude::FLAGS),
-        };
-        let help = probe(a, scratch.path(), args).await?;
-        if !flags.iter().all(|flag| help.contains(flag)) {
-            return Err(block("agent CLI lacks required flags"));
-        }
-        if a.provider == Provider::Codex {
-            let resume = probe(a, scratch.path(), &["exec", "resume", "--help"]).await?;
-            if !resume.contains("SESSION_ID")
-                || !resume.contains("--output-schema")
-                || !resume.contains("--all")
-            {
-                return Err(block("Codex lacks structured resume support"));
-            }
-        }
-        tracing::info!(provider=?a.provider,version=%version.trim(),"agent capabilities verified");
         Ok(())
     }
 
-    #[tracing::instrument(skip_all,fields(attempt_id=%r.attempt_id,provider=?r.agent.provider,role=?r.role))]
+    async fn cancel_attempt(&self, sandbox_id: &str, attempt_id: &str) -> Result<()> {
+        if let Some(process) = self.sandbox.find_process(sandbox_id, attempt_id).await? {
+            self.sandbox.cancel(sandbox_id, &process.id).await?;
+        }
+        Ok(())
+    }
+
+    #[tracing::instrument(skip_all, fields(attempt_id=%r.attempt_id, role=?r.role))]
     async fn execute(&self, r: Request) -> Result<Run> {
-        if r.prompt.len() > 10_000_000 {
-            return Err(block("agent prompt exceeds transport limit"));
+        self.doctor(&r.agent).await?;
+        if r.prompt.len() > MAX_PROMPT {
+            return Err(block("Codex prompt exceeds the transport limit"));
         }
-        real_dir(&r.workspace)?;
-        let parent = r
+        let attempt = Uuid::parse_str(&r.attempt_id).map_err(|_| block("invalid attempt ID"))?;
+        let cwd = r
             .workspace
-            .parent()
-            .ok_or_else(|| block("workspace requires a parent directory"))?;
-        let scratch = tempfile::tempdir_in(parent).map_err(io_fault)?;
-        fs::write(
-            scratch.path().join("schema.json"),
-            output::schema(r.role).to_string(),
-        )
-        .map_err(io_fault)?;
-        let subscription = r
-            .agent
-            .codex_auth_dir
-            .as_deref()
-            .filter(|_| r.agent.provider == Provider::Codex);
-        let _lock = if subscription.is_some() {
-            Some(tokio::select! {
-                _=r.cancel.cancelled()=>return Err(Fault::Cancelled),
-                lock=codex_auth::USE_AUTH.lock()=>lock,
-            })
-        } else {
-            None
-        };
-        let auth = subscription.map(codex_auth::StagedAuth::new).transpose()?;
-        let cmd = launch(&r, scratch.path(), auth.as_ref())?;
-        tracing::info!("started");
-        let mut result = supervise(&r, cmd).await;
-        if let Some(auth) = auth
-            && let Err(fault) = auth.finish(result.as_mut().ok().map(|run| &mut run.output))
-            && !matches!(result, Err(Fault::Cancelled))
+            .to_str()
+            .filter(|_| r.workspace.is_absolute())
+            .ok_or_else(|| block("invalid guest working directory"))?;
+        if r.resume
+            .as_ref()
+            .is_some_and(|id| Uuid::parse_str(id).is_err())
         {
-            result = Err(fault);
+            return Err(Fault::Resume);
         }
-        match &result {
-            Ok(run) => {
-                if run.output["status"] == "needs_input" || run.output["verdict"] == "blocked" {
-                    tracing::info!("needs_input");
-                }
-                tracing::info!(session = run.session.is_some(), "finished");
+        let deadline = Instant::now() + r.timeout;
+        let start = tokio::select! {
+            biased;
+            _ = r.cancel.cancelled() => Err(Fault::Cancelled),
+            _ = sleep_until(deadline) => Err(retry("Codex launch deadline")),
+            process = self.start(&r, attempt, cwd) => process,
+        };
+        let process = match start {
+            Ok(process) => process,
+            Err(error) => {
+                // The daemon might have received the start request before the
+                // client stopped waiting. Reconcile by the persisted tag.
+                self.cancel_attempt(&r.sandbox_id, &r.attempt_id).await?;
+                return Err(error);
             }
-            Err(Fault::Cancelled) => tracing::info!("cancelled"),
-            Err(error) => tracing::warn!(%error,"failed"),
+        };
+        let result = tokio::select! {
+            biased;
+            _ = r.cancel.cancelled() => Err(Fault::Cancelled),
+            _ = sleep_until(deadline) => Err(retry("Codex run deadline")),
+            result = self.collect(&r, &process) => result,
+        };
+        if result.is_err() {
+            self.cancel_known(&r, &process).await?;
         }
-        result
+        match result {
+            Err(Fault::Retry(reason, after)) => Err(Fault::TurnRetry(reason, after)),
+            other => other,
+        }
     }
 }

@@ -1,5 +1,5 @@
 //! serde_json::Value normally takes the last occurrence of a field. Reject
-//! ambiguous input before handing either provider's output to the gate.
+//! ambiguous input before handing Codex output to the gate.
 use serde::{
     Deserialize, Deserializer,
     de::{Error, MapAccess, SeqAccess, Visitor},

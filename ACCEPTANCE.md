@@ -1,50 +1,39 @@
-# Disposable deployment acceptance
+# Looma acceptance
 
-This is an opt-in test. It creates branches, commits, PRs, comments and workflow changes and can incur inference charges. Use only a dedicated test project, a disposable private GitHub repository, test identities and an approved inference budget or subscription allocation. Do not point the service at production.
+## Runtime compatibility
 
-## Preparation
+The Docker REST proof used Docker Sandboxes v0.57.0 revision `9d19048e5ee8fb0caeefbb564ec858260a6ce6dc` (build `49778848696.1`), from the Ubuntu 24.04 amd64 package with SHA-256 `7179415fa8229c616911689676be06fc02939f40e89c3b0d3dfdf8e85ff3b6c1`. It was temporarily extracted on an Arch Linux x86-64 host exposing KVM, with Docker Engine 29.10.1 and Compose 5.8.1. Use Docker's documented supported Linux distribution for deployment.
 
-1. Follow the [installation and permissions guide](README.md). Use a fresh state directory. Disable the native Linear state automation. Subscribe a human to the test issues. Set concurrency to one, the poll interval to five seconds and retention to zero days for this exercise only.
-2. Seed `main` with a small library, tests and an isolated GitHub Actions job named `test`. Trigger it on pushes to job branches. Have checks run without writing build artifacts into the developer workspace. Require that job, protected branches and a human review. Check the GitHub rules for both the SSH key and the API identity. Neither may update main or bypass protection. Do not test by attempting a real merge as the service.
-3. Make a Linear issue with a deterministic task such as preserving both entries in a two-field index conversion. Supply input and expected output examples, require a regression test and add the opt-in label. Leave it in Backlog. Give it an unfinished non-Looma-managed blocker. Use `looma doctor` under the service user and record CLI versions. Start `looma run` with JSON logs and keep a second terminal open for `looma status`.
-4. For a repeatable review cycle, use copies of the prompts outside the worktree. In the test developer prompt request that the first pass leave the named regression test for the second pass. In the reviewer prompt require checking that test by name, with blocking severity if missing. Ensure existing CI passes the controlled omission. Keep the original acceptance criteria unchanged. This is a test fixture. Remove these changes after the exercise.
+An unprivileged Compose container reached the authenticated local daemon and created a real mountless microVM. The local REST proof covered list, inspect, synchronous execution, asynchronous process start and cursor output, signal cancellation, binary file upload/download, stop/start with retained files, the guest's Docker Engine, and deletion. The ignored Rust lifecycle test passed against that daemon through Looma's Reqwest client. A second live test transferred a base bundle and a candidate pack through the VM, confirmed that a guest Git hook did not run, and pushed the exact imported commit to a disposable local repository. A persistent Compose probe reconnected after a daemon restart changed the socket inode. The final controller image built locally, started under Compose, opened its SQLite volume and reached the real daemon during `doctor`. Startup reached the expected credential check with no OpenAI secret installed.
 
-## Evidence to collect
-
-| Exercise | Expected evidence |
-| --- | --- |
-| Move the issue to Todo, then complete its blocker | No launch while blocked. One kickoff, one branch and one linked PR after completion |
-| Follow the PR head through CI | The actual required job passes before a fresh review. The Linear comment includes head, base, round, finding ID and evidence |
-| Observe rework | Same developer checkout, explicit finding disposition, new head, same PR, regression test and fresh CI. Check session continuity or explicit context reconstruction |
-| Restart after review approval | Same review and PR identity, no second approval or duplicate comments. Confirm Human Review, readiness evidence, notification and human-only merge authority |
-| Request another change in a human comment and move to Rework | New candidate and independent review. The old verdict cannot pass the new gate |
-| Queue a second issue and stop the daemon during development | Graceful stop terminates children. For crash recovery use a disposable host and kill only the daemon process. On restart verify no concurrent writers. Inspect retained files if Blocked, then explicitly requeue. Compare markers, PR numbers and attempt history |
-| Exercise pause and cancellation | Run `looma pause --cancel-active` during a stalled attempt. Verify no launches. Resume, then permanently cancel a separate test issue with `looma cancel ISSUE-ID`. Verify the checkout remains |
-| Exercise rate limiting | Use the offline fixture tests below, or point a disposable developer role at a test CLI implementing the same help and structured rate-limit protocol. Verify delayed attempts, persisted cooldown across restart and eventual Blocked. Do not intentionally exhaust a live account |
-| Merge the first PR as a human | Verify the recorded PR is merged, Linear moves to Done and a clean published checkout is removed on a later poll. Dirty work must be retained |
-
-For the optional rate-limit fixture with the Codex developer role, copy the following executable shell script to an operator-owned path outside the workspace. Point the developer role at the fixture and replace its `codex_auth_dir` with `api_key_env = "LOOMA_FIXTURE_KEY"`. Set that variable to a dummy value and keep the test config separate. It handles capability probes and exercises the real supervisor without making inference requests.
+## Automated checks
 
 ```sh
-#!/bin/sh
-case "$*" in
-  --version) echo "test rate limit fixture" ;;
-  *--help*) echo "SESSION_ID --all --cd --dangerously-bypass-approvals-and-sandbox --ephemeral --json --output-schema --skip-git-repo-check --ignore-user-config --ignore-rules --model" ;;
-  *) cat >/dev/null
-     echo '{"type":"turn.failed","error":{"message":"rate limit","retry_after":15}}'
-     exit 1 ;;
-esac
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-features
+cargo build --release
 ```
 
-Record failures as well as passes. If the first review misses the controlled omission, the live feedback loop remains unverified. Keep credentials, prompts and raw event payloads out of the report. Stop the service, revoke test credentials and archive the disposable project after the run.
+All four commands passed. The standard run passed 78 tests with three opt-in tests excluded. The mock suite uses local TCP/Unix listeners, fake external services, temporary SQLite and Git repositories. It covers review before publication, exact candidate binding, CI rework on one PR, OAuth renewal and delegated discovery, threaded clarification and restart recovery. Run it in an environment that allows local listener binds.
 
-## Local verification map
+## Opt-in live checks
 
-| SPEC sections | Implementation and offline proof |
-| --- | --- |
-| 1–3 and 12 | One package and foreground daemon. Typed contracts, SQLx migrations, job generations, attempts, reviews with findings, publications and process locks. See `tests/recovery.rs`, `tests/supervision.rs` and `tests/workflow.rs` |
-| 4–6 | TOML allowlist and limits, team-specific state lookup, queue ordering, dependency evidence, leases, retry and operator controls. See `tests/config.rs`, `tests/scheduler.rs`, `tests/recovery.rs` and daemon cases in `tests/workflow.rs` |
-| 7–8 | Schema validation, session isolation, timeouts, telemetry, read-back and idempotent handoffs. See `src/agents/tests.rs`, `tests/gate.rs`, `src/linear/tests.rs` and `tests/workflow.rs` |
-| 9–11 | Isolated repositories and snapshots, safe push, strict PR and CI observations, human-only merge and explicit credential forwarding. The operator supplies any host isolation. See `src/workspace/tests.rs`, `src/github/tests.rs`, `src/agents/tests.rs` and `tests/workflow.rs` |
-| 13–15 | JSON logs, CLI, example service, CI, local tests and this opt-in procedure. Host policy, remote permissions, billing and notification delivery require operator validation |
-| 16–17 | Single-node defaults. No deferred web, fleet, planning or multi-tracker features |
+Point the tests at a disposable, signed-in local sandbox daemon.
+
+```sh
+export LOOMA_SANDBOX_TEST_SOCKET=/absolute/path/to/sandboxd.sock
+cargo test --test sandbox real_local_microvm_lifecycle -- --ignored
+cargo test --lib real_worker_transfers_and_publishes_only_git_objects -- --ignored
+```
+
+The next test makes live model calls using the selected OpenAI credential in the daemon. It tests developer session continuation after stop/start and an independent reviewer conversation.
+
+```sh
+export LOOMA_SANDBOX_TEST_OPENAI_ID=openai
+cargo test --test sandbox real_codex_session_resumes_after_stop -- --ignored
+```
+
+To verify the full service, use a test Linear workspace/app and a disposable GitHub repository. Delegate a Todo issue, exercise one clarification, verify the review precedes branch/PR publication, and force one required check failure before a successful rerun. Restart the controller while waiting for the clarification and check that it retains the worker ID, resumes the requesting session and updates the existing PR. Manually merge, then verify Linear completion and worker deletion. A second canceled issue should retain its stopped worker.
+
+Live model turns, Linear app installation and GitHub delivery require service credentials and a test destination. The publish workflow must run on GitHub to produce a GHCR release.

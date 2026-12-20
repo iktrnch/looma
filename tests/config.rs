@@ -2,66 +2,39 @@ use looma::config::Config;
 const SAMPLE: &str = include_str!("../looma.example.toml");
 
 #[test]
-fn defaults_and_closed_policy() {
+fn validates_scope_and_execution_settings() {
     let cfg = Config::parse(SAMPLE).unwrap();
     assert_eq!(cfg.workflow.max_review_rounds, 5);
+    assert!(
+        cfg.repositories[0]
+            .clone_url
+            .starts_with("https://github.com/")
+    );
     for (from, to) in [
-        ("auto_merge = false", "auto_merge = true"),
-        ("auto_merge", "merge"),
-        ("codex", "mystery"),
         ("main", "../main"),
         ("= 2\n", "= 0\n"),
         ("[\"test\"]", "[]"),
-        ("/var/lib", "../var/lib"),
-        ("api_key_env", "api_key"),
+        ("client_secret", "api_key"),
+        (
+            "max_review_rounds = 5",
+            "max_review_rounds = 5\nauto_merge = true",
+        ),
     ] {
         assert!(Config::parse(&SAMPLE.replace(from, to)).is_err(), "{from}");
     }
     let repo = SAMPLE.split("[[repositories]]").nth(1).unwrap();
-    for key in ["core", "other"] {
-        assert!(
-            Config::parse(&format!(
-                "{SAMPLE}\n[[repositories]]{}",
-                repo.replace("key = \"core\"", &format!("key = \"{key}\""))
-            ))
-            .is_err()
-        );
-    }
+    let other = repo.replace("key = \"example\"", "key = \"second\"");
+    assert!(Config::parse(&format!("{SAMPLE}\n[[repositories]]{other}")).is_err());
+    let team_wide = other
+        .lines()
+        .filter(|line| !line.starts_with("linear_project_id ="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(Config::parse(&format!("{SAMPLE}\n[[repositories]]\n{team_wide}")).is_err());
 }
 
 #[test]
-fn codex_subscription_roles_require_no_model_key_reference() {
-    let cfg = Config::parse(SAMPLE).unwrap();
-    assert_eq!(cfg.keys(), ["LINEAR_API_KEY", "GITHUB_TOKEN"]);
-    assert!(
-        Config::parse(&SAMPLE.replace("provider = \"codex\"", "provider = \"claude\"")).is_err()
-    );
-    assert!(
-        Config::parse(&SAMPLE.replace(
-            "/var/lib/looma/codex-auth",
-            "/var/lib/looma/workspaces/auth"
-        ))
-        .is_err()
-    );
-    assert!(
-        Config::parse(&SAMPLE.replace(
-            "codex_auth_dir",
-            "api_key_env = \"OPENAI_API_KEY\"\ncodex_auth_dir"
-        ))
-        .is_err()
-    );
-
-    let legacy = SAMPLE.replacen(
-        "codex_auth_dir = \"/var/lib/looma/codex-auth\"",
-        "api_key_env = \"OPENAI_API_KEY\"",
-        1,
-    );
-    let legacy = Config::parse(&legacy).unwrap();
-    assert!(legacy.keys().contains(&"OPENAI_API_KEY"));
-}
-
-#[test]
-fn reports_all_missing_statuses_with_their_linear_categories() {
+fn reports_missing_statuses_with_linear_categories() {
     use looma::config::{MissingStatuses, StatusCategory::*};
     let cfg = Config::parse(SAMPLE).unwrap();
     let states = ["Todo", "In Progress", "Done", "Canceled"]
@@ -77,11 +50,6 @@ fn reports_all_missing_statuses_with_their_linear_categories() {
             .iter()
             .map(|s| (s.name.as_str(), s.category))
             .collect::<Vec<_>>(),
-        [
-            ("AI Review", Started),
-            ("Rework", Started),
-            ("Human Review", Started),
-            ("Blocked", Started)
-        ]
+        [("In Review", Started), ("Blocked", Started)]
     );
 }

@@ -16,9 +16,6 @@ fn repo() -> Repo {
         clone_url: "".into(),
         base_branch: "main".into(),
         required_checks: vec!["CI".into()],
-        developer_prompt: Default::default(),
-        reviewer_prompt: Default::default(),
-        hooks: Default::default(),
     }
 }
 

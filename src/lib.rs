@@ -7,5 +7,6 @@ pub mod guard;
 pub mod job;
 pub mod linear;
 pub mod output;
+pub mod sandbox;
 pub mod store;
 pub mod workspace;

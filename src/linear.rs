@@ -6,17 +6,107 @@ use crate::{
 };
 use async_trait::async_trait;
 use reqwest::{
-    Client,
-    header::{AUTHORIZATION, HeaderMap, HeaderValue},
+    Client, Response,
+    header::{AUTHORIZATION, HeaderValue},
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::sync::Mutex;
 
 pub struct Linear {
     client: Client,
     endpoint: String,
-    label: String,
+    oauth: OAuth,
+    credential: Mutex<Credential>,
+    actor: String,
+}
+
+struct OAuth {
+    endpoint: String,
+    client_id: String,
+    client_secret: String,
+}
+
+struct Credential {
+    authorization: HeaderValue,
+    renew_at: Instant,
+}
+
+const APP_SCOPES: &[&str] = &[
+    "read",
+    "issues:create",
+    "comments:create",
+    "app:assignable",
+    "app:mentionable",
+];
+const VIEWER: &str = "query Viewer { viewer { id app active } }";
+
+impl OAuth {
+    async fn authenticate(&self, client: &Client) -> Result<Credential> {
+        #[derive(Deserialize)]
+        struct Grant {
+            access_token: String,
+            token_type: String,
+            expires_in: u64,
+            scope: String,
+        }
+
+        let requested_at = Instant::now();
+        let response = client
+            .post(&self.endpoint)
+            .basic_auth(&self.client_id, Some(&self.client_secret))
+            .form(&[
+                ("grant_type", "client_credentials"),
+                ("scope", &APP_SCOPES.join(",")),
+            ])
+            .send()
+            .await
+            .map_err(|_| Fault::Retry("Linear OAuth transport failed".into(), None))?;
+        let (status, after) = response_status(&response);
+        let grant: Grant = match status {
+            200 => response.json().await.map_err(|_| malformed())?,
+            429 => return Err(Fault::RateLimited(after)),
+            408 | 500.. => return Err(Fault::Retry(format!("Linear OAuth HTTP {status}"), after)),
+            _ => {
+                return Err(Fault::Block(format!(
+                    "Linear OAuth rejected client credentials (HTTP {status})"
+                )));
+            }
+        };
+        let granted = grant
+            .scope
+            .split(|c: char| c == ',' || c.is_ascii_whitespace());
+        let granted: HashSet<_> = granted.collect();
+        if !grant.token_type.eq_ignore_ascii_case("Bearer")
+            || grant.access_token.is_empty()
+            || grant.access_token.chars().any(char::is_whitespace)
+            || !APP_SCOPES.iter().all(|scope| granted.contains(scope))
+        {
+            return Err(Fault::Block(
+                "Linear OAuth did not return the required application scopes and bearer token"
+                    .into(),
+            ));
+        }
+        let renew_at = requested_at
+            .checked_add(Duration::from_secs(
+                grant.expires_in - (grant.expires_in / 10).min(300),
+            ))
+            .filter(|time| *time > Instant::now())
+            .ok_or_else(malformed)?;
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {}", grant.access_token))
+            .map_err(|_| malformed())?;
+        authorization.set_sensitive(true);
+        Ok(Credential {
+            authorization,
+            renew_at,
+        })
+    }
 }
 
 // Keep initial nested pages small for Linear's per-query complexity limit.
@@ -26,14 +116,12 @@ query Issues($filter:IssueFilter!, $after:String) {
     pageInfo { hasNextPage endCursor }
     nodes {
       id identifier title description priority createdAt updatedAt
-      team { id } project { id } state { id } assignee { id }
-      labels(first:10) { nodes { name } pageInfo { hasNextPage endCursor } }
+      team { id } project { id } state { id } assignee { id } delegate { id }
       inverseRelations(first:5) {
         pageInfo { hasNextPage endCursor }
         nodes {
           type issue {
-            id state { type }
-            labels(first:10) { nodes { name } pageInfo { hasNextPage endCursor } }
+            id state { type } delegate { id }
           }
         }
       }
@@ -48,19 +136,9 @@ query Incoming($id:String!, $after:String) {
       pageInfo { hasNextPage endCursor }
       nodes {
         type issue {
-          id state { type }
-          labels(first:10) { nodes { name } pageInfo { hasNextPage endCursor } }
+          id state { type } delegate { id }
         }
       }
-    }
-  }
-}"#;
-
-const LABELS: &str = r#"
-query Labels($id:String!, $after:String) {
-  issue(id:$id) {
-    labels(first:50, after:$after) {
-      nodes { name } pageInfo { hasNextPage endCursor }
     }
   }
 }"#;
@@ -83,26 +161,91 @@ fn optional_id(node: &Value, key: &str) -> Result<Option<String>> {
     }
 }
 
+fn response_status(response: &Response) -> (u16, Option<u64>) {
+    (
+        response.status().as_u16(),
+        response
+            .headers()
+            .get("retry-after")
+            .and_then(|h| h.to_str().ok()?.parse().ok()),
+    )
+}
+
+fn comment_time(node: &Value) -> Result<OffsetDateTime> {
+    OffsetDateTime::parse(&text(node, "/createdAt")?, &Rfc3339).map_err(|_| malformed())
+}
+
 impl Linear {
-    pub fn new(token: String, label: String) -> Result<Self> {
-        let mut headers = HeaderMap::new();
-        let mut key = HeaderValue::from_str(&token)
-            .map_err(|_| Fault::Block("invalid Linear credential".into()))?;
-        key.set_sensitive(true);
-        headers.insert(AUTHORIZATION, key);
-        let client = Client::builder()
-            .default_headers(headers)
+    pub async fn new(client_id: String, client_secret: String) -> Result<Self> {
+        Self::new_at(
+            "https://api.linear.app/graphql".into(),
+            OAuth {
+                endpoint: "https://api.linear.app/oauth/token".into(),
+                client_id,
+                client_secret,
+            },
+        )
+        .await
+    }
+
+    fn http_client() -> Result<Client> {
+        Client::builder()
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()
-            .map_err(|_| Fault::Block("Linear HTTP setup failed".into()))?;
+            .map_err(|_| Fault::Block("Linear HTTP setup failed".into()))
+    }
+
+    async fn new_at(endpoint: String, oauth: OAuth) -> Result<Self> {
+        let client = Self::http_client()?;
+        let credential = oauth.authenticate(&client).await?;
+        let actor = Self::viewer(&client, &endpoint, &credential).await?;
         Ok(Self {
             client,
-            endpoint: "https://api.linear.app/graphql".into(),
-            label,
+            endpoint,
+            oauth,
+            credential: Mutex::new(credential),
+            actor,
         })
     }
+
+    async fn viewer(client: &Client, endpoint: &str, credential: &Credential) -> Result<String> {
+        let user = Self::graphql(
+            Self::send(
+                client,
+                endpoint,
+                &credential.authorization,
+                VIEWER,
+                &json!({}),
+            )
+            .await?,
+        )
+        .await?;
+        let viewer = &user["viewer"];
+        let id = text(viewer, "/id")?;
+        if viewer["app"] != true || viewer["active"] != true || id.is_empty() {
+            return Err(Fault::Block(
+                "Linear viewer must be an active application account".into(),
+            ));
+        }
+        Ok(id)
+    }
+
+    async fn authorization(&self, rejected: Option<&HeaderValue>) -> Result<HeaderValue> {
+        let mut credential = self.credential.lock().await;
+        if credential.renew_at <= Instant::now() || rejected == Some(&credential.authorization) {
+            let renewed = self.oauth.authenticate(&self.client).await?;
+            if Self::viewer(&self.client, &self.endpoint, &renewed).await? != self.actor {
+                return Err(Fault::Block(
+                    "Linear OAuth renewal changed the application identity".into(),
+                ));
+            }
+            *credential = renewed;
+        }
+        Ok(credential.authorization.clone())
+    }
+
     pub async fn project(&self, id: &str, team: &str) -> Result<()> {
         let q = r#"query ProjectScope($id:String!,$after:String){
             project(id:$id){id archivedAt teams(first:100,after:$after){nodes{id} pageInfo{hasNextPage endCursor}}}
@@ -168,18 +311,44 @@ impl Linear {
     }
 
     async fn query(&self, query: &str, variables: Value) -> Result<Value> {
-        let response = self
-            .client
-            .post(&self.endpoint)
+        let authorization = self.authorization(None).await?;
+        let response = Self::send(
+            &self.client,
+            &self.endpoint,
+            &authorization,
+            query,
+            &variables,
+        )
+        .await?;
+        // An HTTP 401 rejects the request. Leave ambiguous writes to workflow reconciliation.
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            let renewed = self.authorization(Some(&authorization)).await?;
+            return Self::graphql(
+                Self::send(&self.client, &self.endpoint, &renewed, query, &variables).await?,
+            )
+            .await;
+        }
+        Self::graphql(response).await
+    }
+
+    async fn send(
+        client: &Client,
+        endpoint: &str,
+        authorization: &HeaderValue,
+        query: &str,
+        variables: &Value,
+    ) -> Result<Response> {
+        client
+            .post(endpoint)
+            .header(AUTHORIZATION, authorization)
             .json(&json!({"query":query,"variables":variables}))
             .send()
             .await
-            .map_err(|_| Fault::Retry("Linear transport failed".into(), None))?;
-        let code = response.status().as_u16();
-        let after = response
-            .headers()
-            .get("retry-after")
-            .and_then(|h| h.to_str().ok()?.parse().ok());
+            .map_err(|_| Fault::Retry("Linear transport failed".into(), None))
+    }
+
+    async fn graphql(response: Response) -> Result<Value> {
+        let (code, after) = response_status(&response);
         match code {
             429 => return Err(Fault::RateLimited(after)),
             408 | 500.. => return Err(Fault::Retry(format!("Linear HTTP {code}"), after)),
@@ -253,19 +422,6 @@ impl Linear {
         }
     }
 
-    async fn labels(&self, node: &Value) -> Result<Vec<String>> {
-        self.pages(
-            LABELS,
-            json!({"id":node["id"]}),
-            "/issue/labels",
-            Some(&node["labels"]),
-        )
-        .await?
-        .iter()
-        .map(|n| text(n, "/name"))
-        .collect()
-    }
-
     async fn normalize(&self, node: Value) -> Result<Issue> {
         let id = text(&node, "/id")?;
         let mut blockers = vec![];
@@ -283,7 +439,6 @@ impl Linear {
                 blockers.push(Blocker {
                     id: text(input, "/id")?,
                     completed: text(input, "/state/type")? == "completed",
-                    looma_managed: self.labels(input).await?.contains(&self.label),
                 });
             }
         }
@@ -304,7 +459,7 @@ impl Linear {
             priority,
             project: optional_id(&node, "project")?.unwrap_or_default(),
             team: text(&node, "/team/id")?,
-            labels: self.labels(&node).await?,
+            delegate: optional_id(&node, "delegate")?,
             assignee: optional_id(&node, "assignee")?,
             blockers,
             updated: text(&node, "/updatedAt")?,
@@ -315,6 +470,10 @@ impl Linear {
 
 #[async_trait]
 impl Tracker for Linear {
+    fn actor_id(&self) -> Option<&str> {
+        Some(&self.actor)
+    }
+
     async fn states(&self, team: &str) -> Result<Vec<(String, String)>> {
         let q = r#"query States($team:String!, $after:String) {
           team(id:$team) {
@@ -330,8 +489,15 @@ impl Tracker for Linear {
             .collect()
     }
 
-    async fn issues(&self, repo: &Repo) -> Result<Vec<Issue>> {
-        let filter = json!({"team":{"id":{"eq":repo.linear_team_id}},"project":{"id":{"eq":repo.linear_project_id}},"labels":{"some":{"name":{"eq":self.label}}}});
+    async fn issues(&self, repo: &Repo, todo: &str) -> Result<Vec<Issue>> {
+        let mut filter = json!({
+            "team": {"id": {"eq": repo.linear_team_id}},
+            "state": {"id": {"eq": todo}},
+            "delegate": {"id": {"eq": self.actor}}
+        });
+        if !repo.linear_project_id.is_empty() {
+            filter["project"] = json!({"id":{"eq":repo.linear_project_id}});
+        }
         let mut items = vec![];
         for node in self
             .pages(
@@ -344,8 +510,9 @@ impl Tracker for Linear {
         {
             let issue = self.normalize(node).await?;
             if issue.team == repo.linear_team_id
-                && issue.project == repo.linear_project_id
-                && issue.labels.contains(&self.label)
+                && (repo.linear_project_id.is_empty() || issue.project == repo.linear_project_id)
+                && issue.state == todo
+                && issue.delegate.as_deref() == Some(&self.actor)
             {
                 items.push(issue);
             }
@@ -368,12 +535,6 @@ impl Tracker for Linear {
     }
 
     async fn comments(&self, id: &str) -> Result<Vec<Comment>> {
-        let viewer = text(
-            &self
-                .query("query Viewer { viewer { id } }", json!({}))
-                .await?,
-            "/viewer/id",
-        )?;
         let q = r#"query Comments($id:String!, $after:String) {
           issue(id:$id) {
             comments(first:100, after:$after) {
@@ -391,10 +552,80 @@ impl Tracker for Linear {
                 Ok(Comment {
                     id: text(n, "/id")?,
                     body: text(n, "/body")?,
-                    ours: optional_id(n, "user")?.as_ref() == Some(&viewer),
+                    ours: optional_id(n, "user")?.as_deref() == Some(&self.actor),
                 })
             })
             .collect()
+    }
+
+    async fn reply(&self, issue: &str, parent: &str, authorized: &str) -> Result<Option<Comment>> {
+        if authorized.is_empty() || authorized == self.actor {
+            return Ok(None);
+        }
+        let q = r#"query Replies($id:String!, $after:String) {
+          comment(id:$id) {
+            id issueId parentId createdAt archivedAt user { id }
+            children(first:100, after:$after) {
+              nodes {
+                id issueId parentId body createdAt user { id app active }
+                botActor { id } externalUser { id } onBehalfOf { id }
+              }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }"#;
+        let variables = json!({"id":parent,"after":null});
+        let data = self.query(q, variables.clone()).await?;
+        let root = &data["comment"];
+        if root["id"] != parent
+            || root["issueId"] != issue
+            || root.get("parentId") != Some(&Value::Null)
+            || root.get("archivedAt") != Some(&Value::Null)
+            || optional_id(root, "user")?.as_deref() != Some(&self.actor)
+        {
+            return Err(Fault::Block(
+                "Linear clarification thread is unavailable or does not belong to this issue"
+                    .into(),
+            ));
+        }
+        let created = comment_time(root)?;
+        let replies = self
+            .pages(q, variables, "/comment/children", Some(&root["children"]))
+            .await?;
+        let mut best = None::<(OffsetDateTime, Comment)>;
+        for node in replies {
+            if node["parentId"] != parent
+                || node["issueId"] != issue
+                || node["user"]["id"] != authorized
+                || node["user"]["app"] != false
+                || node["user"]["active"] != true
+                || ["botActor", "externalUser", "onBehalfOf"]
+                    .iter()
+                    .any(|key| node.get(key) != Some(&Value::Null))
+            {
+                continue;
+            }
+            let at = comment_time(&node)?;
+            let id = text(&node, "/id")?;
+            let body = text(&node, "/body")?;
+            if at > created
+                && id != parent
+                && !body.trim().is_empty()
+                && best
+                    .as_ref()
+                    .is_none_or(|(start, reply)| (at, &id) < (*start, &reply.id))
+            {
+                best = Some((
+                    at,
+                    Comment {
+                        id,
+                        body,
+                        ours: false,
+                    },
+                ));
+            }
+        }
+        Ok(best.map(|(_, reply)| reply))
     }
 
     async fn comment(&self, id: &str, marker: &str, body: &str) -> Result<String> {
@@ -440,7 +671,7 @@ impl Tracker for Linear {
         // Linear has no compare-and-swap. Reconcile ambiguous writes by
         // checking the current state on both sides of every mutation.
         let issue = self.issue(id).await?.ok_or(Fault::Changed)?;
-        if !issue.labels.contains(&self.label) {
+        if issue.delegate.as_deref() != Some(&self.actor) {
             return Err(Fault::Changed);
         }
         if issue.state == target {
@@ -457,8 +688,10 @@ impl Tracker for Linear {
         if update["success"] != true || update["issue"]["id"] != id {
             return Err(malformed());
         }
+        let observed = self.issue(id).await?.ok_or(Fault::Changed)?;
         if update["issue"]["state"]["id"] != target
-            || self.issue(id).await?.ok_or(Fault::Changed)?.state != target
+            || observed.state != target
+            || observed.delegate.as_deref() != Some(&self.actor)
         {
             return Err(Fault::Changed);
         }

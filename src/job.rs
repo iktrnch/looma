@@ -9,6 +9,7 @@ pub enum Phase {
     AwaitingCI,
     Reviewing,
     ReadyForHuman,
+    WaitingForHuman,
     Blocked,
     Cancelled,
     Merged,
@@ -27,6 +28,16 @@ pub struct Evidence {
 pub struct Notice {
     pub marker: String,
     pub body: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Clarification {
+    pub role: Role,
+    pub session: String,
+    pub author: Option<String>,
+    pub marker: String,
+    pub question: String,
+    pub comment_id: Option<String>,
+    pub answer: Option<Comment>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
@@ -51,6 +62,8 @@ pub struct Job {
     pub base: Option<String>,
     pub merge_base: Option<String>,
     pub pr: Option<Pr>,
+    #[serde(default)]
+    pub published_head: Option<String>,
     pub since: i64,
     pub pending: Option<Notice>,
     pub feedback: Option<String>,
@@ -61,6 +74,12 @@ pub struct Job {
     pub completed: Option<(Role, Run)>,
     pub interrupted: bool,
     pub stage: String,
+    #[serde(default)]
+    pub clarification: Option<Clarification>,
+    #[serde(default)]
+    pub attempt: Option<(Role, String)>,
+    #[serde(default)]
+    pub legacy: bool,
 }
 pub fn spec(i: &Issue) -> String {
     hash(format!(
@@ -92,6 +111,7 @@ impl Job {
             base: None,
             merge_base: None,
             pr: None,
+            published_head: None,
             since: 0,
             pending: None,
             feedback: None,
@@ -102,6 +122,9 @@ impl Job {
             completed: None,
             interrupted: false,
             stage: "reserve".into(),
+            clarification: None,
+            attempt: None,
+            legacy: false,
         }
     }
     pub fn notice(&mut self, body: String) -> String {
@@ -117,6 +140,12 @@ impl Job {
     }
     pub fn rework(&mut self) {
         self.completed = None;
+        self.attempt = None;
+        self.clarification = None;
+        self.evidence = self
+            .evidence
+            .take()
+            .filter(|e| e.review.verdict != Verdict::Approved);
         self.phase = Phase::Developing;
         self.dev = None;
         self.since = 0;

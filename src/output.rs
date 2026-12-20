@@ -28,6 +28,7 @@ pub enum Verdict {
     Approved,
     ChangesRequested,
     Blocked,
+    NeedsInput,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -80,7 +81,7 @@ pub fn schema(role: Role) -> Value {
             "human_questions": {
                 "type": "array",
                 "items": string,
-                "description": "Only unanswered questions that require a human response before work can proceed. For candidate, return an empty array."
+                "description": "Return exactly one question for needs_input. Otherwise return an empty array."
             },
             "addressed": list,
             "disputed": list
@@ -90,7 +91,7 @@ pub fn schema(role: Role) -> Value {
                 json!({"severity":{"type":"string","enum":["high","medium","advisory"]},"title":string,"path":string,"line_start":{"type":"integer"},"line_end":{"type":"integer"},"evidence":string,"impact":string,"requested_change":string}),
             );
             object(
-                json!({"schema_version":{"type":"integer","enum":[1]},"head_sha":string,"base_sha":string,"verdict":{"type":"string","enum":["approved","changes_requested","blocked"]},"summary":string,"findings":{"type":"array","items":finding},"limitations":list}),
+                json!({"schema_version":{"type":"integer","enum":[1]},"head_sha":string,"base_sha":string,"verdict":{"type":"string","enum":["approved","changes_requested","blocked","needs_input"]},"summary":{"type":"string","description":"For needs_input, return exactly one question in summary and no findings."},"findings":{"type":"array","items":finding},"limitations":list}),
             )
         }
     }
@@ -125,6 +126,13 @@ pub fn development(v: Value) -> Result<Development> {
             ));
         }
     }
+    if d.status == Status::NeedsInput
+        && !matches!(d.human_questions.as_slice(), [question] if !question.trim().is_empty())
+    {
+        return Err(Fault::Block(
+            "developer clarification requires exactly one nonempty question".into(),
+        ));
+    }
     Ok(d)
 }
 pub fn review(v: Value, head: &str, base: &str) -> Result<Review> {
@@ -139,6 +147,7 @@ pub fn review(v: Value, head: &str, base: &str) -> Result<Review> {
             .any(|s| s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
         || (r.verdict == Verdict::Approved && blocked)
         || (r.verdict == Verdict::ChangesRequested && !blocked)
+        || (r.verdict == Verdict::NeedsInput && !r.findings.is_empty())
         || r.findings.iter().any(|f| {
             f.line_end < f.line_start
                 || [&f.title, &f.evidence, &f.impact, &f.requested_change]

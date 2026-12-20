@@ -15,7 +15,7 @@ fn doctor_names_the_missing_configuration_file() {
     let temp = tempfile::tempdir().unwrap();
     let error = doctor_error(temp.path());
     assert!(
-        error.contains("read configuration") && error.contains("looma.toml"),
+        error.contains("read configuration") && error.contains("settings.toml"),
         "{error}"
     );
 }
@@ -25,13 +25,15 @@ fn doctor_identifies_missing_startup_paths() {
     let temp = tempfile::tempdir().unwrap();
     let state = temp.path().join("state");
     let workspace = temp.path().join("workspaces");
-    let config = include_str!("../looma.example.toml")
-        .replace("/var/lib/looma/workspaces", workspace.to_str().unwrap())
-        .replace(
-            "/var/lib/looma/state.sqlite3",
-            state.join("state.sqlite3").to_str().unwrap(),
-        );
-    fs::write(temp.path().join("looma.toml"), config).unwrap();
+    let config = include_str!("../looma.example.toml").replace(
+        "[service]",
+        &format!(
+            "[service]\nworkspace_root = {:?}\ndatabase = {:?}",
+            workspace,
+            state.join("state.sqlite3")
+        ),
+    );
+    fs::write(temp.path().join("settings.toml"), config).unwrap();
 
     let error = doctor_error(temp.path());
     assert!(
@@ -48,13 +50,5 @@ fn doctor_identifies_missing_startup_paths() {
     fs::create_dir(&state).unwrap();
 
     let error = doctor_error(temp.path());
-    let prompt = temp
-        .path()
-        .canonicalize()
-        .unwrap()
-        .join("prompts/developer.md");
-    assert!(
-        error.contains("developer_prompt") && error.contains(prompt.to_str().unwrap()),
-        "{error}"
-    );
+    assert!(error.contains("local Docker Sandboxes API"), "{error}");
 }

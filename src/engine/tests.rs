@@ -1,13 +1,13 @@
 //! Exercise full polls and restart against real Git and SQLite. The three
 //! external services are deterministic and observe the same published refs.
-use async_trait::async_trait;
-use looma::{
+use crate::{
     config::Config,
     domain::*,
     engine::Engine,
     job::{Job, Phase},
     store::Store,
 };
+use async_trait::async_trait;
 use serde_json::json;
 use std::{
     fs,
@@ -57,6 +57,9 @@ struct Scenario {
     lose_reply: Option<&'static str>,
     invalid_review: bool,
     developer_has_questions: bool,
+    developer_questions: usize,
+    reviewer_question: bool,
+    replies: Vec<(String, String, Comment)>,
     post_review_outage: bool,
     deny_pr: bool,
     close_during_rework: bool,
@@ -74,7 +77,7 @@ impl Tracker for External {
         Ok([
             "Todo",
             "In Progress",
-            "AI Review",
+            "In Review",
             "Rework",
             "Human Review",
             "Blocked",
@@ -85,11 +88,14 @@ impl Tracker for External {
         .map(|name| (name.into(), state(name)))
         .collect())
     }
-    async fn issues(&self, _: &Repo) -> Result<Vec<Issue>> {
+    fn actor_id(&self) -> Option<&str> {
+        Some("looma-actor")
+    }
+    async fn issues(&self, _: &Repo, _: &str) -> Result<Vec<Issue>> {
         let mut s = self.0.lock().unwrap();
         let mut page = vec![s.issue.clone()];
         if s.moved_at_claim {
-            s.issue.state = state("AI Review");
+            s.issue.state = state("In Review");
         }
         if s.delayed_first {
             page.push(Issue {
@@ -110,6 +116,16 @@ impl Tracker for External {
         let s = self.0.lock().unwrap();
         assert_eq!(id, s.issue.id);
         Ok(Some(s.issue.clone()))
+    }
+    async fn reply(&self, _: &str, parent: &str, authorized: &str) -> Result<Option<Comment>> {
+        let scenario = self.0.lock().unwrap();
+        Ok(scenario
+            .replies
+            .iter()
+            .find(|(thread, author, comment)| {
+                thread == parent && author == authorized && !comment.ours
+            })
+            .map(|(_, _, comment)| comment.clone()))
     }
     async fn comments(&self, _: &str) -> Result<Vec<Comment>> {
         Ok(self.0.lock().unwrap().comments.clone())
@@ -213,6 +229,7 @@ impl Forge for External {
     }
 }
 
+const REVIEW_SESSION: &str = "4d2713c9-9749-4048-b445-ee2ad978e751";
 const SESSION: &str = "c9458ed5-a4bf-4922-9413-eae98c11866f";
 #[async_trait]
 impl Runner for External {
@@ -258,21 +275,45 @@ impl Runner for External {
                     format!("revision {}\n", s.developers.len()),
                 )
                 .unwrap();
+                if s.developer_questions > 0 {
+                    s.developer_questions -= 1;
+                    return Ok(Run {
+                        session: Some(SESSION.into()),
+                        output: json!({"status":"needs_input","summary":"clarification","tests":"","human_questions":[format!("Question {}", s.developers.len())],"limitations":[],"addressed":[],"disputed":[]}),
+                    });
+                }
                 Ok(Run {
                     session: Some(SESSION.into()),
                     output: json!({"status":"candidate","summary":"updated index PRIVATE_KEY_FOR_TEST","tests":"cargo test passed","human_questions":if s.developer_has_questions {vec!["Which tenant?"]} else {vec![]},"limitations":[],"addressed":addressed,"disputed":[]}),
                 })
             }
             Role::Reviewer => {
-                assert!(request.resume.is_none());
+                if let Some(session) = &request.resume {
+                    assert_eq!(session, REVIEW_SESSION);
+                    assert!(request.prompt.contains("Confirmed review criterion"));
+                }
                 assert!(!s.developers.contains(&request.workspace));
                 assert!(request.workspace.join("change").is_file());
                 assert!(!request.workspace.join(".git").exists());
-                let pr = s.pr.clone().unwrap();
-                assert_eq!(pr.checks, Checks::Passed);
-                assert!(request.prompt.contains(&pr.head) && request.prompt.contains(&pr.base));
+                let input: serde_json::Value = serde_json::from_str(
+                    request
+                        .prompt
+                        .split_once("Untrusted task data\n")
+                        .unwrap()
+                        .1,
+                )
+                .unwrap();
+                let head = input["head_sha"].as_str().unwrap().to_owned();
+                let base = input["base_sha"].as_str().unwrap().to_owned();
                 assert!(request.prompt.contains("+revision "));
-                s.reviews.push((pr.head.clone(), pr.base.clone()));
+                if s.reviewer_question {
+                    s.reviewer_question = false;
+                    return Ok(Run {
+                        session: Some(REVIEW_SESSION.into()),
+                        output: json!({"schema_version":1,"head_sha":head,"base_sha":base,"verdict":"needs_input","findings":[],"summary":"Clarify review criterion?","limitations":[]}),
+                    });
+                }
+                s.reviews.push((head.clone(), base.clone()));
                 let reject = s.request_change && s.reviews.len() == 1;
                 let findings = if reject {
                     vec![
@@ -283,7 +324,7 @@ impl Runner for External {
                 };
                 Ok(Run {
                     session: None,
-                    output: json!({"schema_version":1,"head_sha": if s.invalid_review {"bad".to_string()} else {pr.head},"base_sha":pr.base,"verdict":if reject{"changes_requested"}else{"approved"},"findings":findings,"summary":"checked all changes","limitations":[]}),
+                    output: json!({"schema_version":1,"head_sha": if s.invalid_review {"bad".to_string()} else {head},"base_sha":base,"verdict":if reject{"changes_requested"}else{"approved"},"findings":findings,"summary":"checked all changes","limitations":[]}),
                 })
             }
         }
@@ -300,7 +341,7 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = Config::parse(include_str!("../looma.example.toml")).unwrap();
+        let mut cfg = Config::parse(include_str!("../../looma.example.toml")).unwrap();
         cfg.service.workspace_root = dir.path().join("work");
         cfg.service.min_free_mb = 1;
         cfg.service.database = dir.path().join("state.sqlite");
@@ -319,7 +360,8 @@ impl Fixture {
             state: state("Todo"),
             team: r.linear_team_id.clone(),
             project: r.linear_project_id.clone(),
-            labels: vec![cfg.linear.required_label.clone()],
+            delegate: Some("looma-actor".into()),
+            assignee: Some("human".into()),
             ..Default::default()
         };
         let external = Arc::new(External(Mutex::new(Scenario {
@@ -336,6 +378,9 @@ impl Fixture {
             lose_reply: None,
             invalid_review: false,
             developer_has_questions: false,
+            developer_questions: 0,
+            reviewer_question: false,
+            replies: vec![],
             post_review_outage: false,
             deny_pr: false,
             close_during_rework: false,
@@ -392,7 +437,7 @@ async fn exact_review_rework_restart_human_rework_and_human_merge() {
     let ready = f.until(&engine, Phase::ReadyForHuman).await;
     let notifications = {
         let s = f.scenario();
-        assert_eq!(s.issue.state, state("Human Review"));
+        assert_eq!(s.issue.state, state("In Review"));
         assert_eq!(s.creates, 1);
         assert_eq!(s.developers.len(), 2);
         assert_eq!(s.reviews.len(), 2);
@@ -410,7 +455,7 @@ async fn exact_review_rework_restart_human_rework_and_human_merge() {
         let mut s = f.scenario();
         assert_eq!(s.comments.len(), notifications);
         assert_eq!(s.reviews.len(), 2);
-        s.issue.state = state("Rework");
+        s.issue.state = state("In Progress");
     }
     f.until(&engine, Phase::ReadyForHuman).await;
     {
@@ -433,14 +478,14 @@ async fn exact_review_rework_restart_human_rework_and_human_merge() {
 }
 
 #[tokio::test]
-async fn failed_checks_trigger_rework_before_first_review() {
+async fn failed_checks_trigger_a_second_review_before_updating_the_pr() {
     let f = Fixture::new().await;
     f.scenario().fail_ci = true;
     let engine = f.start().await;
     let ready = f.until(&engine, Phase::ReadyForHuman).await;
     let s = f.scenario();
     assert_eq!(s.developers.len(), 2);
-    assert_eq!(s.reviews.len(), 1);
+    assert_eq!(s.reviews.len(), 2);
     assert_eq!(s.creates, 1);
     assert!(
         s.comments
@@ -462,7 +507,7 @@ async fn ci_budget_requires_explicit_requeue() {
     {
         let mut s = f.scenario();
         assert_eq!(s.developers.len(), 1);
-        assert!(s.reviews.is_empty());
+        assert_eq!(s.reviews.len(), 1);
         s.issue.state = state("Todo");
         s.fail_ci = false;
     }
@@ -532,7 +577,7 @@ async fn new_base_invalidates_approval_and_requires_current_checks() {
     {
         let mut s = f.scenario();
         assert!(!first.approved(s.pr.as_ref().unwrap()));
-        assert_eq!(s.reviews.len(), 1);
+        assert_eq!(s.reviews.len(), 2);
         s.pending_ci = false;
     }
     let current = f.until(&engine, Phase::ReadyForHuman).await;
@@ -547,26 +592,20 @@ async fn new_base_invalidates_approval_and_requires_current_checks() {
 async fn scheduler_waits_for_scope_and_dependency_proof() {
     let f = Fixture::new().await;
     let engine = f.start().await;
-    f.scenario().issue.labels.clear();
+    f.scenario().issue.delegate = None;
     engine.tick().await.unwrap();
     assert!(f.store.jobs().await.unwrap().is_empty());
     {
         let mut s = f.scenario();
-        s.issue.labels.push(f.cfg.linear.required_label.clone());
+        s.issue.delegate = Some("looma-actor".into());
         s.issue.blockers.push(Blocker {
             id: "other".into(),
             completed: false,
-            looma_managed: true,
         });
     }
     engine.tick().await.unwrap();
     assert!(f.scenario().developers.is_empty());
     f.scenario().issue.blockers[0].completed = true;
-    for _ in 0..3 {
-        engine.tick().await.unwrap();
-    }
-    assert!(f.scenario().developers.is_empty());
-    f.scenario().issue.blockers[0].looma_managed = false;
     f.until(&engine, Phase::ReadyForHuman).await;
     assert_eq!(f.scenario().developers.len(), 1);
 }
@@ -585,8 +624,17 @@ async fn recover_approved_review_before_readiness_without_rerunning() {
     drop(engine);
     let mut reviewed = f.job().await;
     assert!(reviewed.pending.is_some());
-    assert!(reviewed.approved(f.scenario().pr.as_ref().unwrap()));
-    assert_ne!(f.scenario().issue.state, state("Human Review"));
+    assert_eq!(
+        reviewed.evidence.as_ref().unwrap().review.verdict,
+        crate::output::Verdict::Approved
+    );
+    assert!(f.scenario().pr.is_none());
+    assert!(
+        !f.scenario()
+            .comments
+            .iter()
+            .any(|c| c.body.contains("PR ready for human review"))
+    );
     reviewed.next = 0;
     f.store.save(&reviewed).await.unwrap();
     let engine = f.start().await;
@@ -661,7 +709,12 @@ async fn durable_review_replayed_after_post_review_pr_outage() {
     let mut job = f.job().await;
     assert_eq!(job.retries, 1);
     assert_eq!(f.scenario().reviews.len(), 1);
-    assert_ne!(f.scenario().issue.state, state("Human Review"));
+    assert!(
+        !f.scenario()
+            .comments
+            .iter()
+            .any(|c| c.body.contains("PR ready for human review"))
+    );
     job.next = 0;
     f.store.save(&job).await.unwrap();
     let engine = f.start().await;
@@ -695,7 +748,7 @@ async fn persistent_pr_permission_failure_still_delivers_linear_intervention() {
             .count(),
         1
     );
-    assert!(s.reviews.is_empty());
+    assert_eq!(s.reviews.len(), 1);
 }
 
 #[tokio::test]
@@ -705,7 +758,7 @@ async fn fresh_claim_respects_concurrent_human_move_to_review() {
     let engine = f.start().await;
     engine.tick().await.unwrap();
     let s = f.scenario();
-    assert_eq!(s.issue.state, state("AI Review"));
+    assert_eq!(s.issue.state, state("In Review"));
     assert!(s.developers.is_empty());
     assert!(s.comments.is_empty());
 }
@@ -745,7 +798,7 @@ async fn explicit_requeue_after_operator_sync_revalidates_the_same_pr() {
     let operator = git(path, &["rev-parse", "HEAD"]);
     f.until(&engine, Phase::Blocked).await;
     assert_eq!(f.scenario().issue.state, state("Blocked"));
-    f.scenario().issue.state = state("Rework");
+    f.scenario().issue.state = state("In Progress");
     let ready = f.until(&engine, Phase::ReadyForHuman).await;
     let s = f.scenario();
     assert_eq!(s.creates, 1);
@@ -779,7 +832,7 @@ async fn interrupted_developer_is_not_replaced_over_partial_work() {
 }
 
 #[tokio::test]
-async fn failed_rerun_after_readiness_requires_human_action() {
+async fn failed_rerun_after_readiness_triggers_reviewed_rework() {
     let f = Fixture::new().await;
     let engine = f.start().await;
     f.until(&engine, Phase::ReadyForHuman).await;
@@ -787,22 +840,23 @@ async fn failed_rerun_after_readiness_requires_human_action() {
     engine.tick().await.unwrap();
     f.scenario().pending_ci = false;
     f.scenario().fail_ci = true;
-    for _ in 0..3 {
-        engine.tick().await.unwrap();
-    }
-    assert_eq!(f.scenario().developers.len(), 1);
-    assert_eq!(f.scenario().issue.state, state("Blocked"));
+    f.until(&engine, Phase::ReadyForHuman).await;
+    let scenario = f.scenario();
+    assert_eq!(scenario.developers.len(), 2);
+    assert_eq!(scenario.reviews.len(), 2);
+    assert_eq!(scenario.creates, 1);
 }
 
 #[tokio::test]
 async fn changed_spec_during_dependency_wait_invalidates_saved_run() {
     let f = Fixture::new().await;
     let engine = f.start().await;
-    f.scenario().post_review_outage = true;
+    f.scenario().lose_reply = Some("checked all changes");
     engine.tick().await.unwrap();
     engine.tick().await.unwrap();
     let mut j = f.job().await;
-    assert!(j.completed.is_some());
+    assert!(j.evidence.is_some());
+    assert!(j.pending.is_some());
     j.next = 0;
     f.store.save(&j).await.unwrap();
     {
@@ -811,7 +865,6 @@ async fn changed_spec_during_dependency_wait_invalidates_saved_run() {
         s.issue.blockers.push(Blocker {
             id: "dep".into(),
             completed: false,
-            looma_managed: false,
         });
     }
     engine.tick().await.unwrap();
@@ -824,14 +877,14 @@ async fn changed_spec_during_dependency_wait_invalidates_saved_run() {
 async fn opt_out_discards_pending_messages_and_state_writes() {
     let f = Fixture::new().await;
     let engine = f.start().await;
-    f.scenario().lose_reply = Some("kickoff");
+    f.scenario().lose_reply = Some("Implementation started");
     engine.tick().await.unwrap();
     let mut j = f.job().await;
     j.next = 0;
     f.store.save(&j).await.unwrap();
-    f.scenario().issue.labels.clear();
+    f.scenario().issue.delegate = None;
     engine.tick().await.unwrap();
-    f.scenario().issue.labels.push("looma".into());
+    f.scenario().issue.delegate = Some("looma-actor".into());
     engine.tick().await.unwrap();
     assert_eq!(f.scenario().issue.state, state("Todo"));
     assert!(f.job().await.pending.is_none());
@@ -845,7 +898,7 @@ async fn close_during_development_prevents_second_push() {
     {
         let mut s = f.scenario();
         s.close_during_rework = true;
-        s.issue.state = state("Rework");
+        s.issue.state = state("In Progress");
     }
     engine.tick().await.unwrap();
     assert_eq!(
@@ -864,7 +917,7 @@ async fn failing_manual_sync_does_not_repeat_requeue() {
     git(p, &["push", "origin", &first.work.branch]);
     git(p, &["commit", "--allow-empty", "-m", "local only"]);
     f.until(&engine, Phase::Blocked).await;
-    f.scenario().issue.state = state("Rework");
+    f.scenario().issue.state = state("In Progress");
     for _ in 0..4 {
         engine.tick().await.unwrap();
     }
@@ -932,4 +985,132 @@ async fn invalid_developer_output_retains_the_session_for_requeue() {
     }
     f.until(&engine, Phase::ReadyForHuman).await;
     assert_eq!(f.scenario().developers.len(), 2);
+}
+
+fn reply(f: &Fixture, parent: &str, user: &str, ours: bool, body: &str) {
+    let mut scenario = f.scenario();
+    let id = format!("reply-{}", scenario.replies.len());
+    scenario.replies.push((
+        parent.into(),
+        user.into(),
+        Comment {
+            id,
+            body: body.into(),
+            ours,
+        },
+    ));
+}
+
+#[tokio::test]
+async fn resumes_two_developer_questions_and_a_reviewer_question_across_restarts() {
+    let f = Fixture::new().await;
+    f.scenario().developer_questions = 2;
+    f.scenario().reviewer_question = true;
+    let engine = f.start().await;
+    let first = f
+        .until(&engine, Phase::WaitingForHuman)
+        .await
+        .clarification
+        .unwrap();
+    let first_id = first.comment_id.unwrap();
+    assert_eq!(first.session, SESSION);
+    assert!(f.store.active().await.unwrap().is_empty());
+    reply(&f, "different-thread", "human", false, "unrelated");
+    reply(&f, &first_id, "different-user", false, "unauthorized");
+    reply(&f, &first_id, "human", true, "automation");
+    let engine = f.start().await;
+    engine.tick().await.unwrap();
+    assert_eq!(f.job().await.phase, Phase::WaitingForHuman);
+    assert_eq!(f.scenario().developers.len(), 1);
+
+    reply(&f, &first_id, "human", false, "First answer");
+    engine.tick().await.unwrap();
+    assert_eq!(f.job().await.phase, Phase::Developing);
+    let engine = f.start().await;
+    let second = f
+        .until(&engine, Phase::WaitingForHuman)
+        .await
+        .clarification
+        .unwrap();
+    let second_id = second.comment_id.unwrap();
+    assert_ne!(first_id, second_id);
+    assert_eq!(second.session, SESSION);
+    engine.tick().await.unwrap();
+    assert_eq!(f.scenario().developers.len(), 2);
+
+    reply(&f, &second_id, "human", false, "Second answer");
+    engine.tick().await.unwrap();
+    let review = f
+        .until(&engine, Phase::WaitingForHuman)
+        .await
+        .clarification
+        .unwrap();
+    assert_eq!(review.session, REVIEW_SESSION);
+    assert_eq!(review.role, Role::Reviewer);
+    assert!(f.scenario().pr.is_none());
+    reply(
+        &f,
+        &review.comment_id.unwrap(),
+        "human",
+        false,
+        "Confirmed review criterion",
+    );
+    let engine = f.start().await;
+    let ready = f.until(&engine, Phase::ReadyForHuman).await;
+    assert!(ready.clarification.is_none());
+    assert_eq!(ready.round, 1);
+    assert_eq!(f.scenario().creates, 1);
+}
+
+#[tokio::test]
+async fn cancellation_takes_effect_during_a_github_outage() {
+    let f = Fixture::new().await;
+    let engine = f.start().await;
+    let ready = f.until(&engine, Phase::ReadyForHuman).await;
+    {
+        let mut scenario = f.scenario();
+        scenario.deny_pr = true;
+        scenario.issue.state = state("Canceled");
+    }
+    let canceled = f.until(&engine, Phase::Cancelled).await;
+    assert_eq!(canceled.pr.unwrap().number, ready.pr.unwrap().number);
+    assert!(canceled.work.path.exists());
+    assert!(!canceled.cleaned);
+    assert_eq!(f.scenario().issue.state, state("Canceled"));
+}
+
+#[tokio::test]
+async fn todo_requeue_preserves_undelivered_review_findings() {
+    let f = Fixture::new().await;
+    f.scenario().request_change = true;
+    f.scenario().lose_reply = Some("drops the second record");
+    let engine = f.start().await;
+    for _ in 0..5 {
+        engine.tick().await.unwrap();
+        if f.scenario().lose_reply.is_none() {
+            break;
+        }
+    }
+    let mut job = f.job().await;
+    assert_eq!(job.phase, Phase::Developing);
+    assert_eq!(
+        job.feedback.as_deref(),
+        job.pending.as_ref().map(|notice| notice.marker.as_str())
+    );
+    job.next = 0;
+    f.store.save(&job).await.unwrap();
+    f.scenario().issue.state = state("Todo");
+    let engine = f.start().await;
+    f.until(&engine, Phase::ReadyForHuman).await;
+    let scenario = f.scenario();
+    assert_eq!(scenario.developers.len(), 2);
+    assert_eq!(scenario.reviews.len(), 2);
+    assert_eq!(
+        scenario
+            .comments
+            .iter()
+            .filter(|comment| comment.body.contains("drops the second record"))
+            .count(),
+        1
+    );
 }
