@@ -1,10 +1,10 @@
-use super::types::Development;
+use super::types::{Development, Finding};
 use crate::{
     agent::Role,
     config::{Repo, hash},
     git::{
         Work,
-        github::{Checks, Pr},
+        github::{Checks, Feedback, Pr},
     },
     linear::{Comment, Issue},
 };
@@ -38,7 +38,24 @@ pub struct Clarification {
     pub answer: Option<Comment>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Answer {
+    pub question: String,
+    pub answer: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
+    #[serde(default)]
+    pub app_server: bool,
+    #[serde(default)]
+    pub reviewer_thread: Option<String>,
+    #[serde(default)]
+    pub answers: Vec<Answer>,
+    #[serde(default)]
+    pub findings: Vec<Finding>,
+    #[serde(default)]
+    pub pr_feedback: Vec<Feedback>,
+    #[serde(default)]
+    pub external_rework: bool,
     #[serde(default)]
     pub published_attempt: bool,
     #[serde(default)]
@@ -80,6 +97,12 @@ pub fn spec(i: &Issue) -> String {
 impl Job {
     pub fn new(issue: Issue, r: &Repo, work: Work) -> Self {
         Self {
+            app_server: false,
+            reviewer_thread: None,
+            answers: Vec::new(),
+            findings: Vec::new(),
+            pr_feedback: Vec::new(),
+            external_rework: false,
             published_attempt: false,
             last_ready: None,
             issue,
@@ -108,6 +131,12 @@ impl Job {
             attempt: None,
         }
     }
+    pub fn thread(&mut self, role: Role) -> &mut Option<String> {
+        match role {
+            Role::Developer => &mut self.session,
+            Role::Reviewer => &mut self.reviewer_thread,
+        }
+    }
     pub fn notice(&mut self, body: String) -> String {
         let marker = format!("looma-{}", Uuid::new_v4());
         self.pending = Some(Notice {
@@ -121,6 +150,7 @@ impl Job {
     }
     pub fn rework(&mut self) {
         self.attempt = None;
+        self.external_rework = false;
         self.clarification = None;
         self.approved_spec = None;
         self.phase = Phase::Developing;

@@ -68,11 +68,6 @@ async fn separate_issues_retain_edits_and_publish_exact_head() {
     let c = g.candidate(&r, &a, true).await.unwrap();
     assert_eq!(c.merge_base, initial);
     assert!(c.diff.contains("+work"));
-    let snap = g.snapshot(&r, &a, &c).await.unwrap();
-    assert_eq!(fs::read_to_string(snap.path().join("new")).unwrap(), "work");
-    assert!(!snap.path().join(".git").exists());
-    fs::write(snap.path().join("new"), "isolated").unwrap();
-    assert_eq!(fs::read_to_string(a.path.join("new")).unwrap(), "work");
     for _ in 0..2 {
         g.push(&r, &a, &c.head, None).await.unwrap();
     }

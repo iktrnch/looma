@@ -259,27 +259,6 @@ impl Git {
         fs::write(published, head).map_err(io_fault)
     }
 
-    pub(crate) async fn snapshot(&self, r: &Repo, w: &Work, c: &Candidate) -> Result<TempDir> {
-        self.verify(r, w).await?;
-        ensure(
-            self.rev(&w.path, "HEAD").await? == c.head && self.clean(w).await?,
-            "stale candidate",
-        )?;
-        let snapshot = tempfile::tempdir_in(&self.root).map_err(io_fault)?;
-        // Checkout the index into an unrelated directory without sharing any
-        // mutable Git state, developer caches or ignored files.
-        self.git(
-            &w.path,
-            &[
-                "checkout-index",
-                "--all",
-                &format!("--prefix={}/", snapshot.path().display()),
-            ],
-        )
-        .await?;
-        Ok(snapshot)
-    }
-
     pub(super) async fn cleanup_fixture(&self, r: &Repo, w: &Work) -> Result<()> {
         self.location(w)?;
         if !w.path.try_exists().map_err(io_fault)? {

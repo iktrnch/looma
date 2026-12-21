@@ -28,3 +28,16 @@ fn validates_scope_and_execution_settings() {
         .join("\n");
     assert!(Config::parse(&format!("{SAMPLE}\n[[repositories]]\n{team_wide}")).is_err());
 }
+
+#[test]
+fn codex_roles_inherit_defaults_and_override_independently() {
+    use looma::agent::Role;
+    let sample = SAMPLE.replace("# [codex]\n# model = \"REPLACE_WITH_MODEL\"",
+        "[codex]\nmodel = \"shared\"\nreasoning_effort = \"medium\"\n[ codex.reviewer ]\nmodel = \"review-model\"");
+    let cfg = Config::parse(&sample).unwrap();
+    let developer = cfg.codex.settings(Role::Developer);
+    let reviewer = cfg.codex.settings(Role::Reviewer);
+    assert_eq!(developer.model.as_deref(), Some("shared"));
+    assert_eq!(reviewer.model.as_deref(), Some("review-model"));
+    assert_eq!(reviewer.reasoning_effort.as_deref(), Some("medium"));
+}

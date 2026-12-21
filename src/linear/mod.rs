@@ -86,6 +86,7 @@ pub struct Comment {
 pub trait Tracker: Send + Sync {
     fn actor_id(&self) -> &str;
     async fn reply(&self, issue: &str, parent: &str, author: &str) -> Result<Option<Comment>>;
+    async fn comments(&self, issue: &str) -> Result<Vec<Comment>>;
     async fn states(&self, team: &str) -> Result<Vec<(String, String)>>; // (name,id)
     async fn issues(&self, repo: &Repo, todo: &str) -> Result<Vec<Issue>>;
     async fn issue(&self, id: &str) -> Result<Option<Issue>>;
@@ -609,7 +610,7 @@ impl Tracker for Linear {
         Ok(best.map(|(_, reply)| reply))
     }
 
-    async fn comment(&self, id: &str, marker: &str, body: &str) -> Result<String> {
+    async fn comments(&self, id: &str) -> Result<Vec<Comment>> {
         let query = r#"query Comments($id:String!, $after:String) {
           issue(id:$id) {
             comments(first:100, after:$after) {
@@ -617,17 +618,26 @@ impl Tracker for Linear {
             }
           }
         }"#;
-        let existing: Vec<Value> = self
-            .pages(query, json!({"id":id}), "/issue/comments", None)
-            .await?;
-        if let Some(comment) = existing.iter().find(|comment| {
-            comment["user"]["id"] == self.actor
-                && comment["body"]
-                    .as_str()
-                    .and_then(|body| body.lines().next())
-                    == Some(marker)
-        }) {
-            return text(comment, "/id");
+        self.pages::<Value>(query, json!({"id":id}), "/issue/comments", None)
+            .await?
+            .iter()
+            .map(|node| {
+                Ok(Comment {
+                    id: text(node, "/id")?,
+                    body: text(node, "/body")?,
+                    ours: node["user"]["id"] == self.actor,
+                })
+            })
+            .collect()
+    }
+
+    async fn comment(&self, id: &str, marker: &str, body: &str) -> Result<String> {
+        let existing = self.comments(id).await?;
+        if let Some(comment) = existing
+            .iter()
+            .find(|comment| comment.ours && comment.body.lines().next() == Some(marker))
+        {
+            return Ok(comment.id.clone());
         }
         // The API accepts a caller-provided UUIDv4. Reuse its bits on replay
         // even if the previous write has not appeared in the comment list yet.

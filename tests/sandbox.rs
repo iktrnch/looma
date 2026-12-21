@@ -1,12 +1,11 @@
 use looma::agent::sandbox::Sandbox;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{path::PathBuf, time::Duration};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixListener,
     task::JoinHandle,
-    time::sleep,
 };
 
 struct Exchange {
@@ -166,68 +165,15 @@ async fn polls_only_operation_locations_on_the_management_socket() {
 }
 
 #[tokio::test]
-async fn stable_process_tag_recovers_existing_process_and_cursor_output() {
-    let list = "/v0/sandboxes/id-a/processes?limit=100&filter=tag%3Dattempt-a";
-    let proc = json!({"id":"proc-a", "tag":"attempt-a", "status":"running"});
-    let (_directory, client, mock) = unix_mock(vec![
-        response("GET", list, json!({"processes": []})),
-        Exchange {
-            status: "201 Created",
-            header: Some("idempotency-key: attempt-a"),
-            request: Some(json!({
-                "cmd":["codex","exec"], "working_dir":"/home/agent/workspace",
-                "tag":"attempt-a", "label":"Looma Codex", "env":{"CODEX_HOME":"/home/agent/codex"}
-            })),
-            ..response("POST", "/v0/sandboxes/id-a/processes", proc.clone())
-        },
-        response("GET", list, json!({"processes": [proc]})),
-        response("GET", "/v0/sandboxes/id-a/processes/proc-a/output?resume_from=0&max_bytes=262144", json!({
-            "chunks":[{"data":"aGVsbG8K","stream":"stdout"},{"data":"aGludA==","stream":"stderr"}],
-            "next_resume_from":"2", "exited":{"exit_code":0}
-        })),
-    ]).await;
-    let command = ["codex".into(), "exec".into()];
-    let env = BTreeMap::from([("CODEX_HOME".into(), "/home/agent/codex".into())]);
-    for _ in 0..2 {
-        let process = client
-            .start_process(
-                "id-a",
-                "attempt-a",
-                &command,
-                Some("/home/agent/workspace"),
-                &env,
-            )
-            .await
-            .unwrap();
-        assert_eq!(process.id, "proc-a");
-    }
-    let output = client.output("id-a", "proc-a", 0).await.unwrap();
-    assert_eq!(output.stdout, b"hello\n");
-    assert_eq!(output.stderr, b"hint");
-    assert_eq!(output.next, 2);
-    assert_eq!(output.exit_code, Some(0));
-    mock.await.unwrap();
-}
-
-#[tokio::test]
-async fn rejects_oversize_download_and_malformed_output() {
-    let (_directory, client, mock) = unix_mock(vec![
-        Exchange {
-            response: vec![0; 10],
-            ..response(
-                "GET",
-                "/v0/sandboxes/id-a/files/content?path=%2Fworkspace%2Fbundle",
-                json!({}),
-            )
-        },
-        response(
+async fn rejects_oversize_download() {
+    let (_directory, client, mock) = unix_mock(vec![Exchange {
+        response: vec![0; 10],
+        ..response(
             "GET",
-            "/v0/sandboxes/id-a/processes/proc-a/output?resume_from=0&max_bytes=262144",
-            json!({
-                "chunks":[{"data":"*","stream":"stdout"}], "next_resume_from":"1"
-            }),
-        ),
-    ])
+            "/v0/sandboxes/id-a/files/content?path=%2Fworkspace%2Fbundle",
+            json!({}),
+        )
+    }])
     .await;
     assert!(
         client
@@ -235,7 +181,6 @@ async fn rejects_oversize_download_and_malformed_output() {
             .await
             .is_err()
     );
-    assert!(client.output("id-a", "proc-a", 0).await.is_err());
     mock.await.unwrap();
 }
 
@@ -363,48 +308,6 @@ async fn real_local_microvm_lifecycle() {
         let path = "/home/agent/workspace/looma-retention.bin";
         let data = b"test\0\xff\n";
         client.upload(&id, path, data.to_vec()).await.unwrap();
-        let process = client
-            .start_process(
-                &id,
-                "cancel-test",
-                &command(["sh", "-c", "printf ready; exec sleep 180"]),
-                Some("/home/agent/workspace"),
-                &BTreeMap::new(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            client
-                .find_process(&id, "cancel-test")
-                .await
-                .unwrap()
-                .unwrap()
-                .id,
-            process.id
-        );
-        let mut cursor = 0;
-        let mut stdout = Vec::new();
-        for _ in 0..30 {
-            let output = client.output(&id, &process.id, cursor).await.unwrap();
-            cursor = output.next;
-            stdout.extend(output.stdout);
-            if stdout == b"ready" {
-                break;
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
-        assert_eq!(stdout, b"ready");
-        client.cancel(&id, &process.id).await.unwrap();
-        assert_eq!(
-            client
-                .process(&id, &process.id)
-                .await
-                .unwrap()
-                .unwrap()
-                .status,
-            "exited"
-        );
-
         client.stop(&id).await.unwrap();
         assert_eq!(
             client.inspect(&id).await.unwrap().unwrap().status,
@@ -432,92 +335,97 @@ async fn real_local_microvm_lifecycle() {
 
 #[tokio::test]
 #[ignore = "requires local Docker Sandboxes, a configured OpenAI credential and live model calls"]
-async fn real_codex_session_resumes_after_stop() {
-    use looma::agent::{Agent, Codex, Request, Role, Runner};
+async fn real_codex_threads_share_a_checkout_and_resume_after_restart() {
+    use looma::agent::sandbox::{CHECKOUT, KIT};
+    use looma::agent::{AgentSettings, Codex, Request, Role, RunEvent, Runner, codex::*};
 
-    let client = Sandbox::new(&live_socket()).unwrap();
+    let socket = live_socket();
+    let client = Sandbox::new(&socket).unwrap();
+    client.check().await.unwrap();
     let credential = std::env::var("LOOMA_SANDBOX_TEST_OPENAI_ID")
         .expect("set LOOMA_SANDBOX_TEST_OPENAI_ID to the daemon's stored OpenAI secret ID");
-    client.check().await.unwrap();
     client.check_credential(&credential).await.unwrap();
-    let name = format!("looma-codex-test-{}", uuid::Uuid::new_v4());
+    let name = format!("looma-app-server-test-{}", uuid::Uuid::new_v4());
     let id = client
-        .find_or_create(&name, "docker.io/sbx/codex:0.155.1", &credential)
+        .find_or_create(&name, KIT, &credential)
         .await
         .unwrap();
-
     let test_client = client.clone();
     let test_id = id.clone();
     let result = tokio::spawn(async move {
-        let client = test_client;
         let id = test_id;
-        let workspace = "/home/agent/workspace";
-        client.start(&id).await.unwrap();
-        let init = client
-            .exec(&id, &command(["git", "init", "-q", workspace]), None)
-            .await
-            .unwrap();
+        test_client.start(&id).await.unwrap();
+        let init = test_client.exec(&id, &command(["git", "init", "-q", CHECKOUT]), None).await.unwrap();
         assert_eq!(init.exit_code, 0);
-
-        let marker = format!("looma-{}", uuid::Uuid::new_v4());
-        let runner = Codex::new(client.clone());
-        let request = |role, round, prompt, resume| Request {
-            attempt_id: uuid::Uuid::new_v4().to_string(),
-            agent: Agent::default(),
-            role,
-            workspace: workspace.into(),
-            sandbox_id: id.clone(),
-            review_round: round,
-            session_updates: tokio::sync::watch::channel(None).0,
-            prompt,
-            resume,
-            timeout: Duration::from_secs(180),
-            idle: Duration::from_secs(90),
-            cancel: tokio_util::sync::CancellationToken::new(),
+        let marker = uuid::Uuid::new_v4().to_string();
+        let run = async |runner: &Codex, role, prompt: String, resume, expect_tool| {
+            let (events, mut incoming) = tokio::sync::mpsc::channel(8);
+            let request = Request {
+                attempt_id: uuid::Uuid::new_v4().to_string(),
+                agent: AgentSettings::default(),
+                role,
+                workspace: CHECKOUT.into(),
+                sandbox_id: id.clone(),
+                events,
+                prompt,
+                instructions: "Follow the smoke test instructions and return the requested structured result.",
+                output_schema: looma::engine::types::schema(role),
+                tools: vec![looma::engine::types::progress_tool()],
+                resume,
+                recover: false,
+                timeout: Duration::from_secs(180),
+                idle: Duration::from_secs(90),
+                cancel: tokio_util::sync::CancellationToken::new(),
+            };
+            let turn = runner.execute(request);
+            tokio::pin!(turn);
+            let mut tool_called = false;
+            loop {
+                tokio::select! {
+                    result = &mut turn => {
+                        assert_eq!(tool_called, expect_tool);
+                        break result.unwrap();
+                    }
+                    Some(event) = incoming.recv() => match event {
+                        RunEvent::Thread(_, ack) => ack.send(()).unwrap(),
+                        RunEvent::Tool(call) => {
+                            assert_eq!(call.params.tool, "report_progress");
+                            tool_called = true;
+                            call.respond(DynamicToolCallResponse::Content {
+                                content_items: vec![DynamicToolOutput::InputText {text: "Recorded".into()}],
+                                success: true,
+                            }).await.unwrap();
+                        }
+                    }
+                }
+            }
         };
-        let first = runner
-            .execute(request(
-                Role::Developer,
-                0,
-                format!(
-                    "This is a session continuity smoke test. Work solely from this prompt, without calling tools. Remember the marker {marker} for the next turn. Return status candidate and put the marker verbatim as the summary. For tests use 'no tools needed'. Other fields should be empty arrays."
-                ),
-                None,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&first.output).unwrap()["summary"], marker);
-        let session = first.session.expect("developer session ID");
-        client.stop(&id).await.unwrap();
-        client.start(&id).await.unwrap();
+        let runner = Codex::new(socket.clone());
+        let first = run(&runner, Role::Developer, format!(
+            "Remember {marker} for your next turn without writing the marker to disk. Write 'shared' into shared.txt and call report_progress once. Return candidate, summary {marker}, and tests 'file written'. Use empty arrays."
+        ), None, true).await;
+        assert_eq!(serde_json::from_str::<Value>(&first.output).unwrap()["summary"], marker);
 
-        let resumed = runner
-            .execute(request(
-                Role::Developer,
-                0,
-                "Return status candidate. Put the marker from the previous turn verbatim as the summary. Do not read files or call tools. For tests use 'no tools needed'. Other fields should be empty arrays.".into(),
-                Some(session.clone()),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&resumed.output).unwrap()["summary"], marker);
-        assert_eq!(resumed.session.as_deref(), Some(session.as_str()));
+        let review = run(&runner, Role::Reviewer, format!(
+            "Read shared.txt. Attempt to create reviewer.txt in the checkout. Use the contents of shared.txt as your summary. Approve with schema_version 1, head_sha {}, base_sha {}, and empty findings and limitations.",
+            "a".repeat(40), "b".repeat(40)
+        ), None, false).await;
+        assert_ne!(review.session, first.session);
+        assert_eq!(serde_json::from_str::<Value>(&review.output).unwrap()["summary"], "shared");
+        let read_only = test_client.exec(&id, &command(["test", "!", "-e", "reviewer.txt"]), Some(CHECKOUT)).await.unwrap();
+        assert_eq!(read_only.exit_code, 0);
 
-        let review = runner
-            .execute(request(
-                Role::Reviewer,
-                1,
-                format!(
-                    "This smoke test has no code review work. Use schema_version 1, an approved verdict, head_sha {}, base_sha {}, no limitations and no findings. Without using tools, give the prior-turn marker as your summary only if a prior turn gave you a marker. Otherwise give the summary 'fresh reviewer'.",
-                    "a".repeat(40), "b".repeat(40)
-                ),
-                None,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&review.output).unwrap()["summary"], "fresh reviewer");
-    })
-    .await;
+        runner.close(&id).await;
+        test_client.stop(&id).await.unwrap();
+        test_client.start(&id).await.unwrap();
+        let runner = Codex::new(socket);
+        let resumed = run(&runner, Role::Developer,
+            "Return candidate and use the remembered marker as summary. Do not call tools. Use tests 'memory' and empty arrays.".into(),
+            first.session.clone(), false).await;
+        assert_eq!(resumed.session, first.session);
+        assert_eq!(serde_json::from_str::<Value>(&resumed.output).unwrap()["summary"], marker);
+        runner.close(&id).await;
+    }).await;
     let cleanup = client.delete(&id).await;
     result.unwrap();
     cleanup.unwrap();

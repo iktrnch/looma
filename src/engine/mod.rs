@@ -1,5 +1,8 @@
 use crate::{
-    agent::{Request, Role, Run, Runner},
+    agent::{
+        Request, Role, Run, RunEvent, Runner,
+        codex::{DynamicToolCall, DynamicToolCallResponse, DynamicToolOutput},
+    },
     config::{Config, Repo, States},
     git::{
         Candidate, Git,
@@ -243,8 +246,7 @@ impl Engine {
                 sleep(Duration::from_secs(self.cfg.service.poll_interval_seconds)).await;
             }
         };
-        // Dropping the worker leaves active guest turns available for the
-        // next controller to reattach using their saved process tags.
+        // The next controller reconciles interrupted deliveries using persisted threads.
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => Ok(()),
@@ -304,12 +306,6 @@ impl Engine {
                 return match error.downcast::<Fault>() {
                     Ok(Fault::Changed | Fault::Cancelled) => Ok(()),
                     Ok(Fault::RateLimited(after)) => self.defer("control", after).await,
-                    Ok(Fault::Resume) => {
-                        job.session = None;
-                        job.attempt = None;
-                        self.block_job(&mut job, repo, states, "Codex session unavailable".into())
-                            .await
-                    }
                     Ok(Fault::Block(reason)) if job.phase != Merged => {
                         self.block_job(&mut job, repo, states, reason).await
                     }
@@ -343,7 +339,8 @@ impl Engine {
         job.reason = Some(reason.clone());
         job.notice(format!("**Human input required**\n\n{reason}"));
         job.desired = Some(states.blocked.clone());
-        self.flush(job, repo).await
+        self.flush(job, repo).await?;
+        self.park(job).await
     }
 }
 

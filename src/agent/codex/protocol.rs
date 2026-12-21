@@ -129,7 +129,7 @@ pub enum ApprovalPolicy {
     Never,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum DynamicToolSpec {
     Function(DynamicToolFunction),
@@ -140,13 +140,13 @@ pub enum DynamicToolSpec {
     },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum DynamicToolNamespaceTool {
     Function(DynamicToolFunction),
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DynamicToolFunction {
     pub name: String,
@@ -217,10 +217,14 @@ pub struct TurnStartParams {
     pub output_schema: Option<Value>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum UserInput {
-    Text { text: String },
+    Text {
+        text: String,
+    },
+    #[serde(other)]
+    Other,
 }
 
 impl UserInput {
@@ -293,6 +297,9 @@ pub struct ThreadItem {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ThreadItemKind {
+    UserMessage {
+        content: Vec<UserInput>,
+    },
     AgentMessage {
         text: String,
         phase: Option<MessagePhase>,
@@ -444,7 +451,7 @@ pub struct AccountRateLimitsUpdatedNotification {
     pub rate_limits: RateLimitSnapshot,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RateLimitSnapshot {
     pub limit_id: Option<String>,
@@ -454,7 +461,7 @@ pub struct RateLimitSnapshot {
     pub credits: Option<CreditsSnapshot>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RateLimitWindow {
     pub used_percent: i32,
@@ -462,7 +469,7 @@ pub struct RateLimitWindow {
     pub resets_at: Option<i64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreditsSnapshot {
     pub has_credits: bool,

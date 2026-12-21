@@ -24,6 +24,12 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      - type: bind
+        source: ${LOOMA_SBX_BINARY:-/usr/bin/sbx}
+        target: /usr/local/bin/sbx
+        read_only: true
+        bind:
+          create_host_path: false
       - looma-state:/var/lib/looma
 volumes:
   looma-state:

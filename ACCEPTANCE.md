@@ -15,7 +15,7 @@ cargo test --all-features
 cargo build --release
 ```
 
-All four commands passed. The standard run passed 78 tests with three opt-in tests excluded. The mock suite uses local TCP/Unix listeners, fake external services, temporary SQLite and Git repositories. It covers review before publication, exact candidate binding, CI rework on one PR, OAuth renewal and delegated discovery, threaded clarification and restart recovery. Run it in an environment that allows local listener binds.
+The standard suite excludes the three opt-in live tests. The mock suite uses local TCP/Unix listeners, fake external services, temporary SQLite and Git repositories. It covers review before publication, exact candidate binding, CI rework on one PR, OAuth renewal and delegated discovery, threaded clarification, restart recovery, shared quota resets, and PR feedback replay. A scripted stdio peer exercises App Server turn recovery and dynamic tool calls. Run it in an environment that allows local listener binds.
 
 ## Opt-in live checks
 
@@ -27,11 +27,11 @@ cargo test --test sandbox real_local_microvm_lifecycle -- --ignored
 cargo test --lib real_worker_transfers_and_publishes_only_git_objects -- --ignored
 ```
 
-The next test makes live model calls using the selected OpenAI credential in the daemon. It tests developer session continuation after stop/start and an independent reviewer conversation.
+The next test makes live model calls using the selected OpenAI credential in the daemon. It exercises developer writes, the progress tool, a read-only reviewer on the same checkout, and developer thread continuation after restarting the App Server and sandbox.
 
 ```sh
 export LOOMA_SANDBOX_TEST_OPENAI_ID=openai
-cargo test --test sandbox real_codex_session_resumes_after_stop -- --ignored
+cargo test --test sandbox real_codex_threads_share_a_checkout_and_resume_after_restart -- --ignored
 ```
 
 To verify the full service, use a test Linear workspace/app and a disposable GitHub repository. Delegate a Todo issue, exercise one clarification, verify the review precedes branch/PR publication, and force one required check failure before a successful rerun. Restart the controller while waiting for the clarification and check that it retains the worker ID, resumes the requesting session and updates the existing PR. Manually merge, then verify Linear completion and worker deletion. A second canceled issue should retain its stopped worker.

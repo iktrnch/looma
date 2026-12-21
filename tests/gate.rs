@@ -1,6 +1,6 @@
 use looma::{
-    agent::{Role, schema},
-    engine::types::{development, review},
+    agent::Role,
+    engine::types::{development, review, schema},
 };
 use serde_json::json;
 #[test]

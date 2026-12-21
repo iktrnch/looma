@@ -7,9 +7,12 @@ use super::{
     types::{Fault, Result},
 };
 use crate::{
-    agent::{Request, Role, Run, Runner},
+    agent::{
+        Request, Role, Run, RunEvent, Runner,
+        codex::{RateLimitSnapshot, RateLimitWindow},
+    },
     config::{Config, Repo},
-    git::github::{Checks, Forge, Pr},
+    git::github::{Checks, Feedback, Forge, Pr},
     linear::{Blocker, Comment, Issue, Tracker},
 };
 use async_trait::async_trait;
@@ -48,6 +51,9 @@ fn state(name: &str) -> String {
 struct Scenario {
     issue: Issue,
     comments: Vec<Comment>,
+    feedback: Vec<Feedback>,
+    rate_limits: Vec<RateLimitSnapshot>,
+    no_edit: bool,
     pr: Option<Pr>,
     branch: Option<String>,
     creates: u32,
@@ -149,6 +155,9 @@ impl Tracker for External {
         assert_eq!(id, s.issue.id);
         Ok(Some(s.issue.clone()))
     }
+    async fn comments(&self, _: &str) -> Result<Vec<Comment>> {
+        Ok(self.0.lock().unwrap().comments.clone())
+    }
     async fn reply(&self, _: &str, parent: &str, authorized: &str) -> Result<Option<Comment>> {
         let scenario = self.0.lock().unwrap();
         Ok(scenario
@@ -201,6 +210,9 @@ fn remote(r: &Repo, branch: &str) -> String {
 
 #[async_trait]
 impl Forge for External {
+    async fn feedback(&self, _: &Repo, _: u64) -> Result<Vec<Feedback>> {
+        Ok(self.0.lock().unwrap().feedback.clone())
+    }
     async fn doctor(&self, _: &Repo) -> Result<()> {
         Ok(())
     }
@@ -262,7 +274,24 @@ const REVIEW_SESSION: &str = "4d2713c9-9749-4048-b445-ee2ad978e751";
 const SESSION: &str = "c9458ed5-a4bf-4922-9413-eae98c11866f";
 #[async_trait]
 impl Runner for External {
+    fn rate_limits(&self) -> Vec<RateLimitSnapshot> {
+        self.0.lock().unwrap().rate_limits.clone()
+    }
+
     async fn execute(&self, request: Request) -> Result<Run> {
+        if request.resume.is_none() {
+            let (ack, saved) = tokio::sync::oneshot::channel();
+            let session = match request.role {
+                Role::Developer => SESSION,
+                Role::Reviewer => REVIEW_SESSION,
+            };
+            request
+                .events
+                .send(RunEvent::Thread(session.into(), ack))
+                .await
+                .unwrap();
+            saved.await.unwrap();
+        }
         let pause = {
             let mut scenario = self.0.lock().unwrap();
             scenario.attempt_ids.push(request.attempt_id.clone());
@@ -277,6 +306,12 @@ impl Runner for External {
         let mut s = self.0.lock().unwrap();
         assert!(request.prompt.contains(&s.issue.description));
         assert!(!request.prompt.contains("PRIVATE_KEY_FOR_TEST"));
+        for comment in s.comments.iter().filter(|comment| !comment.ours) {
+            assert!(request.prompt.contains(&comment.body));
+        }
+        for feedback in &s.feedback {
+            assert!(request.prompt.contains(&feedback.body));
+        }
         match request.role {
             Role::Developer => {
                 let mut addressed = vec![];
@@ -284,6 +319,12 @@ impl Runner for External {
                     assert_eq!(&request.workspace, previous);
                     assert_eq!(request.resume.as_deref(), Some(SESSION));
                     assert!(request.workspace.join("change").is_file());
+                    if s.replies
+                        .iter()
+                        .any(|(_, _, reply)| reply.body == "Confirmed review criterion")
+                    {
+                        assert!(request.prompt.contains("Confirmed review criterion"));
+                    }
                     if s.request_change && s.reviews.len() == 1 {
                         assert!(request.prompt.contains("drops the second record"));
                         assert!(request.prompt.contains("F1-1"));
@@ -293,17 +334,22 @@ impl Runner for External {
                         assert!(request.prompt.contains("regression-linux"));
                     }
                 } else {
-                    assert!(request.resume.is_none());
+                    assert_eq!(
+                        request.resume.as_deref(),
+                        (s.attempt_ids.len() > 1).then_some(SESSION)
+                    );
                 }
                 s.developers.push(request.workspace.clone());
                 if s.close_during_rework {
                     s.pr.as_mut().unwrap().closed = true;
                 }
-                fs::write(
-                    request.workspace.join("change"),
-                    format!("revision {}\n", s.developers.len()),
-                )
-                .unwrap();
+                if !s.no_edit {
+                    fs::write(
+                        request.workspace.join("change"),
+                        format!("revision {}\n", s.developers.len()),
+                    )
+                    .unwrap();
+                }
                 if s.developer_questions > 0 {
                     s.developer_questions -= 1;
                     return Ok(Run {
@@ -317,13 +363,23 @@ impl Runner for External {
                 })
             }
             Role::Reviewer => {
+                if !s.reviews.is_empty() {
+                    assert_eq!(request.resume.as_deref(), Some(REVIEW_SESSION));
+                }
                 if let Some(session) = &request.resume {
                     assert_eq!(session, REVIEW_SESSION);
-                    assert!(request.prompt.contains("Confirmed review criterion"));
                 }
-                assert!(!s.developers.contains(&request.workspace));
+                if s.request_change && s.reviews.len() == 1 {
+                    assert!(request.prompt.contains("F1-1"));
+                    assert!(request.prompt.contains("\"addressed\":[\"F1-1\"]"));
+                }
+                assert!(s.developers.contains(&request.workspace));
+                if s.reviewer_question {
+                    assert!(request.prompt.contains("First answer"));
+                    assert!(request.prompt.contains("Second answer"));
+                }
                 assert!(request.workspace.join("change").is_file());
-                assert!(!request.workspace.join(".git").exists());
+                assert!(request.workspace.join(".git").exists());
                 let input: serde_json::Value = serde_json::from_str(
                     request
                         .prompt
@@ -352,7 +408,7 @@ impl Runner for External {
                     vec![]
                 };
                 Ok(Run {
-                    session: None,
+                    session: Some(REVIEW_SESSION.into()),
                     output: json!({"schema_version":1,"head_sha": if s.invalid_review {"bad".to_string()} else {head},"base_sha":base,"verdict":if reject{"changes_requested"}else{"approved"},"findings":findings,"summary":"checked all changes","limitations":[]}).to_string(),
                 })
             }
@@ -395,6 +451,9 @@ impl Fixture {
         let external = Arc::new(External(Mutex::new(Scenario {
             issue,
             comments: vec![],
+            feedback: vec![],
+            rate_limits: vec![],
+            no_edit: false,
             pr: None,
             branch: None,
             creates: 0,
@@ -510,6 +569,77 @@ async fn exact_review_rework_restart_human_rework_and_human_merge() {
     engine.tick().await.unwrap();
     assert!(f.job().await.cleaned);
     assert!(!merged.work.path.exists());
+}
+
+#[tokio::test]
+async fn delivers_issue_comments_and_applies_pr_feedback_once() {
+    let f = Fixture::new().await;
+    f.scenario().comments.push(Comment {
+        id: "issue-discussion".into(),
+        body: "The index must preserve the original record order.".into(),
+        ours: false,
+    });
+    let engine = f.start().await;
+    f.until(&engine, Phase::ReadyForHuman).await;
+    f.scenario().feedback.push(Feedback {
+        id: "review-1".into(),
+        body: "Also cover an empty index.".into(),
+        path: None,
+        line: None,
+        state: Some("CHANGES_REQUESTED".into()),
+    });
+    f.until(&engine, Phase::ReadyForHuman).await;
+    {
+        let mut scenario = f.scenario();
+        assert_eq!(scenario.developers.len(), 2);
+        assert_eq!(scenario.reviews.len(), 2);
+        scenario.no_edit = true;
+        scenario.feedback.push(Feedback {
+            id: "issue-2".into(),
+            body: "Is there a test for an empty index now?".into(),
+            path: None,
+            line: None,
+            state: None,
+        });
+    }
+    let engine = f.start().await;
+    f.until(&engine, Phase::ReadyForHuman).await;
+    engine.tick().await.unwrap();
+    let scenario = f.scenario();
+    assert_eq!(scenario.developers.len(), 3);
+    assert_eq!(scenario.reviews.len(), 2);
+    assert_eq!(scenario.creates, 1);
+}
+
+#[tokio::test]
+async fn quota_reset_releases_agent_dispatch_across_controller_restart() {
+    let f = Fixture::new().await;
+    let reset = super::now() + 3;
+    f.scenario().rate_limits.push(RateLimitSnapshot {
+        limit_id: None,
+        limit_name: None,
+        primary: None,
+        secondary: Some(RateLimitWindow {
+            used_percent: 100,
+            window_duration_mins: Some(300),
+            resets_at: Some(reset),
+        }),
+        credits: None,
+    });
+    let engine = f.start().await;
+    engine.tick().await.unwrap();
+    engine.tick().await.unwrap();
+    assert_eq!(f.store.cooldown("Codex").await.unwrap(), Some(reset));
+    assert!(f.scenario().developers.is_empty());
+    f.scenario().rate_limits.clear();
+    let engine = f.start().await;
+    engine.tick().await.unwrap();
+    assert!(f.scenario().developers.is_empty());
+    while super::now() < reset {
+        sleep(Duration::from_millis(50)).await;
+    }
+    f.until(&engine, Phase::ReadyForHuman).await;
+    assert_eq!(f.scenario().creates, 1);
 }
 
 #[tokio::test]
@@ -1036,9 +1166,11 @@ async fn resumes_two_developer_questions_and_a_reviewer_question_across_restarts
         "Confirmed review criterion",
     );
     let engine = f.start().await;
+    f.scenario().request_change = true;
     let ready = f.until(&engine, Phase::ReadyForHuman).await;
     assert!(ready.clarification.is_none());
-    assert_eq!(ready.round, 1);
+    assert_eq!(ready.round, 2);
+    assert_eq!(ready.reviewer_thread.as_deref(), Some(REVIEW_SESSION));
     assert_eq!(f.scenario().creates, 1);
 }
 
@@ -1138,6 +1270,36 @@ async fn apalis_recovers_orphaned_delivery_after_controller_restart() {
     daemon.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn awaiting_a_human_reply_releases_the_only_worker() {
+    let mut f = Fixture::new().await;
+    f.cfg.service.max_concurrent_issues = 1;
+    f.cfg.service.poll_interval_seconds = 1;
+    f.scenario().developer_questions = 1;
+    let engine = f.start().await;
+    let stop = CancellationToken::new();
+    let daemon = tokio::spawn({
+        let stop = stop.clone();
+        async move { engine.run(stop).await }
+    });
+    wait_for(&f, |scenario| {
+        scenario
+            .comments
+            .iter()
+            .any(|comment| comment.body.contains("Clarification required"))
+    })
+    .await;
+    enqueue(&f, "probe-while-waiting", &f.cfg.repositories[0].key).await;
+    wait_for(&f, |scenario| {
+        scenario.probe_calls.get("probe-while-waiting") == Some(&1)
+    })
+    .await;
+    assert_eq!(f.job().await.phase, Phase::WaitingForHuman);
+    assert!(f.scenario().pr.is_none());
+    stop.cancel();
+    daemon.await.unwrap().unwrap();
+}
+
 async fn enqueue(f: &Fixture, issue: &str, repo: &str) {
     use super::store::Dispatch;
     f.store
@@ -1217,6 +1379,7 @@ async fn restart_during_development(graceful: bool) {
         .unwrap();
     let active = f.job().await;
     assert_eq!(active.phase, Phase::Developing);
+    assert_eq!(active.session.as_deref(), Some(SESSION));
     if graceful {
         shutdown.cancel();
         first.await.unwrap().unwrap();

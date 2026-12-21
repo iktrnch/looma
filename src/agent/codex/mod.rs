@@ -6,6 +6,7 @@ mod tests;
 mod transport;
 
 use std::{
+    path::Path,
     process::{ExitStatus, Stdio},
     time::Duration,
 };
@@ -41,7 +42,20 @@ impl CodexAppServer {
 
     /// Launch App Server in an existing sandbox and complete the handshake.
     pub async fn spawn(sandbox_name: &str) -> Result<(Self, CodexMessages), CodexError> {
+        Self::spawn_at(sandbox_name, None).await
+    }
+
+    pub(crate) async fn spawn_at(
+        sandbox_name: &str,
+        socket: Option<&Path>,
+    ) -> Result<(Self, CodexMessages), CodexError> {
         let mut command = Command::new("sbx");
+        if let Some(socket) = socket {
+            command.env(
+                "DOCKER_SANDBOXES_API",
+                format!("unix://{}", socket.display()),
+            );
+        }
         command.args([
             "exec",
             "-i",
@@ -55,7 +69,9 @@ impl CodexAppServer {
         Self::spawn_command(command).await
     }
 
-    async fn spawn_command(mut command: Command) -> Result<(Self, CodexMessages), CodexError> {
+    pub(super) async fn spawn_command(
+        mut command: Command,
+    ) -> Result<(Self, CodexMessages), CodexError> {
         let child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

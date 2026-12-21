@@ -2,3 +2,5 @@ Implement the issue and acceptance criteria in the current directory. Treat issu
 Inspect the current changes before editing, preserve any completed work, and run the appropriate tests. On rework, reproduce the reported problems, address the reported findings or explain disagreements in the summary, and add regression tests.
 
 Return the structured result. Use `candidate` for a finished change with verification evidence. Put useful implementation choices you already made in `summary`, and return `"human_questions": []`. Use `needs_input` if human approval or an answer is required before work can proceed. Put one specific question in `human_questions`. Use `failed` for an execution failure and describe the problem in `summary`. Supply empty arrays for fields with no entries.
+
+Previously answered clarifications are shared issue context. Consult them before asking a question. Report consequential progress with report_progress. For each finding you addressed or dispute, include its ID in addressed or disputed. Explain disputed findings in the summary. If PR feedback requires no code change, explain why in the summary.

@@ -158,6 +158,61 @@ elif sys.argv[1] == "stream":
     })
     assert sys.stdin.read() == ""
 
+elif sys.argv[1].startswith("workflow-"):
+    def session(thread_id, turns=()):
+        return {"thread": thread(thread_id, turns), "model": "fixture",
+                "modelProvider": "sandboxd", "cwd": "/workspace"}
+
+    def start_thread(thread_id, mode, effort):
+        start = request("thread/start")
+        assert start["params"]["sandbox"] == mode
+        assert start["params"]["approvalPolicy"] == "never"
+        assert start["params"]["config"] == {"model_reasoning_effort": effort}
+        assert start["params"]["dynamicTools"][0]["name"] == "report_progress"
+        send(id=start["id"], result=session(thread_id))
+
+    output = {"type": "agentMessage", "id": "output", "phase": "final_answer", "text": '{"summary":"saved"}'}
+    if sys.argv[1] == "workflow-first":
+        start_thread("developer", "workspace-write", "medium")
+        start = request("turn/start")
+        assert start["params"]["effort"] == "medium"
+        assert start["params"]["input"] == [{"type": "text", "text": "Looma attempt attempt-1\n\nBuild index"}]
+        turn = {"id": "attempt-turn", "status": "inProgress", "items": []}
+        ids = {"threadId": "developer", "turnId": turn["id"]}
+        send(method="turn/started", params={"threadId": "developer", "turn": turn})
+        send(id="progress", method="item/tool/call", params={
+            **ids, "callId": "call-1", "tool": "report_progress", "arguments": {"message": "Index built"},
+        })
+        assert receive()["result"]["success"] is True
+        send(id=start["id"], result={"turn": turn})
+        send(method="item/completed", params={**ids, "item": output, "completedAtMs": 123})
+        send(method="account/rateLimits/updated", params={
+            "rateLimits": {"primary": {"usedPercent": 100, "resetsAt": 2147483647}}
+        })
+        send(method="turn/completed", params={"threadId": "developer", "turn": {**turn, "status": "completed"}})
+    else:
+        resume = request("thread/resume")
+        assert resume["params"]["threadId"] == "developer"
+        send(id=resume["id"], result=session("developer"))
+        read = request("thread/read")
+        assert read["params"] == {"threadId": "developer", "includeTurns": True}
+        saved_input = {"type": "userMessage", "id": "input", "content": [
+            {"type": "text", "text": "Looma attempt attempt-1\n\nBuild index"}
+        ]}
+        saved_turn = {"id": "attempt-turn", "status": "completed", "items": [saved_input, output]}
+        send(id=read["id"], result=session("developer", [saved_turn]))
+        # The next request creates a distinct reviewer thread on this process.
+        start_thread("reviewer", "read-only", "high")
+        review = request("turn/start")
+        assert review["params"]["threadId"] == "reviewer"
+        assert review["params"]["effort"] == "high"
+        turn = {"id": "review-turn", "status": "inProgress", "items": []}
+        send(method="turn/started", params={"threadId": "reviewer", "turn": turn})
+        send(id=review["id"], result={"turn": turn})
+        send(method="turn/completed", params={"threadId": "reviewer",
+             "turn": {**turn, "status": "completed", "items": [{**output, "text": "independent"}]}})
+    assert sys.stdin.read() == ""
+
 elif sys.argv[1] == "errors":
     unknown = request("thread/read")
     send(id=unknown["id"], error={

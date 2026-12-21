@@ -21,6 +21,14 @@ credential = "openai"
 
 # [codex]
 # model = "REPLACE_WITH_MODEL"
+# reasoning_effort = "medium"
+
+# [codex.developer]
+# model = "REPLACE_WITH_DEVELOPER_MODEL"
+
+# [codex.reviewer]
+# model = "REPLACE_WITH_REVIEWER_MODEL"
+# reasoning_effort = "high"
 
 [service]
 poll_interval_seconds = 30

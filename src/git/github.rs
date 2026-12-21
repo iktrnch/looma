@@ -37,8 +37,34 @@ pub struct Pr {
     pub mergeable: Option<bool>,
     pub checks: Checks,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Feedback {
+    pub id: String,
+    pub body: String,
+    pub path: Option<String>,
+    pub line: Option<u64>,
+    pub state: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FeedbackEntry {
+    id: u64,
+    body: Option<String>,
+    path: Option<String>,
+    line: Option<u64>,
+    state: Option<String>,
+    user: Option<FeedbackAuthor>,
+}
+
+#[derive(Deserialize)]
+struct FeedbackAuthor {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
 #[async_trait]
 pub trait Forge: Send + Sync {
+    async fn feedback(&self, repo: &Repo, number: u64) -> Result<Vec<Feedback>>;
     async fn doctor(&self, repo: &Repo) -> Result<()>;
     async fn discover(&self, repo: &Repo, branch: &str, number: Option<u64>) -> Result<Option<Pr>>;
     async fn publish(&self, repo: &Repo, branch: &str, title: &str, body: &str) -> Result<Pr>;
@@ -311,6 +337,38 @@ fn required(
 
 #[async_trait]
 impl Forge for Github {
+    async fn feedback(&self, r: &Repo, number: u64) -> Result<Vec<Feedback>> {
+        let mut feedback = Vec::new();
+        for (kind, path) in [
+            ("issue", format!("issues/{number}/comments")),
+            ("inline", format!("pulls/{number}/comments")),
+            ("review", format!("pulls/{number}/reviews")),
+        ] {
+            for page in 1.. {
+                let entries: Vec<FeedbackEntry> = self
+                    .get(r, &format!("{path}?per_page=100&page={page}"))
+                    .await?;
+                let last = entries.len() < 100;
+                feedback.extend(
+                    entries
+                        .into_iter()
+                        .filter(|entry| entry.user.as_ref().is_some_and(|user| user.kind == "User"))
+                        .map(|entry| Feedback {
+                            id: format!("{kind}-{}", entry.id),
+                            body: entry.body.unwrap_or_default(),
+                            path: entry.path,
+                            line: entry.line,
+                            state: entry.state,
+                        }),
+                );
+                if last {
+                    break;
+                }
+            }
+        }
+        Ok(feedback)
+    }
+
     async fn doctor(&self, repo: &Repo) -> Result<()> {
         let _: Vec<Number> = self.get(repo, "pulls?per_page=1").await?;
         Ok(())

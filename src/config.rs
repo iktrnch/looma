@@ -1,4 +1,7 @@
-use crate::{agent::Agent, git::job_branch_parts};
+use crate::{
+    agent::{Agent, Role},
+    git::job_branch_parts,
+};
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -206,10 +209,19 @@ impl Config {
                 && s.git_email.contains('@')
                 && absolute(&cfg.sandbox.socket)
                 && !cfg.sandbox.credential.trim().is_empty()
-                && cfg.codex.model.as_ref().is_none_or(|m| !m.starts_with('-')
-                    && (1..=128).contains(&m.len())
-                    && m.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_./:".contains(&b))),
+                && [Role::Developer, Role::Reviewer].into_iter().all(|role| {
+                    let agent = cfg.codex.settings(role);
+                    agent.model.as_ref().is_none_or(|model| {
+                        !model.starts_with('-')
+                            && (1..=128).contains(&model.len())
+                            && model.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || b"-_./:".contains(&byte)
+                            })
+                    }) && agent
+                        .reasoning_effort
+                        .as_ref()
+                        .is_none_or(|effort| !effort.trim().is_empty())
+                }),
             "invalid Git identity, state mapping or Codex settings"
         );
         ensure!(

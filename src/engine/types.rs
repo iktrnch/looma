@@ -1,4 +1,9 @@
+use crate::agent::{
+    Role,
+    codex::{DynamicToolFunction, DynamicToolSpec},
+};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Fault {
@@ -12,10 +17,10 @@ pub enum Fault {
     RateLimited(Option<u64>),
     #[error("cancelled")]
     Cancelled,
+    #[error("saved Codex thread is missing")]
+    ThreadMissing,
     #[error("remote changed")]
     Changed,
-    #[error("session unavailable")]
-    Resume,
 }
 pub(crate) type Result<T> = std::result::Result<T, Fault>;
 
@@ -34,6 +39,10 @@ pub struct Development {
     pub limitations: Vec<String>,
     #[serde(alias = "decisions")]
     pub human_questions: Vec<String>,
+    #[serde(default)]
+    pub addressed: Vec<String>,
+    #[serde(default)]
+    pub disputed: Vec<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -53,6 +62,8 @@ pub enum Severity {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Finding {
+    #[serde(default)]
+    pub id: Option<String>,
     pub severity: Severity,
     pub title: String,
     pub path: String,
@@ -144,6 +155,8 @@ impl Development {
             .into_iter()
             .chain(&mut self.human_questions)
             .chain(&mut self.limitations)
+            .chain(&mut self.addressed)
+            .chain(&mut self.disputed)
         {
             *value = clean(value);
         }
@@ -169,4 +182,51 @@ impl Review {
             *value = clean(value);
         }
     }
+}
+
+pub fn schema(role: Role) -> Value {
+    let string = json!({"type":"string"});
+    let list = json!({"type":"array","items":string});
+    let object = |props: Value| json!({"type":"object","additionalProperties":false,"required":props.as_object().unwrap().keys().collect::<Vec<_>>(),"properties":props});
+    match role {
+        Role::Developer => object(json!({
+            "status": {
+                "type": "string",
+                "enum": ["candidate", "needs_input", "failed"],
+                "description": "Use needs_input if development needs an answer from a human."
+            },
+            "summary": {
+                "type": "string",
+                "description": "Summarize the result, including useful implementation choices already made."
+            },
+            "tests": string,
+            "limitations": list,
+            "addressed": list,
+            "disputed": list,
+            "human_questions": {
+                "type": "array",
+                "items": string,
+                "description": "Return exactly one question for needs_input. Otherwise return an empty array."
+            }
+        })),
+        Role::Reviewer => {
+            let finding = object(
+                json!({"id":{"type":["string","null"]},"severity":{"type":"string","enum":["high","medium","advisory"]},"title":string,"path":string,"line_start":{"type":"integer"},"line_end":{"type":"integer"},"evidence":string,"impact":string,"requested_change":string}),
+            );
+            object(
+                json!({"schema_version":{"type":"integer","enum":[1]},"head_sha":string,"base_sha":string,"verdict":{"type":"string","enum":["approved","changes_requested","blocked","needs_input"]},"summary":{"type":"string","description":"For needs_input, return exactly one question in summary and no findings."},"findings":{"type":"array","items":finding},"limitations":list}),
+            )
+        }
+    }
+}
+
+pub fn progress_tool() -> DynamicToolSpec {
+    DynamicToolSpec::Function(DynamicToolFunction {
+        name: "report_progress".into(),
+        description: "Post a brief, substantive progress update to the current Linear issue."
+            .into(),
+        input_schema: json!({"type":"object","required":["message"],"additionalProperties":false,"properties":{"message":{"type":"string"}}}),
+        output_schema: None,
+        defer_loading: None,
+    })
 }

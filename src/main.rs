@@ -100,14 +100,6 @@ async fn setup_engine(
         cfg.github.token.clone(),
     );
     let secrets = vec![cfg.linear.client_secret.clone(), cfg.github.token.clone()];
-    Engine::with_git(
-        cfg,
-        store,
-        linear,
-        github,
-        Arc::new(Codex::new(sandbox)),
-        secrets,
-        git,
-    )
-    .await
+    let codex = Arc::new(Codex::new(cfg.sandbox.socket.clone()));
+    Engine::with_git(cfg, store, linear, github, codex, secrets, git).await
 }

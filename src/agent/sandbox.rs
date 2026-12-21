@@ -4,18 +4,13 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, header};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, HashSet},
-    path::Path,
-    time::Duration,
-};
+use std::{collections::HashSet, path::Path, time::Duration};
 use tokio::time::{Instant, sleep};
 
 pub const TESTED_RUNTIME: &str = "sbx v0.57.0 (9d19048e5ee8fb0caeefbb564ec858260a6ce6dc)";
-pub(crate) const CHECKOUT: &str = "/home/agent/workspace/checkout";
-pub(crate) const KIT: &str = "oci://docker.io/sbx/codex@sha256:a3d321cae341ea330a69d1e8a45f62b56fcb330b340bdfd313e16791b257fa15";
+pub const CHECKOUT: &str = "/home/agent/workspace/checkout";
+pub const KIT: &str = "oci://docker.io/sbx/codex@sha256:a3d321cae341ea330a69d1e8a45f62b56fcb330b340bdfd313e16791b257fa15";
 const JSON_LIMIT: usize = 8 * 1024 * 1024;
-const OUTPUT_PAGE: &str = "262144";
 const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Clone)]
@@ -31,14 +26,6 @@ pub struct SandboxInfo {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct Process {
-    pub id: String,
-    pub tag: Option<String>,
-    pub status: String,
-    pub exit_code: Option<i32>,
-}
-
-#[derive(Debug, Deserialize)]
 pub struct Exec {
     pub exit_code: i32,
     #[serde(deserialize_with = "decode_bytes")]
@@ -48,44 +35,11 @@ pub struct Exec {
     incomplete: bool,
 }
 
-#[derive(Debug)]
-pub struct ProcessOutput {
-    pub next: u64,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-    pub exit_code: Option<i32>,
-}
-
 #[derive(Deserialize)]
 struct Page<T> {
-    #[serde(alias = "sandboxes", alias = "processes")]
+    #[serde(alias = "sandboxes")]
     items: Vec<T>,
     next_page_cursor: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct OutputPage {
-    chunks: Vec<Chunk>,
-    next_resume_from: String,
-    exited: Option<ProcessExit>,
-    retention: Option<Retention>,
-}
-
-#[derive(Deserialize)]
-struct Chunk {
-    stream: String,
-    #[serde(deserialize_with = "decode_bytes")]
-    data: Vec<u8>,
-}
-
-#[derive(Deserialize)]
-struct ProcessExit {
-    exit_code: i32,
-}
-
-#[derive(Deserialize)]
-struct Retention {
-    oldest_available_cursor: String,
 }
 
 #[derive(Deserialize)]
@@ -327,122 +281,6 @@ impl Sandbox {
         bounded_body(expect_success(response)?, limit).await
     }
 
-    pub async fn find_process(&self, id: &str, tag: &str) -> Result<Option<Process>> {
-        validate_segment(tag)?;
-        let path = sandbox_path(id, "/processes")?;
-        let filter = format!("tag={tag}");
-        let mut items: Vec<Process> = self.pages(&path, &filter).await?;
-        match items.as_slice() {
-            [] => Ok(None),
-            [process] if process.tag.as_deref() == Some(tag) => Ok(items.pop()),
-            _ => Err(protocol("ambiguous sandbox process tag")),
-        }
-    }
-
-    pub async fn start_process(
-        &self,
-        id: &str,
-        tag: &str,
-        cmd: &[String],
-        cwd: Option<&str>,
-        env: &BTreeMap<String, String>,
-    ) -> Result<Process> {
-        if let Some(process) = self.find_process(id, tag).await? {
-            return Ok(process);
-        }
-        let path = sandbox_path(id, "/processes")?;
-        let request = StartProcess {
-            command: Command {
-                cmd,
-                working_dir: cwd,
-            },
-            tag,
-            label: "Looma Codex",
-            env,
-        };
-        let process: Process = receive(
-            self.request(Method::POST, &path)
-                .header("Idempotency-Key", tag)
-                .json(&request),
-        )
-        .await?;
-        if process.tag.as_deref() != Some(tag) {
-            return Err(protocol("sandbox process tag mismatch"));
-        }
-        Ok(process)
-    }
-
-    pub async fn process(&self, id: &str, process: &str) -> Result<Option<Process>> {
-        let item: Option<Process> = self.lookup(&process_path(id, process, "")?).await?;
-        if item.as_ref().is_some_and(|item| item.id != process) {
-            return Err(protocol("process identity mismatch"));
-        }
-        Ok(item)
-    }
-
-    pub async fn output(&self, id: &str, process: &str, cursor: u64) -> Result<ProcessOutput> {
-        let path = process_path(id, process, "/output")?;
-        let page: OutputPage = receive(self.request(Method::GET, &path).query(&[
-            ("resume_from", &cursor.to_string()[..]),
-            ("max_bytes", OUTPUT_PAGE),
-        ]))
-        .await?;
-        let next = parse_cursor(&page.next_resume_from)?;
-        if next < cursor || (!page.chunks.is_empty() && next == cursor) {
-            return Err(protocol("sandbox output cursor did not advance"));
-        }
-        if let Some(retention) = page.retention
-            && parse_cursor(&retention.oldest_available_cursor)? > cursor
-        {
-            return Err(Fault::Block(
-                "sandbox process output is no longer retained".into(),
-            ));
-        }
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        for chunk in page.chunks {
-            let target = match chunk.stream.as_str() {
-                "stdout" => &mut stdout,
-                "stderr" => &mut stderr,
-                _ => return Err(protocol("unexpected sandbox output stream")),
-            };
-            target.extend(chunk.data);
-        }
-        Ok(ProcessOutput {
-            next,
-            stdout,
-            stderr,
-            exit_code: page.exited.map(|exit| exit.exit_code),
-        })
-    }
-
-    pub async fn cancel(&self, id: &str, process: &str) -> Result<()> {
-        let running = || async {
-            Ok::<_, Fault>(
-                self.process(id, process)
-                    .await?
-                    .is_some_and(|p| p.status != "exited"),
-            )
-        };
-        if !running().await? {
-            return Ok(());
-        }
-        let path = process_path(id, process, "/signal")?;
-        send(
-            self.request(Method::POST, &path)
-                .json(&json!({"signal": "term"})),
-        )
-        .await?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while running().await? {
-            if Instant::now() >= deadline {
-                return self.stop(id).await;
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
-        Ok(())
-    }
-
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
         self.http.request(method, format!("http://localhost{path}"))
     }
@@ -453,15 +291,6 @@ struct Command<'a> {
     cmd: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     working_dir: Option<&'a str>,
-}
-
-#[derive(serde::Serialize)]
-struct StartProcess<'a> {
-    #[serde(flatten)]
-    command: Command<'a>,
-    tag: &'a str,
-    label: &'static str,
-    env: &'a BTreeMap<String, String>,
 }
 
 fn validate_segment(id: &str) -> Result<()> {
@@ -480,11 +309,6 @@ fn validate_segment(id: &str) -> Result<()> {
 fn sandbox_path(id: &str, suffix: &str) -> Result<String> {
     validate_segment(id)?;
     Ok(format!("/v0/sandboxes/{id}{suffix}"))
-}
-
-fn process_path(id: &str, process: &str, suffix: &str) -> Result<String> {
-    validate_segment(process)?;
-    sandbox_path(id, &format!("/processes/{process}{suffix}"))
 }
 
 fn operation_location(response: &Response) -> Result<Option<String>> {
@@ -516,12 +340,6 @@ fn list_query<'a>(filter: &'a str, cursor: Option<&'a str>) -> Vec<(&'a str, &'a
         query.push(("page_cursor", cursor));
     }
     query
-}
-
-fn parse_cursor(cursor: &str) -> Result<u64> {
-    cursor
-        .parse()
-        .map_err(|_| protocol("invalid process output cursor"))
 }
 
 fn decode_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<u8>, D::Error> {

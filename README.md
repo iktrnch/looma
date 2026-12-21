@@ -8,7 +8,7 @@ Looma works through Linear as an assignable software developer. Delegate a Todo 
 
 Use an x86-64 host with hardware virtualization enabled, available `/dev/kvm`, Docker Engine and Docker Compose. Run the Docker Sandboxes daemon under a dedicated host user with access to KVM. Docker documents support for Ubuntu 24.04 and newer. Looma's prebuilt controller targets `linux/amd64`. [Install Docker Sandboxes](https://docs.docker.com/sandboxes-cli/install/)
 
-Pin the host's `docker-sbx` package to [`v0.57.0`](https://github.com/docker/sbx-releases/releases/tag/v0.57.0), revision `9d19048e5ee8fb0caeefbb564ec858260a6ce6dc`. Looma needs local file transfer in addition to the process and lifecycle APIs. This was tested against the Ubuntu 24.04 amd64 release artifact. See [acceptance evidence](ACCEPTANCE.md) for the verified operations and environment.
+Pin the host's `docker-sbx` package to [`v0.57.0`](https://github.com/docker/sbx-releases/releases/tag/v0.57.0), revision `9d19048e5ee8fb0caeefbb564ec858260a6ce6dc`. Looma uses the local lifecycle and file transfer APIs and runs Codex App Server over `sbx exec -i`. This was tested against the Ubuntu 24.04 amd64 release artifact. See [acceptance evidence](ACCEPTANCE.md) for the verified operations and environment.
 
 Run the following as the user who will own the sandbox daemon.
 
@@ -48,7 +48,7 @@ Create a fine-grained personal access token for only the configured repositories
 
 Put [`compose.yml`](compose.yml) and a private copy of [`looma.example.toml`](looma.example.toml) named `settings.toml` in the deployment directory. Fill in the Linear IDs, GitHub repositories and credentials. Omit `linear_project_id` for a team-wide mapping. The same team can have distinct project mappings or one team-wide mapping.
 
-Compose mounts the dedicated directory containing the daemon socket at `/run/looma/sandboxes`. Use the parent directory of the `socket` path from `sbx daemon status --json`. Set `LOOMA_SANDBOX_SOCKET_DIR` in the shell or edit the bind source in `compose.yml` if it differs from the default. If the socket filename differs, update `sandbox.socket` to the corresponding container path. The container runs with UID 1000 by default. For another daemon user, set `LOOMA_UID` to the daemon socket's numeric owner and ensure that UID can read `settings.toml`. Keep its permissions at `0600` and use a stable UID for an existing state volume.
+Compose mounts the dedicated directory containing the daemon socket at `/run/looma/sandboxes`. Use the parent directory of the `socket` path from `sbx daemon status --json`. Set `LOOMA_SANDBOX_SOCKET_DIR` in the shell or edit the bind source in `compose.yml` if it differs from the default. If the socket filename differs, update `sandbox.socket` to the corresponding container path. Compose also mounts the host `sbx` executable read-only. Set `LOOMA_SBX_BINARY` to its absolute path if it is installed outside `/usr/bin/sbx`. Native controller runs resolve `sbx` from `PATH`. The container runs with UID 1000 by default. For another daemon user, set `LOOMA_UID` to the daemon socket's numeric owner and ensure that UID can read `settings.toml`. Keep its permissions at `0600` and use a stable UID for an existing state volume.
 
 ```sh
 chmod 600 settings.toml
@@ -62,7 +62,7 @@ Apalis runs issue steps from a durable SQLite queue. Linear polling discovers de
 
 ### Upgrade an existing controller
 
-Stop the controller and back up its Compose state volume before starting this version. The forward migration keeps the latest checkpoint per issue, including the recorded sandbox, branch, session, pending clarification and PR. It removes the historical workflow audit and operator-control tables. Old pending queue deliveries without a checkpoint are discovered again through Linear Todo. No database reset is required. Take issues out of delegation before upgrading if they were stopped only through the old operator CLI.
+Stop the controller and back up its Compose state volume before starting this version. The existing forward migration keeps the latest checkpoint per issue and removes the historical workflow audit and operator-control tables. Issues previously using `codex exec` start App Server threads on their next turn using the retained sandbox, checkout and workflow context. Old pending queue deliveries without a checkpoint are discovered again through Linear Todo. No database reset is required. Take issues out of delegation before upgrading if they were stopped only through the old operator CLI.
 
 Remove `service.min_free_mb`, `workflow.lease_seconds` and `workflow.max_retry_backoff_seconds` from older settings if present. Active work uses Linear delegation and statuses. Legacy native checkouts remain on disk and require manual recovery before their unpublished work can be moved into a sandbox.
 
@@ -76,10 +76,11 @@ The registered socket path is opened on reconnect. Mount the dedicated daemon di
 
 - Add the desired outcome, acceptance criteria and relevant testing instructions to an issue. Give it a human assignee, delegate it to Looma, and move it to Todo when its blockers are complete.
 - When Looma asks a question, reply in that specific comment thread as the issue's human assignee. An unrelated top-level comment will not resume it.
-- Review and merge the single GitHub PR linked from Linear. If a new version is needed, move the issue to Todo while keeping it delegated. Looma uses the same issue sandbox, branch and PR.
+- Reply directly to clarification comments in Linear as the current issue assignee. Both agents receive the saved answers.
+- Review and merge the single GitHub PR linked from Linear. Looma reads human PR discussion, inline comments and reviews. New comments or requests for changes are delivered to the developer. If a new version is needed, move the issue to Todo while keeping it delegated. Looma uses the same issue sandbox, branch and PR.
 - Move the issue to Canceled or remove its Looma delegation to stop execution and retain its work. A completed issue with a confirmed merged PR is eligible for automatic sandbox deletion. A manually completed issue with no merged PR retains its work.
 
-Only Looma's controller can access the host management socket and its Linear/GitHub credentials. Workers keep their checkouts, package installations, artifacts and Codex sessions on their microVMs. Stopping an idle sandbox ends local processes. Saved files and the sandbox's Docker state survive and development services can be restarted when needed.
+Only Looma's controller can access the host management socket and its Linear/GitHub credentials. Workers keep their checkouts, package installations, artifacts and Codex sessions on their microVMs. Each active issue has one App Server process with separate developer and read-only reviewer threads. The controller resumes saved thread IDs after a process restart. The optional `[codex]` model and reasoning effort provide defaults for both roles. Override them in `[codex.developer]` and `[codex.reviewer]`.
 
 ## Develop and verify
 
