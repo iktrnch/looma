@@ -8,3 +8,6 @@
 # graft's local graph cache — regenerable, not committed (run `graft build`).
 /graft/
 /settings.toml
+
+# Pinned App Server schemas are regenerated with the command in SPEC.md.
+/schemas/

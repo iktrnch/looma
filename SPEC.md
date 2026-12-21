@@ -8,6 +8,31 @@ A single Rust controller runs under Docker Compose. It reads a private `settings
 
 The controller authenticates as a Linear application actor and selects delegated Todo issues by configured team and optional project. Issues with unfinished blockers wait. If Looma tracks a blocker, its PR must be merged, and a blocker in the same repository must have landed on the configured base branch. Apalis limits concurrent issue deliveries and owns durable delivery, acknowledgements, worker heartbeats and retries.
 
+## Codex App Server execution foundation
+
+The App Server binding is available in `looma::codex`. The current controller still uses its existing execution path. A subsequent pass will provision a persistent sandbox per issue and keep the developer and reviewer in separate Codex threads on one App Server connection. The controller will own issue routing, thread identities, review decisions and recovery. The sandbox will retain the checkout and Codex session data. Structured output schemas will constrain reviewer responses, and completion events will supply the terminal turn status.
+
+Use Docker's official Codex kit to create a mountless sandbox and launch App Server over piped standard input and output. Standard error goes to the controller's standard error. Provisioning and starting a connection are separate operations so a later controller can reuse a recorded sandbox by name.
+
+```sh
+sbx secret set openai --oauth
+sbx create --name <sandbox-name> codex
+sbx exec -i --no-progress <sandbox-name> codex app-server --listen stdio://
+```
+
+Docker's OpenAI OAuth proxy supplies inference credentials to the kit. The binding relies on the kit's provider configuration, including `sandboxd`, and consumes pushed rate-limit snapshots. It makes no account or rate-limit discovery calls. Linear and GitHub credentials stay in the controller. Controller-side dynamic tool handlers can use those credentials and return tool results through the typed connection. [Docker Codex kit](https://docs.docker.com/sandboxes-cli/agents/codex/)
+
+The binding targets **Codex 0.179.0**. Regenerate its local schema reference with that exact version. Looma's Serde types project the fields it uses from the generated schemas. Extra fields and unrelated notifications are tolerated. The schema bundle is local generated output and is independent of compilation. [Codex App Server protocol](https://learn.chatgpt.com/docs/app-server?translationFallback=ko-KR), [Codex 0.179.0 release](https://github.com/openai/codex/releases/tag/rust-v0.179.0)
+
+```sh
+codex --version
+codex app-server generate-json-schema --out ./schemas --experimental
+```
+
+`CodexStdio::spawn` completes the initialization handshake with experimental APIs enabled. The binding correlates concurrent replies by request ID and exposes one ordered, bounded stream for typed notifications and server requests. The caller drains it concurrently with RPCs and dispatches tool calls without blocking the stream. Each call provides a single-use typed reply handle. Unsupported server requests receive a method-not-found error. An abandoned or full message stream closes the connection when delivery fails. Pending RPCs fail on disconnect. Explicit shutdown closes the pipes and reaps the subprocess while the sandbox persists.
+
+The foundation supports starting, resuming and reading threads with model, reasoning effort, working directory and permission settings. Thread startup also supports dynamic tool definitions. Turn operations support text input, output schemas, steering and interruption. A turn-start response acknowledges the start, and the completion notification supplies the outcome. Automatic reconnection, resumption of controller work, and developer and reviewer orchestration belong to the integration pass.
+
 ## Workflow
 
 | Phase | Behavior |
