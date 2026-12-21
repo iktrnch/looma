@@ -8,7 +8,6 @@ use crate::{
         Candidate, Git,
         github::{Checks, Forge, Pr},
     },
-    linear::{Issue, Tracker},
 };
 use anyhow::{Context, Result};
 use apalis::prelude::{BackendExt, WorkerBuilder, WorkerBuilderExt};
@@ -23,6 +22,7 @@ use store::{Dispatch, Store, now};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
+use tracker::{Issue, Tracker};
 use types::{Fault, Status, Verdict};
 use uuid::Uuid;
 
@@ -32,6 +32,7 @@ mod job;
 pub mod store;
 #[cfg(test)]
 mod tests;
+pub mod tracker;
 pub mod types;
 mod workflow;
 

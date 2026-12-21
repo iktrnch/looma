@@ -1,0 +1,287 @@
+use super::{BotActor, LinearClient};
+use hmac::{Hmac, KeyInit, Mac};
+use serde::Deserialize;
+use sha2::Sha256;
+use time::OffsetDateTime;
+
+#[derive(Debug, thiserror::Error)]
+pub enum WebhookError {
+    #[error("Linear webhook signing secret is missing")]
+    MissingSecret,
+    #[error("invalid Linear webhook signature")]
+    InvalidSignature,
+    #[error("missing Linear-Delivery header")]
+    MissingDelivery,
+    #[error("invalid Linear webhook payload")]
+    InvalidPayload,
+    #[error("Linear webhook timestamp is outside the 60-second window")]
+    StaleTimestamp,
+    #[error("Linear webhook belongs to a different organization")]
+    WrongOrganization,
+}
+
+#[derive(Debug)]
+pub struct VerifiedLinearEvent {
+    pub delivery_id: String,
+    pub metadata: WebhookMetadata,
+    pub event: LinearEvent,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookMetadata {
+    pub organization_id: String,
+    pub webhook_id: String,
+    pub webhook_timestamp: f64,
+    pub created_at: String,
+    pub actor: Option<WebhookActor>,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WebhookActor {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type")]
+pub enum LinearEvent {
+    Issue(IssueEvent),
+    Comment(CommentEvent),
+    #[serde(rename = "AgentSessionEvent")]
+    Session(Box<AgentSessionEvent>),
+    /// Authenticated delivery for an event category outside these bindings.
+    #[serde(other)]
+    Unsupported,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum EntityAction {
+    Create,
+    Update,
+    Remove,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueEvent {
+    pub action: EntityAction,
+    pub data: WebhookIssue,
+    pub updated_from: Option<IssueChanges>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookIssue {
+    pub id: String,
+    pub identifier: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub assignee_id: Option<String>,
+    pub delegate_id: Option<String>,
+    pub state_id: String,
+    pub team_id: String,
+    pub project_id: Option<String>,
+    pub priority: f64,
+    pub created_at: String,
+    pub updated_at: String,
+    pub archived_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentEvent {
+    pub action: EntityAction,
+    pub data: WebhookComment,
+    pub updated_from: Option<CommentChanges>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookComment {
+    pub id: String,
+    pub issue_id: Option<String>,
+    pub parent_id: Option<String>,
+    pub user_id: Option<String>,
+    pub user: Option<WebhookUser>,
+    pub bot_actor: Option<BotActor>,
+    pub body: String,
+    // Also used in sessions, whose embedded comment snapshots may omit timestamps.
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub edited_at: Option<String>,
+    pub archived_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueChanges {
+    /// The outer option records field presence. The inner option records its old value.
+    #[serde(default, deserialize_with = "previous")]
+    pub delegate_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "previous")]
+    pub assignee_id: Option<Option<String>>,
+    pub state_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentChanges {
+    pub body: Option<String>,
+    #[serde(default, deserialize_with = "previous")]
+    pub edited_at: Option<Option<String>>,
+}
+
+fn previous<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(de).map(Some)
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionAction {
+    Created,
+    Prompted,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSessionEvent {
+    pub action: SessionAction,
+    pub app_user_id: String,
+    pub agent_session: WebhookSession,
+    pub agent_activity: Option<WebhookActivity>,
+    pub prompt_context: Option<String>,
+    pub previous_comments: Option<Vec<WebhookComment>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookSession {
+    pub id: String,
+    pub issue_id: Option<String>,
+    pub issue: Option<SessionIssue>,
+    pub comment_id: Option<String>,
+    pub comment: Option<WebhookComment>,
+    pub source_comment_id: Option<String>,
+    pub creator_id: Option<String>,
+    pub creator: Option<WebhookUser>,
+    pub status: AgentSessionStatus,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebhookActivity {
+    pub id: String,
+    pub agent_session_id: String,
+    pub user_id: String,
+    pub user: WebhookUser,
+    pub content: PromptContent,
+    pub signal: Option<ActivitySignal>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WebhookUser {
+    pub id: String,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SessionIssue {
+    pub id: String,
+    pub identifier: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub url: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentSessionStatus {
+    Active,
+    AwaitingInput,
+    Complete,
+    Error,
+    Pending,
+    Stale,
+    Stopping,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum PromptContent {
+    Prompt {
+        body: String,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ActivitySignal {
+    Stop,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Deserialize)]
+struct WebhookPayload {
+    #[serde(flatten)]
+    metadata: WebhookMetadata,
+    #[serde(flatten)]
+    event: LinearEvent,
+}
+
+impl LinearClient {
+    /// Authenticate the original request bytes before trusting any payload fields.
+    pub fn verify_webhook(
+        &self,
+        signature: &str,
+        delivery_id: &str,
+        body: &[u8],
+    ) -> Result<VerifiedLinearEvent, WebhookError> {
+        let secret = self
+            .webhook_secret
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or(WebhookError::MissingSecret)?;
+        let mut tag = [0; 32];
+        hex::decode_to_slice(signature, &mut tag).map_err(|_| WebhookError::InvalidSignature)?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
+            .expect("HMAC accepts keys of any size");
+        mac.update(body);
+        mac.verify_slice(&tag)
+            .map_err(|_| WebhookError::InvalidSignature)?;
+
+        let WebhookPayload { metadata, event } =
+            serde_json::from_slice(body).map_err(|_| WebhookError::InvalidPayload)?;
+        let now = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+        if (now as f64 - metadata.webhook_timestamp).abs() > 60_000.0 {
+            return Err(WebhookError::StaleTimestamp);
+        }
+        if metadata.organization_id != self.identity().organization_id {
+            return Err(WebhookError::WrongOrganization);
+        }
+        if delivery_id.trim().is_empty() {
+            return Err(WebhookError::MissingDelivery);
+        }
+        Ok(VerifiedLinearEvent {
+            delivery_id: delivery_id.into(),
+            metadata,
+            event,
+        })
+    }
+}

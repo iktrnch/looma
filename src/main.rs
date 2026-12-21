@@ -61,7 +61,7 @@ async fn setup_engine(
         agent::{Codex, sandbox::Sandbox},
         engine::Engine,
         git::{Git, github::Github},
-        linear::Linear,
+        linear::LinearClient,
     };
     use std::sync::Arc;
     let sandbox = Sandbox::new(&cfg.sandbox.socket)?;
@@ -74,7 +74,7 @@ async fn setup_engine(
         .await
         .context("checking Docker-managed Codex authentication")?;
     let linear = Arc::new(
-        Linear::new(
+        LinearClient::new(
             cfg.linear.client_id.clone(),
             cfg.linear.client_secret.clone(),
         )
@@ -82,10 +82,20 @@ async fn setup_engine(
     );
     for r in &cfg.repositories {
         if !r.linear_project_id.is_empty() {
-            linear
-                .project(&r.linear_project_id, &r.linear_team_id)
+            let project = linear
+                .project(&r.linear_project_id)
                 .await
                 .with_context(|| format!("checking Linear scope for {}", r.key))?;
+            anyhow::ensure!(
+                project.id == r.linear_project_id && project.archived_at.is_none(),
+                "expected active Linear project ID for {}",
+                r.key
+            );
+            anyhow::ensure!(
+                project.teams.iter().any(|team| team.id == r.linear_team_id),
+                "team outside configured Linear project for {}",
+                r.key
+            );
         }
     }
     let github = Arc::new(Github::new(cfg.github.token.clone())?);

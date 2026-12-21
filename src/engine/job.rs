@@ -2,11 +2,11 @@ use super::types::{Development, Finding};
 use crate::{
     agent::Role,
     config::{Repo, hash},
+    engine::tracker::{Comment, Issue},
     git::{
         Work,
         github::{Checks, Feedback, Pr},
     },
-    linear::{Comment, Issue},
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

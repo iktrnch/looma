@@ -1,19 +1,36 @@
 use super::*;
+use crate::{
+    config::Repo,
+    engine::{tracker::Tracker, types::Fault},
+};
+use serde_json::{Value, json};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{body_partial_json, body_string_contains, header, method, path},
+    matchers::{body_partial_json, body_string, body_string_contains, header, method, path},
 };
 
-fn client(s: &MockServer) -> Linear {
-    Linear {
-        client: Linear::http_client().unwrap(),
-        endpoint: format!("{}/graphql", s.uri()),
-        oauth: oauth(s),
+fn client(s: &MockServer) -> LinearClient {
+    client_at(&s.uri())
+}
+
+fn client_at(url: &str) -> LinearClient {
+    LinearClient {
+        client: LinearClient::http_client().unwrap(),
+        endpoint: format!("{url}/graphql"),
+        oauth: OAuth {
+            endpoint: format!("{url}/oauth/token"),
+            client_id: "client".into(),
+            client_secret: "secret".into(),
+        },
         credential: Mutex::new(Credential {
             authorization: HeaderValue::from_static("Bearer private-key"),
             renew_at: Instant::now() + Duration::from_secs(3600),
         }),
-        actor: "bot".into(),
+        identity: AppIdentity {
+            user_id: "bot".into(),
+            organization_id: "org".into(),
+        },
+        webhook_secret: None,
     }
 }
 
@@ -38,13 +55,23 @@ fn page(nodes: Value) -> Value {
     json!({"nodes":nodes,"pageInfo":{"hasNextPage":false,"endCursor":null}})
 }
 
+fn comment_data(id: &str, user: &str, parent_id: Option<&str>, body: &str) -> Value {
+    json!({
+        "id":id,"issueId":"issue","parentId":parent_id,"body":body,
+        "createdAt":"2026-12-20T10:30:00Z",
+        "archivedAt":null,
+        "user":{"id":user,"app":user == "bot","active":true},
+        "botActor":null,"externalUser":null,"onBehalfOf":null
+    })
+}
+
 fn issue_data() -> Value {
     json!({"id":"i","identifier":"A-1","team":{"id":"t"},"project":{"id":"p"},"title":"abc","description":null,"assignee":{"id":"human"},
-    "createdAt":"2026","updatedAt":"2026","priority":1.0,"state":{"id":"todo"},
+    "createdAt":"2026","updatedAt":"2026","priority":1.0,"state":{"id":"todo","name":"Todo","type":"unstarted"},
     "delegate":{"id":"bot"},
-    "inverseRelations":page(json!([
-    {"type":"blocks","issue":{"id":"blocker","state":{"type":"completed"},"delegate":{"id":"bot"}}},
-    {"type":"related","issue":{"id":"unrelated"}}
+    "page":page(json!([
+    {"type":"blocks","issue":{"id":"blocker","state":{"id":"done","name":"Done","type":"completed"},"delegate":{"id":"bot"}}},
+    {"type":"related","issue":{"id":"unrelated","state":{"id":"todo","name":"Todo","type":"unstarted"}}}
     ]))})
 }
 
@@ -54,9 +81,9 @@ async fn app_oauth_renews_after_unauthorized_and_reuses_verified_actor() {
     Mock::given(method("POST"))
         .and(path("/oauth/token"))
         .and(header("authorization", "Basic Y2xpZW50OnNlY3JldA=="))
-        .and(body_string_contains("grant_type=client_credentials"))
-        .and(body_string_contains("app%3Aassignable"))
-        .and(body_string_contains("app%3Amentionable"))
+        .and(body_string(
+            "grant_type=client_credentials&scope=read%2Cissues%3Acreate%2Ccomments%3Acreate%2Capp%3Aassignable%2Capp%3Amentionable",
+        ))
         .respond_with(grant("initial", APP_SCOPES))
         .with_priority(1)
         .up_to_n_times(1)
@@ -73,7 +100,7 @@ async fn app_oauth_renews_after_unauthorized_and_reuses_verified_actor() {
             .and(header("authorization", bearer))
             .and(body_string_contains("query Viewer"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "data":{"viewer":{"id":"bot","app":true,"active":true}}
+                "data":{"viewer":{"id":"bot","app":true,"active":true},"organization":{"id":"org"}}
             })))
             .expect(1)
             .mount(&server)
@@ -91,15 +118,15 @@ async fn app_oauth_renews_after_unauthorized_and_reuses_verified_actor() {
         .and(body_string_contains("query Issues"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_json(json!({"data":{"issues":page(json!([issue_data()]))}})),
+                .set_body_json(json!({"data":{"result":page(json!([issue_data()]))}})),
         )
         .expect(2)
         .mount(&server)
         .await;
-    let api = Linear::new_at(format!("{}/graphql", server.uri()), oauth(&server))
+    let api = LinearClient::new_at(format!("{}/graphql", server.uri()), oauth(&server))
         .await
         .unwrap();
-    assert_eq!(api.actor_id(), "bot");
+    assert_eq!(api.identity().user_id, "bot");
     assert!(api.issue("i").await.unwrap().is_some());
     assert!(api.issue("i").await.unwrap().is_some());
 }
@@ -121,8 +148,8 @@ async fn app_oauth_rejects_a_grant_without_delegation_scope_or_an_app_viewer() {
         .mount(&server)
         .await;
     assert!(matches!(
-        Linear::new_at(format!("{}/graphql", server.uri()), oauth(&server)).await,
-        Err(Fault::Block(_))
+        LinearClient::new_at(format!("{}/graphql", server.uri()), oauth(&server)).await,
+        Err(LinearError::Block(_))
     ));
 
     server.reset().await;
@@ -134,14 +161,14 @@ async fn app_oauth_rejects_a_grant_without_delegation_scope_or_an_app_viewer() {
         .and(header("authorization", "Bearer token"))
         .and(body_string_contains("query Viewer"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "data":{"viewer":{"id":"human","app":false,"active":true}}
+            "data":{"viewer":{"id":"human","app":false,"active":true},"organization":{"id":"org"}}
         })))
         .expect(1)
         .mount(&server)
         .await;
     assert!(matches!(
-        Linear::new_at(format!("{}/graphql", server.uri()), oauth(&server)).await,
-        Err(Fault::Block(_))
+        LinearClient::new_at(format!("{}/graphql", server.uri()), oauth(&server)).await,
+        Err(LinearError::Block(_))
     ));
 }
 
@@ -159,12 +186,12 @@ async fn app_oauth_does_not_make_requests_as_a_different_actor_after_expiration(
         .and(header("authorization", "Bearer renewed"))
         .and(body_string_contains("query Viewer"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "data":{"viewer":{"id":"different","app":true,"active":true}}
+            "data":{"viewer":{"id":"different","app":true,"active":true},"organization":{"id":"org"}}
         })))
         .expect(1)
         .mount(&server)
         .await;
-    assert!(matches!(api.issue("i").await, Err(Fault::Block(_))));
+    assert!(matches!(api.issue("i").await, Err(LinearError::Block(_))));
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
 
@@ -188,7 +215,7 @@ async fn scoped_issues_follow_pages_and_only_incoming_blocks() {
         ),
         (json!("next"), page(json!([issue_data()]))),
     ] {
-        Mock::given(method("POST")).and(header("authorization","Bearer private-key")).and(body_partial_json(json!({"variables":{"filter":{"project":{"id":{"eq":"p"}},"team":{"id":{"eq":"t"}},"state":{"id":{"eq":"todo"}},"delegate":{"id":{"eq":"bot"}}},"after":cursor}}))).respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{"issues":issues}}))).expect(1).mount(&s).await;
+        Mock::given(method("POST")).and(header("authorization","Bearer private-key")).and(body_partial_json(json!({"variables":{"filter":{"project":{"id":{"eq":"p"}},"team":{"id":{"eq":"t"}},"state":{"id":{"eq":"todo"}},"delegate":{"id":{"eq":"bot"}}},"after":cursor}}))).respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{"result":issues}}))).expect(1).mount(&s).await;
     }
     let i = c.issues(&repo, "todo").await.unwrap().pop().unwrap();
     assert_eq!(i.priority, 1);
@@ -208,7 +235,7 @@ async fn transition_refuses_human_change_and_replays_already_applied_write() {
         ))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_json(json!({"data":{"issues":page(json!([issue_data()]))}})),
+                .set_body_json(json!({"data":{"result":page(json!([issue_data()]))}})),
         )
         .expect(2)
         .mount(&s)
@@ -231,15 +258,13 @@ async fn dedupes_only_own_publications_and_reuses_id_on_replay() {
     let seen = posted.clone();
     Mock::given(body_string_contains("query Comments"))
         .respond_with(move |_: &Request| {
-            let mut comments =
-                vec![json!({"id":"fake","body":"looma-id\n\nSummary","user":{"id":"human"}})];
+            let mut comments = vec![comment_data("fake", "human", None, "looma-id\n\nSummary")];
             let ids = seen.lock().unwrap();
             if ids.len() > 1 {
-                comments
-                    .push(json!({"id":ids[0],"body":"looma-id\n\nSummary","user":{"id":"bot"}}));
+                comments.push(comment_data(&ids[0], "bot", None, "looma-id\n\nSummary"));
             }
             ResponseTemplate::new(200)
-                .set_body_json(json!({"data":{"issue":{"comments":page(json!(comments))}}}))
+                .set_body_json(json!({"data":{"result":{"page":page(json!(comments))}}}))
         })
         .mount(&s)
         .await;
@@ -251,9 +276,8 @@ async fn dedupes_only_own_publications_and_reuses_id_on_replay() {
                 .unwrap()
                 .to_owned();
             changes.lock().unwrap().push(id.clone());
-            ResponseTemplate::new(200).set_body_json(
-                json!({"data":{"commentCreate":{"success":true,"comment":{"id":id}}}}),
-            )
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"data":{"result":{"success":true,"node":{"id":id}}}}))
         })
         .expect(2)
         .mount(&s)
@@ -282,17 +306,17 @@ async fn rate_limits_and_partial_graphql_errors_are_not_empty_success() {
         .await;
     assert!(matches!(
         c.issue("i").await,
-        Err(Fault::RateLimited(Some(90)))
+        Err(LinearError::RateLimited(Some(90)))
     ));
     s.reset().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(
-            json!({"data":{"issues":page(json!([]))},"errors":[{"message":"private-key"}]}),
+            json!({"data":{"result":page(json!([]))},"errors":[{"message":"private-key"}]}),
         ))
         .mount(&s)
         .await;
     let err = c.issue("i").await.unwrap_err();
-    assert!(matches!(err, Fault::Retry(..)));
+    assert!(matches!(err, LinearError::Retry(..)));
     assert!(!err.to_string().contains("private-key"));
 }
 
@@ -305,7 +329,7 @@ async fn opt_out_before_transition_aborts_without_writing() {
     Mock::given(method("POST"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_json(json!({"data":{"issues":page(json!([opted_out]))}})),
+                .set_body_json(json!({"data":{"result":page(json!([opted_out]))}})),
         )
         .expect(1)
         .mount(&server)
@@ -323,6 +347,7 @@ async fn looks_for_the_first_authorized_reply_to_the_exact_question() {
     let fresh = json!({
         "id":"answer","parentId":"question","issueId":"issue","body":"Use the default",
         "createdAt":"2026-12-20T10:30:00.001Z",
+        "archivedAt":null,
         "user":{"id":"human","app":false,"active":true},
         "botActor":null,"externalUser":null,"onBehalfOf":null
     });
@@ -343,11 +368,9 @@ async fn looks_for_the_first_authorized_reply_to_the_exact_question() {
     newer["createdAt"] = json!("2026-12-20T10:31:00Z");
 
     let root = |children| {
-        json!({"data":{"comment":{
-            "id":"question","issueId":"issue","parentId":null,"archivedAt":null,
-            "createdAt":"2026-12-20T10:30:00Z","user":{"id":"bot"},
-            "children":children
-        }}})
+        let mut comment = comment_data("question", "bot", None, "Which option?");
+        comment["page"] = children;
+        json!({"data":{"result":comment}})
     };
     for (cursor, data) in [
         (
@@ -379,10 +402,358 @@ async fn looks_for_the_first_authorized_reply_to_the_exact_question() {
 }
 
 #[tokio::test]
-async fn doctor_requires_project_team_and_active_scope() {
+async fn reads_project_scope_for_startup_validation() {
     let server = MockServer::start().await;
     let api = client(&server);
-    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{"project":{"id":"p","archivedAt":null,"teams":page(json!([{"id":"t"}]))}}}))).mount(&server).await;
-    api.project("p", "t").await.unwrap();
-    assert!(api.project("p", "wrong").await.is_err());
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{"result":{"id":"p","archivedAt":null,"page":page(json!([{"id":"t"}]))}}}))).mount(&server).await;
+    let project = api.project("p").await.unwrap();
+    assert_eq!(project.id, "p");
+    assert!(project.archived_at.is_none());
+    assert_eq!(project.teams[0].id, "t");
+}
+
+#[tokio::test]
+async fn retrieves_workflow_states_by_team() {
+    let server = MockServer::start().await;
+    Mock::given(body_string_contains("query States"))
+        .and(body_partial_json(
+            json!({"variables":{"id":"team","after":null}}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data":{"result":{"page":page(json!([{"id":"done","name":"Done","type":"completed"}]))}}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let states = client(&server).workflow_states("team").await.unwrap();
+    assert_eq!(
+        (
+            states[0].id.as_str(),
+            states[0].name.as_str(),
+            states[0].kind.as_str()
+        ),
+        ("done", "Done", "completed")
+    );
+}
+
+#[tokio::test]
+async fn updates_issue_status_with_the_state_id() {
+    let server = MockServer::start().await;
+    Mock::given(path("/graphql"))
+        .and(body_string_contains("input:{stateId:$target}"))
+        .and(body_partial_json(
+            json!({"variables":{"id":"issue","target":"done"}}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data":{"result":{"success":true,"node":{"id":"issue","state":{"id":"done"}}}}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert_eq!(
+        client(&server)
+            .update_issue_status("issue", "done")
+            .await
+            .unwrap()
+            .state
+            .id,
+        "done"
+    );
+}
+
+#[tokio::test]
+async fn reads_threaded_comments_and_publishes_replies() {
+    let server = MockServer::start().await;
+    let api = client(&server);
+    let root = comment_data("parent", "bot", None, "Question");
+    let child = comment_data("child", "human", Some("parent"), "Answer");
+    Mock::given(body_string_contains("query Comments"))
+        .and(body_partial_json(
+            json!({"variables":{"id":"issue","after":null}}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data":{"result":{"page":page(json!([root,child]))}}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let comments = api.comments("issue").await.unwrap();
+    assert_eq!(comments[0].user.as_ref().unwrap().id, "bot");
+    assert_eq!(
+        comments[1].parent_id.as_deref(),
+        Some(comments[0].id.as_str())
+    );
+    assert_eq!(comments[1].created_at, "2026-12-20T10:30:00Z");
+
+    Mock::given(body_string_contains("mutation Publish"))
+        .and(body_partial_json(json!({"variables":{"input":{
+            "issueId":"issue","parentId":"parent","body":"Received","doNotSubscribeToIssue":false
+        }}})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data":{"result":{"success":true,"node":{"id":"posted"}}}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let published = api
+        .create_comment(CommentCreate {
+            issue_id: "issue",
+            parent_id: Some("parent"),
+            body: "Received",
+            id: None,
+            do_not_subscribe_to_issue: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(published.id, "posted");
+}
+
+#[tokio::test]
+async fn publishes_the_supported_agent_activity_types() {
+    let server = MockServer::start().await;
+    let api = client(&server);
+    for (content, ephemeral, expected) in [
+        (
+            ActivityContent::Thought { body: "Reading" },
+            true,
+            json!({"ephemeral":true,"content":{"type":"thought","body":"Reading"}}),
+        ),
+        (
+            ActivityContent::Action {
+                action: "Inspect",
+                parameter: "file",
+                result: Some("Found"),
+            },
+            false,
+            json!({"content":{"type":"action","action":"Inspect","parameter":"file","result":"Found"}}),
+        ),
+        (
+            ActivityContent::Response { body: "Done" },
+            false,
+            json!({"content":{"type":"response","body":"Done"}}),
+        ),
+        (
+            ActivityContent::Error { body: "Failed" },
+            false,
+            json!({"content":{"type":"error","body":"Failed"}}),
+        ),
+    ] {
+        let mut expected = expected;
+        expected["agentSessionId"] = json!("session");
+        Mock::given(body_string_contains("mutation CreateActivity"))
+            .and(body_partial_json(json!({"variables":{"input":expected}})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data":{"result":{"success":true,"node":{"id":"activity"}}}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let created = api
+            .create_agent_activity(ActivityCreate {
+                agent_session_id: "session",
+                content,
+                ephemeral,
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.id, "activity");
+    }
+}
+
+fn fixture(kind: &str, action: &str) -> Value {
+    // The original trace is local and contains workspace data. These fixtures retain its wire shape.
+    serde_json::from_str::<Vec<Value>>(include_str!("../../tests/fixtures/linear_webhooks.json"))
+        .unwrap()
+        .into_iter()
+        .find(|body| body["type"] == kind && body["action"] == action)
+        .unwrap()
+}
+
+fn current_webhook(kind: &str, action: &str) -> Value {
+    let mut body = fixture(kind, action);
+    body["webhookTimestamp"] = json!(now_millis());
+    body
+}
+
+fn now_millis() -> i64 {
+    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+const WEBHOOK_SECRET: &str = "test-signing-secret";
+
+fn signature(body: &[u8]) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(WEBHOOK_SECRET.as_bytes()).unwrap();
+    mac.update(body);
+    hex::encode(mac.finalize().into_bytes())
+}
+
+fn verify(
+    api: &LinearClient,
+    body: Value,
+) -> std::result::Result<VerifiedLinearEvent, WebhookError> {
+    let body = serde_json::to_vec_pretty(&body).unwrap();
+    api.verify_webhook(&signature(&body), "delivery", &body)
+}
+
+#[test]
+fn authenticates_exact_webhook_bytes_and_checks_time_organization_and_delivery() {
+    let api = client_at("http://unused");
+    let mut body = current_webhook("Issue", "update");
+    let pretty = serde_json::to_vec_pretty(&body).unwrap();
+    let tag = signature(&pretty);
+    assert!(matches!(
+        api.verify_webhook(&tag, "delivery", &pretty),
+        Err(WebhookError::MissingSecret)
+    ));
+    let api = api.with_webhook_secret(WEBHOOK_SECRET.into());
+    // A fixed signature computed independently of the signing helper above.
+    let stale = br#"{"type":"Unknown","organizationId":"org","webhookId":"hook","createdAt":"2026-01-08T16:33:12Z","webhookTimestamp":1767890000000}"#;
+    assert!(matches!(
+        api.verify_webhook(
+            "8a5c4d37291b9c3872c3f88ddbdc86db9391c868e2701f38a22b971d73a1ad18",
+            "delivery",
+            stale
+        ),
+        Err(WebhookError::StaleTimestamp)
+    ));
+    let valid = api
+        .verify_webhook(&tag, "original-delivery-id", &pretty)
+        .unwrap();
+    assert_eq!(valid.delivery_id, "original-delivery-id");
+    assert_eq!(valid.metadata.webhook_id, "hook");
+    assert_eq!(valid.metadata.actor.unwrap().id.as_deref(), Some("human"));
+    assert!(matches!(
+        api.verify_webhook(&tag, "delivery", &serde_json::to_vec(&body).unwrap()),
+        Err(WebhookError::InvalidSignature)
+    ));
+    assert!(matches!(
+        api.verify_webhook("malformed", "delivery", &pretty),
+        Err(WebhookError::InvalidSignature)
+    ));
+    assert!(matches!(
+        api.verify_webhook(&tag, "", &pretty),
+        Err(WebhookError::MissingDelivery)
+    ));
+
+    for offset in [-61_000, 61_000] {
+        body["webhookTimestamp"] = json!(now_millis() + offset);
+        assert!(matches!(
+            verify(&api, body.clone()),
+            Err(WebhookError::StaleTimestamp)
+        ));
+    }
+    body["webhookTimestamp"] = json!(now_millis());
+    body["organizationId"] = json!("other");
+    assert!(matches!(
+        verify(&api, body),
+        Err(WebhookError::WrongOrganization)
+    ));
+}
+
+#[test]
+fn classifies_issue_comment_and_session_webhooks() {
+    let api = client_at("http://unused").with_webhook_secret(WEBHOOK_SECRET.into());
+
+    let LinearEvent::Issue(issued) = verify(&api, current_webhook("Issue", "create"))
+        .unwrap()
+        .event
+    else {
+        panic!("expected Issue");
+    };
+    assert_eq!(issued.action, EntityAction::Create);
+    assert_eq!(issued.data.delegate_id, None);
+    let LinearEvent::Issue(updated) = verify(&api, current_webhook("Issue", "update"))
+        .unwrap()
+        .event
+    else {
+        panic!("expected Issue");
+    };
+    assert_eq!(updated.action, EntityAction::Update);
+    assert_eq!(updated.data.delegate_id.as_deref(), Some("bot"));
+    assert_eq!(updated.data.assignee_id.as_deref(), Some("human"));
+    assert_eq!(updated.data.state_id, "todo");
+    let previous = updated.updated_from.unwrap();
+    assert_eq!(previous.delegate_id, Some(None));
+
+    let LinearEvent::Comment(reply) = verify(&api, current_webhook("Comment", "create"))
+        .unwrap()
+        .event
+    else {
+        panic!("expected Comment");
+    };
+    assert_eq!(reply.action, EntityAction::Create);
+    assert_eq!(reply.data.parent_id.as_deref(), Some("parent"));
+    assert_eq!(reply.data.user_id.as_deref(), Some("human"));
+    let LinearEvent::Comment(edited) = verify(&api, current_webhook("Comment", "update"))
+        .unwrap()
+        .event
+    else {
+        panic!("expected Comment");
+    };
+    assert_eq!(edited.action, EntityAction::Update);
+    assert_eq!(edited.data.body, "Example comment");
+    let previous = edited.updated_from.unwrap();
+    assert_eq!(previous.body.as_deref(), Some("Previous body"));
+    assert_eq!(previous.edited_at, Some(None));
+
+    for kind in ["Issue", "Comment"] {
+        let mut removed = current_webhook(kind, "create");
+        removed["action"] = json!("remove");
+        assert!(matches!(
+            verify(&api, removed).unwrap().event,
+            LinearEvent::Issue(IssueEvent {
+                action: EntityAction::Remove,
+                ..
+            }) | LinearEvent::Comment(CommentEvent {
+                action: EntityAction::Remove,
+                ..
+            })
+        ));
+    }
+    for (action, expected, status, signal) in [
+        (
+            "created",
+            SessionAction::Created,
+            AgentSessionStatus::Pending,
+            None,
+        ),
+        (
+            "prompted",
+            SessionAction::Prompted,
+            AgentSessionStatus::Stopping,
+            Some(ActivitySignal::Stop),
+        ),
+    ] {
+        let LinearEvent::Session(event) =
+            verify(&api, current_webhook("AgentSessionEvent", action))
+                .unwrap()
+                .event
+        else {
+            panic!("expected AgentSessionEvent");
+        };
+        assert_eq!(event.action, expected);
+        assert_eq!(event.agent_session.status, status);
+        assert_eq!(event.agent_session.issue_id.as_deref(), Some("issue"));
+        assert_eq!(event.prompt_context.is_some(), action == "created");
+        let activity = event.agent_activity.unwrap();
+        assert_eq!(activity.signal, signal);
+        assert!(
+            matches!(activity.content, PromptContent::Prompt { body } if body == "Example prompt")
+        );
+    }
+    let mut ordinary_prompt = current_webhook("AgentSessionEvent", "prompted");
+    ordinary_prompt["agentActivity"]["signal"] = Value::Null;
+    let LinearEvent::Session(event) = verify(&api, ordinary_prompt).unwrap().event else {
+        panic!("expected normal prompt");
+    };
+    assert_eq!(event.action, SessionAction::Prompted);
+    assert_eq!(event.agent_activity.unwrap().signal, None);
+    let unrelated = verify(
+        &api,
+        current_webhook("AppUserNotification", "issueSubscribed"),
+    )
+    .unwrap();
+    assert!(matches!(unrelated.event, LinearEvent::Unsupported));
+    assert_eq!(unrelated.delivery_id, "delivery");
 }
