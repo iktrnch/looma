@@ -60,6 +60,7 @@ impl CodexAppServer {
             "exec",
             "-i",
             "--no-progress",
+            "--",
             sandbox_name,
             "codex",
             "app-server",

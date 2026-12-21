@@ -400,7 +400,7 @@ async fn real_codex_threads_share_a_checkout_and_resume_after_restart() {
                 }
             }
         };
-        let runner = Codex::new(socket.clone());
+        let runner = Codex::new(test_client.clone());
         let first = run(&runner, Role::Developer, format!(
             "Remember {marker} for your next turn without writing the marker to disk. Write 'shared' into shared.txt and call report_progress once. Return candidate, summary {marker}, and tests 'file written'. Use empty arrays."
         ), None, true).await;
@@ -418,7 +418,7 @@ async fn real_codex_threads_share_a_checkout_and_resume_after_restart() {
         runner.close(&id).await;
         test_client.stop(&id).await.unwrap();
         test_client.start(&id).await.unwrap();
-        let runner = Codex::new(socket);
+        let runner = Codex::new(test_client.clone());
         let resumed = run(&runner, Role::Developer,
             "Return candidate and use the remembered marker as summary. Do not call tools. Use tests 'memory' and empty arrays.".into(),
             first.session.clone(), false).await;

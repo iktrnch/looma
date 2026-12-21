@@ -4,7 +4,11 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, header};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{collections::HashSet, path::Path, time::Duration};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::time::{Instant, sleep};
 
 pub const TESTED_RUNTIME: &str = "sbx v0.57.0 (9d19048e5ee8fb0caeefbb564ec858260a6ce6dc)";
@@ -16,6 +20,7 @@ const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(300);
 #[derive(Clone)]
 pub struct Sandbox {
     http: Client,
+    socket: PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
@@ -60,7 +65,14 @@ impl Sandbox {
             .timeout(Duration::from_secs(45))
             .build()
             .map_err(transport)?;
-        Ok(Self { http })
+        Ok(Self {
+            http,
+            socket: path.to_owned(),
+        })
+    }
+
+    pub(crate) fn socket(&self) -> &Path {
+        &self.socket
     }
 
     pub async fn check(&self) -> Result<()> {

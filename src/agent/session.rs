@@ -1,9 +1,8 @@
-use super::{Request, Role, Run, RunEvent, Runner, codex::*};
+use super::{Request, Role, Run, RunEvent, Runner, codex::*, sandbox::Sandbox};
 use crate::engine::types::{Fault, Result};
 use async_trait::async_trait;
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
     sync::{Arc, Mutex},
 };
 use tokio::{
@@ -15,15 +14,15 @@ type Quota = Arc<Mutex<HashMap<Option<String>, RateLimitSnapshot>>>;
 type Slot = Arc<AsyncMutex<Option<Session>>>;
 
 pub struct Codex {
-    socket: PathBuf,
+    sandbox: Sandbox,
     sessions: Mutex<HashMap<String, Slot>>,
     quota: Quota,
 }
 
 impl Codex {
-    pub fn new(socket: PathBuf) -> Self {
+    pub fn new(sandbox: Sandbox) -> Self {
         Self {
-            socket,
+            sandbox,
             sessions: Mutex::default(),
             quota: Arc::default(),
         }
@@ -51,7 +50,12 @@ impl Runner for Codex {
                     if let Some(previous) = session.take() {
                         previous.close().await;
                     }
-                    let (server, messages) = CodexAppServer::spawn_at(&request.sandbox_id, Some(&self.socket)).await.map_err(rpc)?;
+                    // The REST API identifies sandboxes by UUID. Local sbx exec uses the name.
+                    let name = self.sandbox.inspect(&request.sandbox_id).await?
+                        .and_then(|sandbox| sandbox.display_name)
+                        .filter(|name| !name.is_empty())
+                        .ok_or_else(|| Fault::Block("saved sandbox is missing or has no display name".into()))?;
+                    let (server, messages) = CodexAppServer::spawn_at(&name, Some(self.sandbox.socket())).await.map_err(rpc)?;
                     *session = Some(Session::new(server, messages, self.quota.clone()));
                 }
                 session.as_mut().unwrap().execute(&request).await
