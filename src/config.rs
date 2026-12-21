@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
+    net::SocketAddr,
     path::{Path, PathBuf},
 };
 
@@ -62,6 +63,7 @@ impl Default for SandboxConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct Service {
     pub poll_interval_seconds: u64,
+    pub listen: SocketAddr,
     pub workspace_root: PathBuf,
     pub database: PathBuf,
     pub max_concurrent_issues: usize,
@@ -73,6 +75,7 @@ impl Default for Service {
     fn default() -> Self {
         Self {
             poll_interval_seconds: 30,
+            listen: SocketAddr::from(([0, 0, 0, 0], 8080)),
             workspace_root: "/var/lib/looma/git".into(),
             database: "/var/lib/looma/state.sqlite3".into(),
             max_concurrent_issues: 2,
@@ -109,6 +112,8 @@ impl Default for Limits {
 pub struct LinearConfig {
     pub client_id: String,
     pub client_secret: String,
+    #[serde(default)]
+    pub webhook_secret: String,
     pub todo_state: String,
     pub development_state: String,
     pub review_state: String,

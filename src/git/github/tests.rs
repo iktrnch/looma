@@ -269,37 +269,3 @@ fn branch_validation_retains_existing_pull_request_refs() {
     assert!(validate_branch(&repo, "twillom/existing").is_ok());
     assert!(validate_branch(&repo, "other/existing").is_err());
 }
-
-#[tokio::test]
-async fn reads_pull_request_discussion_inline_comments_and_reviews() {
-    let s = MockServer::start().await;
-    let c = Github::at("api-key".into(), &s.uri()).unwrap();
-    get(
-        &s,
-        "issues/7/comments",
-        json!([
-            {"id":1,"body":"Check empty input","user":{"type":"User"}},
-            {"id":2,"body":"Build started","user":{"type":"Bot"}}
-        ]),
-    )
-    .await;
-    get(&s, "pulls/7/comments", json!([
-        {"id":1,"body":"This path still drops values","path":"src/lib.rs","line":17,"user":{"type":"User"}}
-    ])).await;
-    get(
-        &s,
-        "pulls/7/reviews",
-        json!([
-            {"id":1,"body":"","state":"CHANGES_REQUESTED","user":{"type":"User"}}
-        ]),
-    )
-    .await;
-    let feedback = c.feedback(&repo(), 7).await.unwrap();
-    assert_eq!(feedback.len(), 3);
-    assert_eq!(feedback[0].id, "issue-1");
-    assert_eq!(feedback[1].id, "inline-1");
-    assert_eq!(feedback[1].path.as_deref(), Some("src/lib.rs"));
-    assert_eq!(feedback[1].line, Some(17));
-    assert_eq!(feedback[2].id, "review-1");
-    assert_eq!(feedback[2].state.as_deref(), Some("CHANGES_REQUESTED"));
-}

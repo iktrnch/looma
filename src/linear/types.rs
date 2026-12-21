@@ -240,54 +240,9 @@ pub(super) struct MutationResult<T> {
     pub node: Option<T>,
 }
 
-#[derive(Serialize, Default, Clone, Copy)]
-pub(super) struct IssueFilter<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<Equals<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub team: Option<IdFilter<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub project: Option<IdFilter<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub state: Option<IdFilter<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub delegate: Option<IdFilter<'a>>,
-}
-
-impl<'a> IssueFilter<'a> {
-    pub fn by_id(id: &'a str) -> Self {
-        Self {
-            id: Some(Equals { eq: id }),
-            ..Default::default()
-        }
-    }
-}
-
-#[derive(Serialize, Clone, Copy)]
-pub(super) struct Equals<'a> {
-    pub eq: &'a str,
-}
-
-#[derive(Serialize, Clone, Copy)]
-pub(super) struct IdFilter<'a> {
-    pub id: Equals<'a>,
-}
-
-impl<'a> IdFilter<'a> {
-    pub fn new(eq: &'a str) -> Self {
-        Self { id: Equals { eq } }
-    }
-}
-
 #[derive(Serialize)]
-pub(super) struct IssueFilterVariables<'a> {
-    pub filter: IssueFilter<'a>,
-}
-
-#[derive(Serialize)]
-pub(super) struct IssuePageVariables<'a> {
-    pub filter: IssueFilter<'a>,
-    pub after: Option<String>,
+pub(super) struct IssueById<'a> {
+    pub id: &'a str,
 }
 
 #[derive(Deserialize)]

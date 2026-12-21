@@ -1,4 +1,4 @@
-//! Exercise full polls and restart against real Git and SQLite. The three
+//! Exercise issue events, workflow steps and restart against real Git and SQLite. The three
 //! external services are deterministic and observe the same published refs.
 use super::{
     Engine,
@@ -13,7 +13,8 @@ use crate::{
     },
     config::{Config, Repo},
     engine::tracker::{Blocker, Comment, Issue, Tracker},
-    git::github::{Checks, Feedback, Forge, Pr},
+    git::github::{Checks, Forge, Pr},
+    linear::{ActivityContent, IssueNotification},
 };
 use async_trait::async_trait;
 use serde_json::json;
@@ -51,7 +52,11 @@ fn state(name: &str) -> String {
 struct Scenario {
     issue: Issue,
     comments: Vec<Comment>,
-    feedback: Vec<Feedback>,
+    activities: Vec<String>,
+    reply_reads: usize,
+    issue_reads: usize,
+    developer_prompts: Vec<String>,
+    reviewer_prompts: Vec<String>,
     rate_limits: Vec<RateLimitSnapshot>,
     no_edit: bool,
     pr: Option<Pr>,
@@ -71,10 +76,7 @@ struct Scenario {
     post_review_outage: bool,
     deny_pr: bool,
     close_during_rework: bool,
-    moved_at_claim: bool,
-    delayed_first: bool,
     slow_calls: usize,
-    hide_discovery: bool,
     probe_calls: std::collections::HashMap<String, usize>,
     probe_active: usize,
     probe_peak: usize,
@@ -104,24 +106,13 @@ impl Tracker for External {
     fn actor_id(&self) -> &str {
         "looma-actor"
     }
-    async fn issues(&self, _: &Repo, _: &str) -> Result<Vec<Issue>> {
-        let mut s = self.0.lock().unwrap();
-        if s.hide_discovery {
-            return Ok(Vec::new());
-        }
-        let mut page = vec![s.issue.clone()];
-        if s.moved_at_claim {
-            s.issue.state = state("In Review");
-        }
-        if s.delayed_first {
-            page.push(Issue {
-                id: "slow".into(),
-                identifier: "TEST-2".into(),
-                priority: 1,
-                ..s.issue.clone()
-            });
-        }
-        Ok(page)
+    async fn activity(&self, _: &str, content: ActivityContent<'_>) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .activities
+            .push(serde_json::to_string(&content).unwrap());
+        true
     }
     async fn issue(&self, id: &str) -> Result<Option<Issue>> {
         if id.starts_with("probe-") {
@@ -151,15 +142,20 @@ impl Tracker for External {
             sleep(Duration::from_millis(350)).await;
             return Ok(None);
         }
-        let s = self.0.lock().unwrap();
+        let mut s = self.0.lock().unwrap();
         assert_eq!(id, s.issue.id);
+        s.issue_reads += 1;
         Ok(Some(s.issue.clone()))
     }
     async fn comments(&self, _: &str) -> Result<Vec<Comment>> {
-        Ok(self.0.lock().unwrap().comments.clone())
+        let scenario = self.0.lock().unwrap();
+        let mut comments = scenario.comments.clone();
+        comments.extend(scenario.replies.iter().map(|(_, _, reply)| reply.clone()));
+        Ok(comments)
     }
     async fn reply(&self, _: &str, parent: &str, authorized: &str) -> Result<Option<Comment>> {
-        let scenario = self.0.lock().unwrap();
+        let mut scenario = self.0.lock().unwrap();
+        scenario.reply_reads += 1;
         Ok(scenario
             .replies
             .iter()
@@ -184,6 +180,7 @@ impl Tracker for External {
             id: id.clone(),
             body: body.into(),
             ours: true,
+            ..Default::default()
         });
         if s.lose_reply.is_some_and(|needle| body.contains(needle)) {
             s.lose_reply = None;
@@ -210,9 +207,6 @@ fn remote(r: &Repo, branch: &str) -> String {
 
 #[async_trait]
 impl Forge for External {
-    async fn feedback(&self, _: &Repo, _: u64) -> Result<Vec<Feedback>> {
-        Ok(self.0.lock().unwrap().feedback.clone())
-    }
     async fn doctor(&self, _: &Repo) -> Result<()> {
         Ok(())
     }
@@ -309,9 +303,7 @@ impl Runner for External {
         for comment in s.comments.iter().filter(|comment| !comment.ours) {
             assert!(request.prompt.contains(&comment.body));
         }
-        for feedback in &s.feedback {
-            assert!(request.prompt.contains(&feedback.body));
-        }
+
         match request.role {
             Role::Developer => {
                 let mut addressed = vec![];
@@ -339,6 +331,7 @@ impl Runner for External {
                         (s.attempt_ids.len() > 1).then_some(SESSION)
                     );
                 }
+                s.developer_prompts.push(request.prompt.clone());
                 s.developers.push(request.workspace.clone());
                 if s.close_during_rework {
                     s.pr.as_mut().unwrap().closed = true;
@@ -349,6 +342,7 @@ impl Runner for External {
                         format!("revision {}\n", s.developers.len()),
                     )
                     .unwrap();
+                    assert!(request.events.try_send(RunEvent::FilesChanged).is_ok());
                 }
                 if s.developer_questions > 0 {
                     s.developer_questions -= 1;
@@ -363,6 +357,7 @@ impl Runner for External {
                 })
             }
             Role::Reviewer => {
+                s.reviewer_prompts.push(request.prompt.clone());
                 if !s.reviews.is_empty() {
                     assert_eq!(request.resume.as_deref(), Some(REVIEW_SESSION));
                 }
@@ -451,7 +446,11 @@ impl Fixture {
         let external = Arc::new(External(Mutex::new(Scenario {
             issue,
             comments: vec![],
-            feedback: vec![],
+            activities: vec![],
+            reply_reads: 0,
+            issue_reads: 0,
+            developer_prompts: vec![],
+            reviewer_prompts: vec![],
             rate_limits: vec![],
             no_edit: false,
             pr: None,
@@ -471,10 +470,7 @@ impl Fixture {
             post_review_outage: false,
             deny_pr: false,
             close_during_rework: false,
-            moved_at_claim: false,
-            delayed_first: false,
             slow_calls: 0,
-            hide_discovery: false,
             probe_calls: Default::default(),
             probe_active: 0,
             probe_peak: 0,
@@ -508,9 +504,50 @@ impl Fixture {
     async fn job(&self) -> Job {
         self.store.jobs().await.unwrap().pop().expect("no job")
     }
+    fn issue_event(&self) -> IssueNotification {
+        issue_event(&self.scenario().issue)
+    }
+
+    async fn tick(&self, engine: &Engine) -> anyhow::Result<()> {
+        engine.route(self.issue_event()).await?;
+        let issue = self.scenario().issue.id.clone();
+        if let Some(job) = self.store.checkpoint(&issue).await?
+            && let Some(parent) = job
+                .clarification
+                .as_ref()
+                .and_then(|question| question.comment_id.as_deref())
+        {
+            let replies = self.scenario().replies.clone();
+            for (thread, author, _) in &replies {
+                if thread == parent {
+                    engine
+                        .route(comment_event(&issue, Some(thread), author))
+                        .await?;
+                }
+            }
+        }
+        let task = engine
+            .signals
+            .lock()
+            .unwrap()
+            .pending
+            .get(&issue)
+            .map(|wake| wake.task.clone());
+        if let Some(task) = task
+            && let Err(error) = engine.advance(&task, false).await
+            && !matches!(
+                error.downcast_ref::<Fault>(),
+                Some(Fault::Retry(..) | Fault::TurnRetry(..))
+            )
+        {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     async fn until(&self, engine: &Engine, phase: Phase) -> Job {
         for _ in 0..20 {
-            engine.tick().await.unwrap();
+            self.tick(engine).await.unwrap();
             let j = self.job().await;
             if j.phase == phase && j.pending.is_none() && j.desired.is_none() {
                 return j;
@@ -541,7 +578,7 @@ async fn exact_review_rework_restart_human_rework_and_human_merge() {
     };
     drop(engine);
     let engine = f.start().await;
-    engine.tick().await.unwrap();
+    f.tick(&engine).await.unwrap();
     {
         let mut s = f.scenario();
         assert_eq!(s.comments.len(), notifications);
@@ -566,49 +603,108 @@ async fn exact_review_rework_restart_human_rework_and_human_merge() {
     let merged = f.until(&engine, Phase::Merged).await;
     assert!(merged.merged_at.is_some());
     assert_eq!(f.scenario().issue.state, state("Done"));
-    engine.tick().await.unwrap();
+    f.tick(&engine).await.unwrap();
     assert!(f.job().await.cleaned);
     assert!(!merged.work.path.exists());
 }
 
 #[tokio::test]
-async fn delivers_issue_comments_and_applies_pr_feedback_once() {
-    let f = Fixture::new().await;
-    f.scenario().comments.push(Comment {
-        id: "issue-discussion".into(),
-        body: "The index must preserve the original record order.".into(),
-        ours: false,
-    });
+async fn threaded_feedback_gets_a_fresh_review_budget_in_the_same_developer_thread() {
+    let mut f = Fixture::new().await;
+    f.cfg.workflow.max_review_rounds = 1;
     let engine = f.start().await;
-    f.until(&engine, Phase::ReadyForHuman).await;
-    f.scenario().feedback.push(Feedback {
-        id: "review-1".into(),
-        body: "Also cover an empty index.".into(),
-        path: None,
-        line: None,
-        state: Some("CHANGES_REQUESTED".into()),
-    });
-    f.until(&engine, Phase::ReadyForHuman).await;
+    let first = f.until(&engine, Phase::ReadyForHuman).await;
+    let issue = first.issue.id.clone();
     {
-        let mut scenario = f.scenario();
-        assert_eq!(scenario.developers.len(), 2);
-        assert_eq!(scenario.reviews.len(), 2);
-        scenario.no_edit = true;
-        scenario.feedback.push(Feedback {
-            id: "issue-2".into(),
-            body: "Is there a test for an empty index now?".into(),
-            path: None,
-            line: None,
-            state: None,
+        let mut s = f.scenario();
+        s.comments.push(Comment {
+            id: "root".into(),
+            body: "Which record order?".into(),
+            ours: true,
+            author_id: Some("looma-actor".into()),
+            ..Default::default()
+        });
+        s.comments.push(Comment {
+            id: "issue-discussion".into(),
+            body: "The index must preserve the original record order.".into(),
+            parent_id: Some("root".into()),
+            author_id: Some("human".into()),
+            ..Default::default()
         });
     }
+    engine
+        .route(comment_event(&issue, Some("root"), "human"))
+        .await
+        .unwrap();
+    let second = f.until(&engine, Phase::ReadyForHuman).await;
+    assert_eq!(first.session, second.session);
+    assert_eq!(second.round, 1);
+    let s = f.scenario();
+    assert_eq!(s.reviews.len(), 2);
+    assert_eq!(s.creates, 1);
+    let context: serde_json::Value =
+        serde_json::from_str(s.developer_prompts[1].split_once('\n').unwrap().1).unwrap();
+    let thread = context["issue_comments"].as_array().unwrap();
+    assert_eq!(thread[0]["id"], "root");
+    assert_eq!(thread[0]["body"], "Which record order?");
+    assert_eq!(thread[1]["parent_id"], thread[0]["id"]);
+    assert_eq!(thread[1]["author_id"], "human");
+    assert!(
+        thread[1]["body"]
+            .as_str()
+            .unwrap()
+            .contains("preserve the original record order")
+    );
+}
+
+#[tokio::test]
+async fn human_feedback_requires_fresh_review_even_without_a_new_commit() {
+    let f = Fixture::new().await;
     let engine = f.start().await;
-    f.until(&engine, Phase::ReadyForHuman).await;
-    engine.tick().await.unwrap();
+    let first = f.until(&engine, Phase::ReadyForHuman).await;
+    {
+        let mut scenario = f.scenario();
+        scenario.no_edit = true;
+        scenario.comments.push(Comment {
+            id: "feedback".into(),
+            body: "Confirm that empty input is covered.".into(),
+            ..Default::default()
+        });
+    }
+    engine
+        .route(comment_event(&first.issue.id, None, "human"))
+        .await
+        .unwrap();
+    let latest = f.until(&engine, Phase::ReadyForHuman).await;
+    assert_eq!(latest.head, first.head);
+    assert_eq!(latest.reviewer_thread, first.reviewer_thread);
+    assert_eq!(latest.session, first.session);
     let scenario = f.scenario();
-    assert_eq!(scenario.developers.len(), 3);
     assert_eq!(scenario.reviews.len(), 2);
+    assert_eq!(scenario.reviews[0], scenario.reviews[1]);
     assert_eq!(scenario.creates, 1);
+}
+
+#[tokio::test]
+async fn a_new_review_cycle_completes_the_session_once_on_the_same_head() {
+    let f = Fixture::new().await;
+    let engine = f.start().await;
+    let initial = f.until(&engine, Phase::ReadyForHuman).await;
+    f.scenario().no_edit = true;
+    f.scenario().issue.state = state("Todo");
+    let revised = f.until(&engine, Phase::ReadyForHuman).await;
+    f.tick(&engine).await.unwrap();
+    assert_eq!(initial.head, revised.head);
+    let scenario = f.scenario();
+    assert_eq!(scenario.reviews.len(), 2);
+    assert_eq!(
+        scenario
+            .activities
+            .iter()
+            .filter(|activity| { activity.contains("independent review and CI passed") })
+            .count(),
+        2
+    );
 }
 
 #[tokio::test]
@@ -627,13 +723,13 @@ async fn quota_reset_releases_agent_dispatch_across_controller_restart() {
         credits: None,
     });
     let engine = f.start().await;
-    engine.tick().await.unwrap();
-    engine.tick().await.unwrap();
+    f.tick(&engine).await.unwrap();
+    f.tick(&engine).await.unwrap();
     assert_eq!(f.store.cooldown("Codex").await.unwrap(), Some(reset));
     assert!(f.scenario().developers.is_empty());
     f.scenario().rate_limits.clear();
     let engine = f.start().await;
-    engine.tick().await.unwrap();
+    f.tick(&engine).await.unwrap();
     assert!(f.scenario().developers.is_empty());
     while super::now() < reset {
         sleep(Duration::from_millis(50)).await;
@@ -668,7 +764,7 @@ async fn ci_budget_requires_explicit_requeue() {
     let engine = f.start().await;
     let blocked = f.until(&engine, Phase::Blocked).await;
     assert_eq!(f.scenario().issue.state, state("Blocked"));
-    engine.tick().await.unwrap();
+    f.tick(&engine).await.unwrap();
     {
         let mut s = f.scenario();
         assert_eq!(s.developers.len(), 1);
@@ -692,33 +788,39 @@ async fn stale_verdict_never_opens_human_review() {
 }
 
 #[tokio::test]
-async fn restart_after_uncertain_comment_reconciles_before_dispatch() {
+async fn restart_after_uncertain_clarification_post_reuses_the_comment_and_thread() {
     let f = Fixture::new().await;
-    f.scenario().lose_reply = Some("");
-    let engine = f.start().await;
-    for _ in 0..4 {
-        engine.tick().await.unwrap();
-        if f.scenario().lose_reply.is_none() {
-            break;
-        }
+    {
+        let mut scenario = f.scenario();
+        scenario.developer_questions = 1;
+        scenario.lose_reply = Some("Clarification required");
     }
+    let engine = f.start().await;
+    f.tick(&engine).await.unwrap();
     drop(engine);
     let interrupted = f.job().await;
-    let notice = interrupted.pending.as_ref().unwrap().clone();
-    assert!(f.scenario().developers.is_empty());
-    // Advance the persisted deadline without relying on wall clock sleeps.
-    f.store.save(&interrupted).await.unwrap();
+    let marker = &interrupted.pending.as_ref().unwrap().marker;
     let engine = f.start().await;
+    let waiting = f.until(&engine, Phase::WaitingForHuman).await;
+    let question = waiting.clarification.unwrap();
+    assert_eq!(waiting.session, interrupted.session);
+    reply(
+        &f,
+        question.comment_id.as_deref().unwrap(),
+        "human",
+        false,
+        "Use stable ordering.",
+    );
     f.until(&engine, Phase::ReadyForHuman).await;
     let s = f.scenario();
     assert_eq!(
         s.comments
             .iter()
-            .filter(|c| c.body.contains(&notice.marker))
+            .filter(|c| c.body.contains(marker))
             .count(),
         1
     );
-    assert_eq!(s.developers.len(), 1);
+    assert_eq!(s.developers.len(), 2);
     assert_eq!(s.reviews.len(), 1);
 }
 
@@ -731,7 +833,7 @@ async fn new_base_invalidates_approval_and_requires_current_checks() {
     git(upstream, &["commit", "--allow-empty", "-m", "advance main"]);
     f.scenario().pending_ci = true;
     for _ in 0..3 {
-        engine.tick().await.unwrap();
+        f.tick(&engine).await.unwrap();
     }
     let waiting = f.job().await;
     assert_ne!(waiting.phase, Phase::ReadyForHuman);
@@ -754,7 +856,7 @@ async fn scheduler_waits_for_scope_and_dependency_proof() {
     let f = Fixture::new().await;
     let engine = f.start().await;
     f.scenario().issue.delegate = None;
-    engine.tick().await.unwrap();
+    f.tick(&engine).await.unwrap();
     assert!(f.store.jobs().await.unwrap().is_empty());
     {
         let mut s = f.scenario();
@@ -764,7 +866,7 @@ async fn scheduler_waits_for_scope_and_dependency_proof() {
             completed: false,
         });
     }
-    engine.tick().await.unwrap();
+    f.tick(&engine).await.unwrap();
     assert!(f.scenario().developers.is_empty());
     f.scenario().issue.blockers[0].completed = true;
     f.until(&engine, Phase::ReadyForHuman).await;
@@ -777,7 +879,7 @@ async fn recover_approved_review_before_readiness_without_rerunning() {
     f.scenario().lose_reply = Some("checked all changes");
     let engine = f.start().await;
     for _ in 0..6 {
-        engine.tick().await.unwrap();
+        f.tick(&engine).await.unwrap();
         if f.scenario().lose_reply.is_none() {
             break;
         }
@@ -839,7 +941,7 @@ async fn exhausted_review_cap_does_not_run_the_developer_again() {
     f.scenario().request_change = true;
     let engine = f.start().await;
     let blocked = f.until(&engine, Phase::Blocked).await;
-    engine.tick().await.unwrap();
+    f.tick(&engine).await.unwrap();
     let s = f.scenario();
     assert_eq!(s.issue.state, state("Blocked"));
     assert_eq!(s.developers.len(), 1);
@@ -858,7 +960,7 @@ async fn durable_review_replayed_after_post_review_pr_outage() {
     f.scenario().post_review_outage = true;
     let engine = f.start().await;
     for _ in 0..6 {
-        engine.tick().await.unwrap();
+        f.tick(&engine).await.unwrap();
         if !f.scenario().post_review_outage {
             break;
         }
@@ -894,7 +996,7 @@ async fn persistent_pr_permission_failure_still_delivers_linear_intervention() {
     f.until(&engine, Phase::AwaitingCI).await;
     f.scenario().deny_pr = true;
     f.until(&engine, Phase::Blocked).await;
-    engine.tick().await.unwrap();
+    f.tick(&engine).await.unwrap();
     let s = f.scenario();
     assert_eq!(s.issue.state, state("Blocked"));
     assert_eq!(
@@ -910,9 +1012,20 @@ async fn persistent_pr_permission_failure_still_delivers_linear_intervention() {
 #[tokio::test]
 async fn fresh_claim_respects_concurrent_human_move_to_review() {
     let f = Fixture::new().await;
-    f.scenario().moved_at_claim = true;
     let engine = f.start().await;
-    engine.tick().await.unwrap();
+    engine.route(f.issue_event()).await.unwrap();
+    f.scenario().issue.state = state("In Review");
+    let task = engine
+        .signals
+        .lock()
+        .unwrap()
+        .pending
+        .values()
+        .next()
+        .unwrap()
+        .task
+        .clone();
+    engine.advance(&task, false).await.unwrap();
     let s = f.scenario();
     assert_eq!(s.issue.state, state("In Review"));
     assert!(s.developers.is_empty());
@@ -924,11 +1037,21 @@ async fn slow_first_reconciliation_cannot_starve_next_job_in_daemon() {
     let mut f = Fixture::new().await;
     f.cfg.service.max_concurrent_issues = 1;
     f.cfg.service.poll_interval_seconds = 1;
-    f.scenario().delayed_first = true;
     let engine = f.start().await;
+    let mut slow = f.scenario().issue.clone();
+    slow.id = "slow".into();
+    slow.priority = 1;
+    engine
+        .event_sender()
+        .send(issue_event(&slow))
+        .await
+        .unwrap();
+    let events = engine.event_sender();
     let stop = CancellationToken::new();
     let cancel = stop.clone();
     let daemon = tokio::spawn(async move { engine.run(cancel).await });
+    wait_for(&f, |scenario| scenario.slow_calls == 1).await;
+    events.send(f.issue_event()).await.unwrap();
     let progress = timeout(Duration::from_secs(5), async {
         while f.scenario().developers.is_empty() {
             sleep(Duration::from_millis(25)).await;
@@ -937,7 +1060,6 @@ async fn slow_first_reconciliation_cannot_starve_next_job_in_daemon() {
     .await;
     stop.cancel();
     daemon.await.unwrap().unwrap();
-    assert!(f.scenario().slow_calls >= 1);
     progress.expect("the first slow job starved all other work");
 }
 
@@ -970,7 +1092,7 @@ async fn failed_rerun_after_readiness_triggers_reviewed_rework() {
     let engine = f.start().await;
     f.until(&engine, Phase::ReadyForHuman).await;
     f.scenario().pending_ci = true;
-    engine.tick().await.unwrap();
+    f.tick(&engine).await.unwrap();
     f.scenario().pending_ci = false;
     f.scenario().fail_ci = true;
     f.until(&engine, Phase::ReadyForHuman).await;
@@ -985,8 +1107,8 @@ async fn changed_spec_during_dependency_wait_invalidates_saved_run() {
     let f = Fixture::new().await;
     let engine = f.start().await;
     f.scenario().lose_reply = Some("checked all changes");
-    engine.tick().await.unwrap();
-    engine.tick().await.unwrap();
+    f.tick(&engine).await.unwrap();
+    f.tick(&engine).await.unwrap();
     let j = f.job().await;
     assert!(j.approved_spec.is_some());
     assert!(j.pending.is_some());
@@ -999,7 +1121,7 @@ async fn changed_spec_during_dependency_wait_invalidates_saved_run() {
             completed: false,
         });
     }
-    engine.tick().await.unwrap();
+    f.tick(&engine).await.unwrap();
     f.scenario().issue.blockers.clear();
     f.until(&engine, Phase::ReadyForHuman).await;
     assert_eq!(f.scenario().reviews.len(), 2);
@@ -1015,7 +1137,7 @@ async fn close_during_development_prevents_second_push() {
         s.close_during_rework = true;
         s.issue.state = state("In Progress");
     }
-    engine.tick().await.unwrap();
+    f.tick(&engine).await.unwrap();
     assert_eq!(
         remote(&f.cfg.repositories[0], &j.work.branch),
         j.head.unwrap()
@@ -1034,7 +1156,7 @@ async fn failing_manual_sync_does_not_repeat_requeue() {
     f.until(&engine, Phase::Blocked).await;
     f.scenario().issue.state = state("In Progress");
     for _ in 0..4 {
-        engine.tick().await.unwrap();
+        f.tick(&engine).await.unwrap();
     }
     assert_eq!(f.scenario().issue.state, state("Blocked"));
 }
@@ -1069,7 +1191,7 @@ async fn early_merge(native_done: bool) {
     }
     let engine = f.start().await;
     for _ in 0..3 {
-        engine.tick().await.unwrap();
+        f.tick(&engine).await.unwrap();
     }
     let j = f.job().await;
     assert_eq!(j.phase, Phase::Merged);
@@ -1108,6 +1230,9 @@ fn reply(f: &Fixture, parent: &str, user: &str, ours: bool, body: &str) {
             id,
             body: body.into(),
             ours,
+            parent_id: Some(parent.into()),
+            author_id: Some(user.into()),
+            ..Default::default()
         },
     ));
 }
@@ -1129,12 +1254,12 @@ async fn resumes_two_developer_questions_and_a_reviewer_question_across_restarts
     reply(&f, &first_id, "different-user", false, "unauthorized");
     reply(&f, &first_id, "human", true, "automation");
     let engine = f.start().await;
-    engine.tick().await.unwrap();
+    f.tick(&engine).await.unwrap();
     assert_eq!(f.job().await.phase, Phase::WaitingForHuman);
     assert_eq!(f.scenario().developers.len(), 1);
 
     reply(&f, &first_id, "human", false, "First answer");
-    engine.tick().await.unwrap();
+    f.tick(&engine).await.unwrap();
     assert_eq!(f.job().await.phase, Phase::Developing);
     let engine = f.start().await;
     let second = f
@@ -1145,11 +1270,11 @@ async fn resumes_two_developer_questions_and_a_reviewer_question_across_restarts
     let second_id = second.comment_id.unwrap();
     assert_ne!(first_id, second_id);
     assert_eq!(second.session, SESSION);
-    engine.tick().await.unwrap();
+    f.tick(&engine).await.unwrap();
     assert_eq!(f.scenario().developers.len(), 2);
 
     reply(&f, &second_id, "human", false, "Second answer");
-    engine.tick().await.unwrap();
+    f.tick(&engine).await.unwrap();
     let review = f
         .until(&engine, Phase::WaitingForHuman)
         .await
@@ -1175,13 +1300,48 @@ async fn resumes_two_developer_questions_and_a_reviewer_question_across_restarts
 }
 
 #[tokio::test]
+async fn an_edited_clarification_supersedes_the_old_answer_for_both_threads() {
+    let f = Fixture::new().await;
+    f.scenario().developer_questions = 1;
+    let engine = f.start().await;
+    let waiting = f.until(&engine, Phase::WaitingForHuman).await;
+    let parent = waiting.clarification.unwrap().comment_id.unwrap();
+    reply(&f, &parent, "human", false, "Use ascending order.");
+    let initial = f.until(&engine, Phase::ReadyForHuman).await;
+
+    f.scenario().replies[0].2.body = "Use descending order.".into();
+    // Model an edited comment arriving after the original answer was checkpointed.
+    let engine = f.start().await;
+    engine
+        .route(comment_event(&initial.issue.id, Some(&parent), "human"))
+        .await
+        .unwrap();
+    let revised = f.until(&engine, Phase::ReadyForHuman).await;
+    assert_eq!(revised.session, initial.session);
+    assert_eq!(revised.reviewer_thread, initial.reviewer_thread);
+    let scenario = f.scenario();
+    for prompt in [
+        scenario.developer_prompts.last().unwrap(),
+        scenario.reviewer_prompts.last().unwrap(),
+    ] {
+        let context: serde_json::Value =
+            serde_json::from_str(prompt.split_once('\n').unwrap().1).unwrap();
+        assert_eq!(
+            context["clarifications"][0]["answer"],
+            "Use descending order."
+        );
+        assert!(!prompt.contains("Use ascending order."));
+    }
+}
+
+#[tokio::test]
 async fn todo_requeue_preserves_undelivered_review_findings() {
     let f = Fixture::new().await;
     f.scenario().request_change = true;
     f.scenario().lose_reply = Some("drops the second record");
     let engine = f.start().await;
     for _ in 0..5 {
-        engine.tick().await.unwrap();
+        f.tick(&engine).await.unwrap();
         if f.scenario().lose_reply.is_none() {
             break;
         }
@@ -1223,7 +1383,6 @@ async fn wait_for(f: &Fixture, predicate: impl Fn(&Scenario) -> bool) {
 async fn apalis_retries_failed_delivery_and_enforces_worker_capacity() {
     let mut f = Fixture::new().await;
     f.cfg.service.max_concurrent_issues = 2;
-    f.scenario().hide_discovery = true;
     let engine = f.start().await;
     let repo = &f.cfg.repositories[0].key;
     for issue in ["probe-retry", "probe-first", "probe-second", "probe-third"] {
@@ -1246,7 +1405,6 @@ async fn apalis_retries_failed_delivery_and_enforces_worker_capacity() {
 #[tokio::test]
 async fn apalis_recovers_orphaned_delivery_after_controller_restart() {
     let f = Fixture::new().await;
-    f.scenario().hide_discovery = true;
     let first = f.start().await;
     let issue = "probe-orphan";
     let repo = &f.cfg.repositories[0].key;
@@ -1271,12 +1429,14 @@ async fn apalis_recovers_orphaned_delivery_after_controller_restart() {
 }
 
 #[tokio::test]
-async fn awaiting_a_human_reply_releases_the_only_worker() {
+async fn clarification_wait_releases_the_worker_and_only_a_matching_event_resumes_the_thread() {
     let mut f = Fixture::new().await;
     f.cfg.service.max_concurrent_issues = 1;
     f.cfg.service.poll_interval_seconds = 1;
     f.scenario().developer_questions = 1;
     let engine = f.start().await;
+    let events = engine.event_sender();
+    events.send(f.issue_event()).await.unwrap();
     let stop = CancellationToken::new();
     let daemon = tokio::spawn({
         let stop = stop.clone();
@@ -1296,6 +1456,49 @@ async fn awaiting_a_human_reply_releases_the_only_worker() {
     .await;
     assert_eq!(f.job().await.phase, Phase::WaitingForHuman);
     assert!(f.scenario().pr.is_none());
+    let waiting = f.job().await;
+    let parent = waiting.clarification.unwrap().comment_id.unwrap();
+    let issue = waiting.issue.id;
+    let reads = f.scenario().issue_reads;
+    sleep(Duration::from_millis(1100)).await;
+    assert_eq!(f.scenario().issue_reads, reads);
+    assert_eq!(f.scenario().reply_reads, 0);
+
+    f.scenario().replies.push((
+        parent.clone(),
+        "human".into(),
+        Comment {
+            id: "answer".into(),
+            body: "Use stable ordering.".into(),
+            ours: false,
+            ..Default::default()
+        },
+    ));
+    events
+        .send(comment_event(&issue, Some(&parent), "teammate"))
+        .await
+        .unwrap();
+    events
+        .send(comment_event(&issue, Some("another-thread"), "human"))
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(350)).await;
+    assert_eq!(f.job().await.phase, Phase::WaitingForHuman);
+    assert_eq!(f.scenario().reply_reads, 0);
+
+    events
+        .send(comment_event(&issue, Some(&parent), "human"))
+        .await
+        .unwrap();
+    wait_for(&f, |s| {
+        s.comments
+            .iter()
+            .any(|c| c.body.contains("PR ready for human review"))
+    })
+    .await;
+    assert_eq!(f.job().await.session, waiting.session);
+    assert!(f.scenario().developer_prompts[1].contains("Use stable ordering."));
+    assert_eq!(f.scenario().reply_reads, 1);
     stop.cancel();
     daemon.await.unwrap().unwrap();
 }
@@ -1315,10 +1518,9 @@ async fn enqueue(f: &Fixture, issue: &str, repo: &str) {
 }
 
 #[tokio::test]
-async fn duplicate_discovery_keeps_one_active_apalis_delivery() {
+async fn repeated_scheduling_keeps_one_active_apalis_delivery() {
     let mut f = Fixture::new().await;
     f.cfg.service.poll_interval_seconds = 1;
-    f.scenario().hide_discovery = true;
     let engine = f.start().await;
     let repo = &f.cfg.repositories[0].key;
     enqueue(&f, "probe-orphan", repo).await;
@@ -1369,6 +1571,8 @@ async fn restart_during_development(graceful: bool) {
     let entered = Arc::new(tokio::sync::Notify::new());
     f.scenario().pause_turn = Some(entered.clone());
     let engine = f.start().await;
+    let events = engine.event_sender();
+    events.send(f.issue_event()).await.unwrap();
     let shutdown = CancellationToken::new();
     let first = tokio::spawn({
         let shutdown = shutdown.clone();
@@ -1475,6 +1679,8 @@ async fn removing_delegation_interrupts_an_active_turn() {
     let entered = Arc::new(tokio::sync::Notify::new());
     f.scenario().pause_turn = Some(entered.clone());
     let engine = f.start().await;
+    let events = engine.event_sender();
+    events.send(f.issue_event()).await.unwrap();
     let stop = CancellationToken::new();
     let daemon = tokio::spawn({
         let stop = stop.clone();
@@ -1484,6 +1690,7 @@ async fn removing_delegation_interrupts_an_active_turn() {
         .await
         .unwrap();
     f.scenario().issue.delegate = None;
+    events.send(f.issue_event()).await.unwrap();
     timeout(Duration::from_secs(5), async {
         while f.job().await.phase != Phase::Cancelled {
             sleep(Duration::from_millis(25)).await;
@@ -1494,6 +1701,7 @@ async fn removing_delegation_interrupts_an_active_turn() {
     assert!(f.scenario().developers.is_empty());
     assert!(f.scenario().pr.is_none());
     f.scenario().issue.delegate = Some("looma-actor".into());
+    events.send(f.issue_event()).await.unwrap();
     wait_for(&f, |s| {
         s.comments
             .iter()
@@ -1503,4 +1711,117 @@ async fn removing_delegation_interrupts_an_active_turn() {
     stop.cancel();
     daemon.await.unwrap().unwrap();
     assert_eq!(f.scenario().creates, 1);
+}
+
+fn issue_event(issue: &Issue) -> IssueNotification {
+    IssueNotification::IssueChanged {
+        issue: serde_json::from_value(json!({
+            "id":issue.id,"identifier":issue.identifier,"title":issue.title,
+            "description":issue.description,"stateId":issue.state,"teamId":issue.team,
+            "projectId":issue.project,"delegateId":issue.delegate,
+            "assigneeId":issue.assignee,"priority":issue.priority,
+            "createdAt":issue.created,"updatedAt":"2026-01-08T16:33:12.000Z"
+        }))
+        .unwrap(),
+        removed: false,
+        state_changed: false,
+        human_routing_change: false,
+    }
+}
+
+fn comment_event(issue: &str, parent: Option<&str>, author: &str) -> IssueNotification {
+    IssueNotification::CommentChanged {
+        issue_id: issue.into(),
+        author_id: author.into(),
+        parent_id: parent.map(str::to_owned),
+    }
+}
+
+#[tokio::test]
+async fn delegated_backlog_waits_for_todo_and_related_events_schedule_one_job() {
+    let f = Fixture::new().await;
+    f.scenario().issue.state = state("Backlog");
+    let mut unrelated = f.scenario().issue.clone();
+    unrelated.id = "unrelated".into();
+    unrelated.state = state("Todo");
+    unrelated.team = "other-team".into();
+    let engine = f.start().await;
+    let events = engine.event_sender();
+    let stop = CancellationToken::new();
+    let daemon = tokio::spawn({
+        let stop = stop.clone();
+        async move { engine.run(stop).await }
+    });
+    events.send(issue_event(&unrelated)).await.unwrap();
+    events.send(f.issue_event()).await.unwrap();
+    sleep(Duration::from_millis(350)).await;
+    assert!(f.store.jobs().await.unwrap().is_empty());
+    assert_eq!(f.scenario().issue_reads, 0);
+
+    f.scenario().issue.state = state("Todo");
+    for _ in 0..5 {
+        events.send(f.issue_event()).await.unwrap();
+    }
+    wait_for(&f, |s| {
+        s.activities
+            .iter()
+            .any(|activity| activity.contains("pull request is linked"))
+    })
+    .await;
+    stop.cancel();
+    daemon.await.unwrap().unwrap();
+    let scenario = f.scenario();
+    assert_eq!(scenario.developers.len(), 1);
+    assert_eq!(scenario.reviews.len(), 1);
+    assert_eq!(scenario.creates, 1);
+    assert!(
+        scenario
+            .activities
+            .iter()
+            .any(|activity| activity.contains("Edited files"))
+    );
+    assert!(
+        scenario
+            .activities
+            .iter()
+            .any(|activity| activity.contains("Independent review started"))
+    );
+}
+
+#[tokio::test]
+async fn agent_session_stop_interrupts_the_active_codex_turn_and_holds_the_issue() {
+    let mut f = Fixture::new().await;
+    f.cfg.service.poll_interval_seconds = 1;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    f.scenario().pause_turn = Some(entered.clone());
+    let issue = f.scenario().issue.id.clone();
+    let engine = f.start().await;
+    let events = engine.event_sender();
+    let stop = CancellationToken::new();
+    let daemon = tokio::spawn({
+        let stop = stop.clone();
+        async move { engine.run(stop).await }
+    });
+    events.send(f.issue_event()).await.unwrap();
+    timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    events
+        .send(IssueNotification::StopRequested { issue_id: issue })
+        .await
+        .unwrap();
+    wait_for(&f, |s| {
+        s.activities
+            .iter()
+            .any(|activity| activity.contains("Stopped."))
+    })
+    .await;
+    assert_eq!(f.job().await.phase, Phase::Cancelled);
+    events.send(f.issue_event()).await.unwrap();
+    sleep(Duration::from_millis(1100)).await;
+    assert!(f.scenario().developers.is_empty());
+    assert!(f.scenario().pr.is_none());
+    assert_eq!(f.scenario().attempt_ids.len(), 1);
+    stop.cancel();
+    daemon.await.unwrap().unwrap();
 }

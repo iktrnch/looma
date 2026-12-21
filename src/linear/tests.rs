@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    config::Repo,
-    engine::{tracker::Tracker, types::Fault},
-};
+use crate::engine::{tracker::Tracker, types::Fault};
 use serde_json::{Value, json};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
@@ -31,6 +28,7 @@ fn client_at(url: &str) -> LinearClient {
             organization_id: "org".into(),
         },
         webhook_secret: None,
+        sessions: Default::default(),
     }
 }
 
@@ -196,28 +194,30 @@ async fn app_oauth_does_not_make_requests_as_a_different_actor_after_expiration(
 }
 
 #[tokio::test]
-async fn scoped_issues_follow_pages_and_only_incoming_blocks() {
-    let s = MockServer::start().await;
-    let c = client(&s);
-    let repo = Repo {
-        key: "k".into(),
-        linear_team_id: "t".into(),
-        linear_project_id: "p".into(),
-        github_repo: "x/y".into(),
-        clone_url: "".into(),
-        base_branch: "main".into(),
-        required_checks: vec![],
-    };
-    for (cursor, issues) in [
+async fn issue_lookup_follows_relation_pages_and_distinguishes_the_delegate() {
+    let server = MockServer::start().await;
+    let mut issue = issue_data();
+    let relations = issue["page"].take();
+    issue["page"] = json!({"nodes":[],"pageInfo":{"hasNextPage":true,"endCursor":"more"}});
+    for (query, variables, result) in [
+        ("query Issues", json!({"id":"i"}), json!({"nodes":[issue]})),
         (
-            Value::Null,
-            json!({"nodes":[],"pageInfo":{"hasNextPage":true,"endCursor":"next"}}),
+            "query Incoming",
+            json!({"id":"i","after":"more"}),
+            json!({"page":relations}),
         ),
-        (json!("next"), page(json!([issue_data()]))),
     ] {
-        Mock::given(method("POST")).and(header("authorization","Bearer private-key")).and(body_partial_json(json!({"variables":{"filter":{"project":{"id":{"eq":"p"}},"team":{"id":{"eq":"t"}},"state":{"id":{"eq":"todo"}},"delegate":{"id":{"eq":"bot"}}},"after":cursor}}))).respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{"result":issues}}))).expect(1).mount(&s).await;
+        Mock::given(body_string_contains(query))
+            .and(body_partial_json(json!({"variables":variables})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"data":{"result":result}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
     }
-    let i = c.issues(&repo, "todo").await.unwrap().pop().unwrap();
+    let i = client(&server).issue("i").await.unwrap().unwrap();
+    let i = crate::engine::tracker::Issue::try_from(i).unwrap();
     assert_eq!(i.priority, 1);
     assert_eq!(i.assignee.as_deref(), Some("human"));
     assert_eq!(i.delegate.as_deref(), Some("bot"));
@@ -230,9 +230,7 @@ async fn transition_refuses_human_change_and_replays_already_applied_write() {
     let s = MockServer::start().await;
     let c = client(&s);
     Mock::given(method("POST"))
-        .and(body_partial_json(
-            json!({"variables":{"filter":{"id":{"eq":"i"}}}}),
-        ))
+        .and(body_partial_json(json!({"variables":{"id":"i"}})))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(json!({"data":{"result":page(json!([issue_data()]))}})),
@@ -756,4 +754,109 @@ fn classifies_issue_comment_and_session_webhooks() {
     .unwrap();
     assert!(matches!(unrelated.event, LinearEvent::Unsupported));
     assert_eq!(unrelated.delivery_id, "delivery");
+}
+
+#[tokio::test]
+async fn webhook_route_forwards_only_workflow_notifications_and_keeps_session_progress_best_effort()
+{
+    use std::sync::Arc;
+    let server = MockServer::start().await;
+    for (body, status) in [
+        ("listening for issue updates", 200),
+        ("brief outage", 503),
+        ("working again", 200),
+    ] {
+        Mock::given(body_string_contains("mutation CreateActivity"))
+            .and(body_string_contains(body))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+                "data":{"result":{"success":true,"node":{"id":"activity"}}}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let api = Arc::new(client(&server).with_webhook_secret(WEBHOOK_SECRET.into()));
+    let (events, mut received) = tokio::sync::mpsc::channel(8);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/webhooks/linear", listener.local_addr().unwrap());
+    let router = webhook_router(api.clone(), events);
+    let serving = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let http = reqwest::Client::new();
+    let send = async |payload: Value, valid: bool, status: u16| {
+        let body = serde_json::to_vec_pretty(&payload).unwrap();
+        let signature = if valid {
+            signature(&body)
+        } else {
+            "invalid".into()
+        };
+        let response = http
+            .post(&url)
+            .header("Linear-Signature", signature)
+            .header("Linear-Delivery", "delivery-1")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status);
+        assert!(response.bytes().await.unwrap().is_empty());
+    };
+
+    send(current_webhook("Issue", "update"), false, 404).await;
+    send(
+        current_webhook("AppUserNotification", "issueSubscribed"),
+        true,
+        200,
+    )
+    .await;
+    send(current_webhook("Issue", "update"), true, 200).await;
+    assert!(matches!(
+        received.try_recv().unwrap(),
+        IssueNotification::IssueChanged {
+            removed: false,
+            human_routing_change: true,
+            ..
+        }
+    ));
+
+    let mut own = current_webhook("Comment", "create");
+    own["data"]["userId"] = json!("bot");
+    send(own, true, 200).await;
+    let mut reaction = current_webhook("Comment", "update");
+    reaction["updatedFrom"] = json!({"reactionData": {}});
+    send(reaction, true, 200).await;
+    assert!(received.try_recv().is_err());
+    send(current_webhook("Comment", "update"), true, 200).await;
+    assert!(
+        matches!(received.try_recv().unwrap(), IssueNotification::CommentChanged { author_id, .. } if author_id == "human")
+    );
+
+    send(current_webhook("AgentSessionEvent", "created"), true, 200).await;
+    assert!(received.try_recv().is_err());
+    assert!(
+        !api.issue_activity(
+            "issue",
+            ActivityContent::Thought {
+                body: "brief outage"
+            }
+        )
+        .await
+    );
+    assert!(
+        api.issue_activity(
+            "issue",
+            ActivityContent::Thought {
+                body: "working again"
+            }
+        )
+        .await
+    );
+    let mut stale_stop = current_webhook("AgentSessionEvent", "prompted");
+    stale_stop["agentSession"]["id"] = json!("older-session");
+    send(stale_stop, true, 200).await;
+    send(current_webhook("AgentSessionEvent", "prompted"), true, 200).await;
+    assert!(
+        matches!(received.try_recv().unwrap(), IssueNotification::StopRequested { issue_id } if issue_id == "issue")
+    );
+    assert!(received.try_recv().is_err());
+    serving.abort();
 }

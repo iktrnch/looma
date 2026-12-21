@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    events::{STOPPED, Wake},
+    tracker::Comment,
+    *,
+};
 
 fn block(reason: impl Into<String>) -> anyhow::Error {
     Fault::Block(reason.into()).into()
@@ -66,8 +70,19 @@ impl Engine {
         self.store.save(j).await
     }
 
-    pub(super) async fn step(&self, j: &mut Job, r: &Repo, s: &States) -> Result<()> {
-        let issue = self.tracker.issue(&j.issue.id).await?;
+    pub(super) async fn step(
+        &self,
+        j: &mut Job,
+        r: &Repo,
+        s: &States,
+        wake: Option<&Wake>,
+    ) -> Result<()> {
+        let stopped = self.signals.lock().unwrap().stopped.contains(&j.issue.id);
+        let issue = if wake.is_some() && !stopped {
+            self.tracker.issue(&j.issue.id).await?
+        } else {
+            Some(j.issue.clone())
+        };
         let missing = issue.is_none();
         let issue = issue.unwrap_or_else(|| j.issue.clone());
         if j.target != r.base_branch || j.remote != r.github_repo {
@@ -76,7 +91,7 @@ impl Engine {
         let changed = issue.state != j.issue.state && j.desired.as_ref() != Some(&issue.state);
         let material = spec(&j.issue) != spec(&issue);
         let delegated = !missing && self.scoped(&issue, r);
-        let inactive = !delegated || s.terminal.contains(&issue.state);
+        let inactive = stopped || !delegated || s.terminal.contains(&issue.state);
         j.issue = issue;
         if inactive && !matches!(j.phase, Merged | Cancelled) {
             self.park(j).await?;
@@ -84,6 +99,10 @@ impl Engine {
             j.attempt = None;
             j.pending = None;
             j.desired = None;
+            if stopped {
+                self.store.save(j).await?;
+                self.tracker.activity(&j.issue.id, STOPPED).await;
+            }
         }
         if j.phase == Blocked && !changed && (j.pending.is_some() || j.desired.is_some()) {
             return self.flush(j, r).await;
@@ -115,6 +134,7 @@ impl Engine {
                 j.desired = None;
                 j.clarification = None;
                 self.store.save(j).await?;
+                self.wake_dependents(&j.issue.id).await?;
             } else if j.pr.as_ref().is_some_and(|pr| pr.closed)
                 && !matches!(j.phase, Cancelled | Blocked)
             {
@@ -136,7 +156,7 @@ impl Engine {
             }
             return Ok(());
         }
-        if inactive {
+        if inactive || j.phase == Cancelled && wake.is_none() {
             return Ok(());
         }
         if j.issue.state == s.blocked {
@@ -162,6 +182,7 @@ impl Engine {
             j.rework();
             j.round = 0;
             j.ci_rounds = 0;
+            j.external_rework = requeue || material;
             if material {
                 j.feedback = None;
                 j.findings.clear();
@@ -186,58 +207,44 @@ impl Engine {
             return Ok(());
         }
 
-        if j.phase == Claimed {
+        let first_comments = if j.phase == Claimed {
             if j.issue.state != s.todo {
                 return Err(Fault::Changed.into());
             }
+            let comments = self.conversation(&j.issue.id).await?;
             j.phase = Developing;
-            j.notice("**Implementation started**".into());
+            j.desired = Some(s.dev.clone());
+            Some(comments)
+        } else {
+            None
+        };
+        if wake.is_some_and(|wake| !wake.comments.is_empty())
+            && matches!(
+                j.phase,
+                Developing | Reviewing | Publishing | AwaitingCI | ReadyForHuman
+            )
+        {
+            if j.attempt.take().is_some() {
+                self.park(j).await?;
+            }
+            if j.phase == ReadyForHuman {
+                j.pending = None;
+            }
+            j.rework();
+            j.external_rework = true;
+            j.round = 0;
+            j.findings.clear();
             j.desired = Some(s.dev.clone());
         }
         self.flush(j, r).await?;
-        if matches!(
-            j.phase,
-            Developing | Reviewing | Publishing | AwaitingCI | ReadyForHuman
-        ) {
-            self.pr_feedback(j, r, s).await?;
-        }
         match j.phase {
-            WaitingForHuman => self.poll_reply(j, r, s).await,
-            Developing => self.develop(j, r, s).await,
+            WaitingForHuman => self.resume_reply(j, r, s, wake).await,
+            Developing => self.develop(j, r, first_comments).await,
             Reviewing => self.review(j, r, s).await,
-            Publishing => self.publish(j, r).await,
+            Publishing => self.publish(j, r, s).await,
             AwaitingCI | ReadyForHuman => self.gate(j, r, s).await,
             _ => Ok(()),
         }
-    }
-
-    async fn pr_feedback(&self, j: &mut Job, r: &Repo, s: &States) -> Result<()> {
-        let Some(pr) = &j.pr else {
-            return Ok(());
-        };
-        let feedback = self.forge.feedback(r, pr.number).await?;
-        let actionable = feedback.iter().any(|entry| {
-            !j.pr_feedback.contains(entry)
-                && (entry.state.as_deref() == Some("CHANGES_REQUESTED")
-                    || (!entry.body.trim().is_empty()
-                        && matches!(entry.state.as_deref(), None | Some("COMMENTED"))))
-        });
-        if j.pr_feedback == feedback {
-            return Ok(());
-        }
-        j.pr_feedback = feedback;
-        if actionable && j.attempt.take().is_some() {
-            self.park(j).await?;
-        }
-        if actionable && j.phase != Developing {
-            let approved = j.approved_spec.clone();
-            j.rework();
-            j.approved_spec = approved;
-            j.external_rework = true;
-            j.desired = Some(s.dev.clone());
-        }
-        self.store.save(j).await?;
-        self.flush(j, r).await
     }
 
     async fn provision(&self, j: &mut Job) -> Result<()> {
@@ -254,7 +261,7 @@ impl Engine {
             {
                 j.answers.push(job::Answer {
                     question: question.question.clone(),
-                    answer: self.clean(&answer.body),
+                    reply_id: Some(answer.id.clone()),
                 });
             }
             self.store.save(j).await?;
@@ -297,10 +304,25 @@ impl Engine {
         });
         j.attempt = None;
         j.phase = WaitingForHuman;
-        self.flush(j, r).await
+        self.flush(j, r).await?;
+        self.tracker
+            .activity(
+                &j.issue.id,
+                ActivityContent::Thought {
+                    body: "Waiting for a reply to the clarification comment on this issue.",
+                },
+            )
+            .await;
+        Ok(())
     }
 
-    async fn poll_reply(&self, j: &mut Job, r: &Repo, s: &States) -> Result<()> {
+    async fn resume_reply(
+        &self,
+        j: &mut Job,
+        r: &Repo,
+        s: &States,
+        wake: Option<&Wake>,
+    ) -> Result<()> {
         let question = j
             .clarification
             .as_ref()
@@ -308,31 +330,38 @@ impl Engine {
         let (Some(parent), Some(author)) = (&question.comment_id, &j.issue.assignee) else {
             return Ok(());
         };
-        if let Some(answer) = self.tracker.reply(&j.issue.id, parent, author).await? {
+        if wake.is_some_and(|wake| {
+            wake.comments
+                .contains(&(Some(parent.clone()), author.clone()))
+        }) && let Some(answer) = self.tracker.reply(&j.issue.id, parent, author).await?
+        {
             let current = self.live(j, r).await?;
             if current.assignee.as_ref() != Some(author) {
                 return Err(Fault::Changed.into());
             }
-            let (phase, status) = match question.role {
-                Role::Developer => (Developing, &s.dev),
-                Role::Reviewer => (Reviewing, &s.review),
+            let (phase, desired) = match question.role {
+                Role::Developer => (Developing, Some(s.dev.clone())),
+                Role::Reviewer => (Reviewing, None),
             };
+            let role = question.role;
+            let thread = question.session.clone();
             j.answers.push(job::Answer {
                 question: question.question.clone(),
-                answer: self.clean(&answer.body),
+                reply_id: Some(answer.id.clone()),
             });
             j.clarification = Some(Clarification {
                 answer: Some(answer),
                 ..question.clone()
             });
+            *j.thread(role) = Some(thread);
             j.phase = phase;
-            j.desired = Some(status.clone());
+            j.desired = desired;
             self.flush(j, r).await?;
         }
         Ok(())
     }
 
-    async fn develop(&self, j: &mut Job, r: &Repo, s: &States) -> Result<()> {
+    async fn develop(&self, j: &mut Job, r: &Repo, comments: Option<Vec<Comment>>) -> Result<()> {
         if j.round >= self.cfg.workflow.max_review_rounds && !j.external_rework {
             return Err(block("review limit reached"));
         }
@@ -356,15 +385,14 @@ impl Engine {
             j.base = Some(current.base);
             j.approved_spec = None;
             j.phase = Reviewing;
-            j.desired = Some(s.review.clone());
-            return self.flush(j, r).await;
+            return Ok(());
         }
         if self.codex_paused().await? {
             return Ok(());
         }
         self.provision(j).await?;
         self.git.prepare(r, &j.work).await?;
-        let run = self.execute(j, r, None).await?;
+        let run = self.execute(j, r, None, comments).await?;
         let mut dev = types::development(&run.output)?;
         dev.redact(|value| self.clean(value));
         match dev.status {
@@ -377,22 +405,8 @@ impl Engine {
             Status::Candidate => {}
         }
         let candidate = self.git.candidate(r, &j.work, true).await?;
-        if j.pr.as_ref().is_some_and(|pr| pr.head == candidate.head) {
-            if j.external_rework
-                && j.base.as_ref() == Some(&candidate.base)
-                && j.approved_spec.as_deref() == Some(&spec(&j.issue))
-            {
-                j.external_rework = false;
-                j.attempt = None;
-                j.clarification = None;
-                j.phase = AwaitingCI;
-                j.since = now();
-                j.desired = Some(s.review.clone());
-                return self.flush(j, r).await;
-            }
-            if !j.external_rework {
-                return Err(block("rework produced no new commit"));
-            }
+        if !j.external_rework && j.pr.as_ref().is_some_and(|pr| pr.head == candidate.head) {
+            return Err(block("rework produced no new commit"));
         }
         j.approved_spec = None;
         j.external_rework = false;
@@ -402,8 +416,7 @@ impl Engine {
         j.head = Some(candidate.head);
         j.base = Some(candidate.base);
         j.phase = Reviewing;
-        j.desired = Some(s.review.clone());
-        self.flush(j, r).await
+        Ok(())
     }
 
     async fn review(&self, j: &mut Job, r: &Repo, s: &States) -> Result<()> {
@@ -426,7 +439,7 @@ impl Engine {
             j.clarification = None;
             j.base = Some(candidate.base.clone());
         }
-        let run = self.execute(j, r, Some(&candidate)).await?;
+        let run = self.execute(j, r, Some(&candidate), None).await?;
         let mut review = types::review(&run.output, &candidate.head, &candidate.base)?;
         review.redact(|value| self.clean(value));
         let after = self.git.candidate(r, &j.work, false).await?;
@@ -482,12 +495,14 @@ impl Engine {
         match verdict {
             Verdict::Approved => {
                 j.approved_spec = Some(spec(&j.issue));
+                j.last_ready = None;
                 if j.pr
                     .as_ref()
                     .is_some_and(|pr| pr.head == candidate.head && pr.base == candidate.base)
                 {
                     j.phase = AwaitingCI;
                     j.since = now();
+                    j.desired = Some(s.review.clone());
                 } else {
                     j.phase = Publishing;
                 }
@@ -506,12 +521,15 @@ impl Engine {
         }
         self.flush(j, r).await?;
         if j.phase == Blocked {
+            self.tracker.activity(&j.issue.id, ActivityContent::Error {
+                body: "Independent review blocked the change. See the issue comment for details.",
+            }).await;
             self.park(j).await?;
         }
         Ok(())
     }
 
-    async fn publish(&self, j: &mut Job, r: &Repo) -> Result<()> {
+    async fn publish(&self, j: &mut Job, r: &Repo, s: &States) -> Result<()> {
         self.provision(j).await?;
         let candidate = self.git.candidate(r, &j.work, false).await?;
         if j.head.as_ref() != Some(&candidate.head) {
@@ -561,6 +579,7 @@ impl Engine {
         j.pr = Some(pr);
         j.phase = AwaitingCI;
         j.since = now();
+        j.desired = Some(s.review.clone());
         self.flush(j, r).await?;
         Ok(())
     }
@@ -610,11 +629,18 @@ impl Engine {
             return Err(block("current PR lacks matching independent approval"));
         }
         let ready_key = (pr.head.clone(), pr.base.clone());
-        if j.last_ready.as_ref() != Some(&ready_key) {
+        let newly_ready = j.last_ready.as_ref() != Some(&ready_key);
+        if newly_ready {
             j.notice(format!("**PR ready for human review**\n\n{}\n\nReviewed `{}` against `{}`. Required checks passed: {}.", pr.url, pr.head, pr.base, r.required_checks.join(", ")));
             j.last_ready = Some(ready_key);
         }
         j.phase = ReadyForHuman;
-        self.flush(j, r).await
+        self.flush(j, r).await?;
+        if newly_ready {
+            self.tracker.activity(&j.issue.id, ActivityContent::Response {
+                body: "Implementation, independent review and CI passed. The pull request is linked on the issue.",
+            }).await;
+        }
+        Ok(())
     }
 }

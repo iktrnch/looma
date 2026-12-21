@@ -15,7 +15,7 @@ cargo test --all-features
 cargo build --release
 ```
 
-The standard suite excludes the three opt-in live tests. The mock suite uses local TCP/Unix listeners, fake external services, temporary SQLite and Git repositories. It covers review before publication, exact candidate binding, CI rework on one PR, OAuth renewal and delegated discovery, threaded clarification, restart recovery, shared quota resets, and PR feedback replay. A scripted stdio peer exercises App Server turn recovery and dynamic tool calls. Run it in an environment that allows local listener binds.
+The standard suite excludes the three opt-in live tests. The mock suite uses local TCP/Unix listeners, fake external services, temporary SQLite and Git repositories. It covers review before publication, exact candidate binding, CI rework on one PR, OAuth renewal, authenticated webhook routing, delegated Todo dispatch, threaded clarification, Linear feedback, session cancellation, restart recovery and shared quota resets. A scripted stdio peer exercises App Server turn recovery and dynamic tool calls. Run it in an environment that allows local listener binds.
 
 ## Opt-in live checks
 

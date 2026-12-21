@@ -4,6 +4,7 @@ use reqwest::{
     header::{AUTHORIZATION, HeaderValue},
 };
 use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 use std::{collections::HashSet, future::Future};
 
 macro_rules! comment_fields {
@@ -18,9 +19,8 @@ macro_rules! relation_page {
     };
 }
 const ISSUES: &str = concat!(
-    "query Issues($filter:IssueFilter!, $after:String) {
-      result: issues(filter:$filter, first:20, after:$after) {
-        pageInfo { hasNextPage endCursor }
+    "query Issues($id:ID!) {
+      result: issues(filter:{id:{eq:$id}}, first:2) {
         nodes {
           id identifier title description priority createdAt
           team { id } project { id } state { id name type } assignee { id } delegate { id }
@@ -97,51 +97,19 @@ impl LinearClient {
         pages(None, |after| self.page(QUERY, team_id, after)).await
     }
 
-    /// Lists issues delegated to the authenticated app. Filters may further narrow the result.
-    pub async fn delegated_issues(
-        &self,
-        team_id: Option<&str>,
-        project_id: Option<&str>,
-        state_id: Option<&str>,
-    ) -> Result<Vec<Issue>> {
-        let filter = IssueFilter {
-            team: team_id.map(IdFilter::new),
-            project: project_id.map(IdFilter::new),
-            state: state_id.map(IdFilter::new),
-            delegate: Some(IdFilter::new(&self.identity.user_id)),
-            ..Default::default()
-        };
-        let nodes = self.issue_pages(filter).await?;
-        let mut issues = Vec::new();
-        for node in nodes {
-            issues.push(self.issue_with_relations(node).await?);
-        }
-        Ok(issues)
-    }
-
     pub async fn issue(&self, id: &str) -> Result<Option<Issue>> {
         // The connection returns no results when the issue is archived or loses visibility.
-        let mut nodes = self.issue_pages(IssueFilter::by_id(id)).await?;
-        let Some(node) = nodes.pop() else {
+        let nodes = self
+            .execute::<Nodes<NodePage<Issue, IssueRelation>>>(ISSUES, IssueById { id })
+            .await?
+            .nodes;
+        let mut nodes = nodes.into_iter();
+        let Some(node) = nodes.next() else {
             return Ok(None);
         };
-        if !nodes.is_empty() || node.node.id != id {
+        if node.node.id != id || nodes.next().is_some() {
             return Err(malformed());
         }
-        self.issue_with_relations(node).await.map(Some)
-    }
-
-    async fn issue_pages(
-        &self,
-        filter: IssueFilter<'_>,
-    ) -> Result<Vec<NodePage<Issue, IssueRelation>>> {
-        pages(None, |after| {
-            self.execute(ISSUES, IssuePageVariables { filter, after })
-        })
-        .await
-    }
-
-    async fn issue_with_relations(&self, node: NodePage<Issue, IssueRelation>) -> Result<Issue> {
         const QUERY: &str = concat!(
             "query Incoming($id:String!, $after:String) {
               result: issue(id:$id) { page: inverseRelations(first:50,after:$after) {",
@@ -150,19 +118,16 @@ impl LinearClient {
         );
         let mut issue = node.node;
         issue.incoming_relations =
-            pages(Some(node.page), |after| self.page(QUERY, &issue.id, after)).await?;
-        Ok(issue)
+            pages(Some(node.page), |after| self.page(QUERY, id, after)).await?;
+        Ok(Some(issue))
     }
 
     pub async fn issue_status(&self, id: &str) -> Result<Option<IssueStatus>> {
-        const QUERY: &str = "query Current($filter:IssueFilter!) {
-          result: issues(filter:$filter,first:1) { nodes { id delegate { id } state { id } } }
+        const QUERY: &str = "query Current($id:ID!) {
+          result: issues(filter:{id:{eq:$id}},first:1) { nodes { id delegate { id } state { id } } }
         }";
-        let vars = IssueFilterVariables {
-            filter: IssueFilter::by_id(id),
-        };
         Ok(self
-            .execute::<Nodes<_>>(QUERY, vars)
+            .execute::<Nodes<_>>(QUERY, IssueById { id })
             .await?
             .nodes
             .into_iter()
@@ -226,6 +191,152 @@ impl LinearClient {
           result: agentActivityCreate(input:$input) { success node: agentActivity { id } }
         }";
         self.mutate(QUERY, MutationVariables { input }).await
+    }
+    /// Publish a best-effort activity for the current session on an issue.
+    pub async fn issue_activity(&self, issue: &str, content: ActivityContent<'_>) -> bool {
+        let session = self.sessions.lock().unwrap().get(issue).cloned();
+        match session {
+            Some(session) => self.post_activity(&session, content).await,
+            None => false,
+        }
+    }
+
+    pub(super) async fn post_activity(&self, session: &str, content: ActivityContent<'_>) -> bool {
+        let request = self.create_agent_activity(ActivityCreate {
+            agent_session_id: session,
+            content,
+            ephemeral: false,
+        });
+        match tokio::time::timeout(std::time::Duration::from_secs(3), request).await {
+            Ok(Ok(_)) => return true,
+            Ok(Err(error)) => tracing::warn!(%error, "Could not publish Linear session activity"),
+            Err(_) => tracing::warn!("Linear session activity timed out"),
+        }
+        false
+    }
+
+    pub async fn authorized_reply(
+        &self,
+        issue: &str,
+        parent: &str,
+        author: &str,
+    ) -> Result<Option<Comment>> {
+        use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+        fn comment_time(value: &str) -> Result<OffsetDateTime> {
+            OffsetDateTime::parse(value, &Rfc3339)
+                .map_err(|_| LinearError::Retry("invalid Linear comment timestamp".into(), None))
+        }
+
+        if author.is_empty() || author == self.identity().user_id {
+            return Ok(None);
+        }
+        let thread = self.comment_thread(parent).await?;
+        let root = thread.root;
+        if root.id != parent
+            || root.issue_id.as_deref() != Some(issue)
+            || root.parent_id.is_some()
+            || root.archived_at.is_some()
+            || !root
+                .user
+                .is_some_and(|user| user.id == self.identity().user_id)
+        {
+            return Err(LinearError::Block(
+                "Linear clarification thread is unavailable or does not belong to this issue"
+                    .into(),
+            ));
+        }
+        let created = comment_time(&root.created_at)?;
+        let mut best: Option<(OffsetDateTime, Comment)> = None;
+        for reply in thread.replies.into_iter().filter(|reply| {
+            reply.parent_id.as_deref() == Some(parent)
+                && reply.issue_id.as_deref() == Some(issue)
+                && reply
+                    .user
+                    .as_ref()
+                    .is_some_and(|user| user.id == author && !user.app && user.active)
+                && reply.bot_actor.is_none()
+                && reply.external_user.is_none()
+                && reply.on_behalf_of.is_none()
+        }) {
+            let at = comment_time(&reply.created_at)?;
+            if at > created
+                && reply.id != parent
+                && !reply.body.trim().is_empty()
+                && best
+                    .as_ref()
+                    .is_none_or(|(previous, comment)| (at, &reply.id) < (*previous, &comment.id))
+            {
+                best = Some((at, reply));
+            }
+        }
+        Ok(best.map(|(_, reply)| reply))
+    }
+
+    pub async fn publish_comment(&self, id: &str, marker: &str, body: &str) -> Result<String> {
+        if let Some(existing) = self.comments(id).await?.into_iter().find(|comment| {
+            comment
+                .user
+                .as_ref()
+                .is_some_and(|user| user.id == self.identity().user_id)
+                && comment.body.lines().next() == Some(marker)
+        }) {
+            return Ok(existing.id);
+        }
+        // Linear accepts a caller-provided UUIDv4. Reuse it even before the write is visible.
+        let hash = Sha256::digest(format!("{id}\0{marker}"));
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&hash[..16]);
+        let uuid = uuid::Builder::from_random_bytes(bytes)
+            .into_uuid()
+            .to_string();
+        let comment = self
+            .create_comment(CommentCreate {
+                issue_id: id,
+                body,
+                parent_id: None,
+                id: Some(&uuid),
+                do_not_subscribe_to_issue: true,
+            })
+            .await?;
+        if comment.id != uuid {
+            return Err(LinearError::Retry(
+                "Linear returned an unexpected comment ID".into(),
+                None,
+            ));
+        }
+        Ok(uuid)
+    }
+
+    pub async fn transition_delegated_issue(
+        &self,
+        id: &str,
+        expected: &str,
+        target: &str,
+    ) -> Result<()> {
+        // Linear has no compare-and-swap. Verify the live state before updating it.
+        let current = self.issue_status(id).await?.ok_or(LinearError::Changed)?;
+        if current.id != id
+            || !current
+                .delegate
+                .is_some_and(|user| user.id == self.identity().user_id)
+        {
+            return Err(LinearError::Changed);
+        }
+        match current.state.id.as_str() {
+            state if state == target => return Ok(()),
+            state if state == expected => {}
+            _ => return Err(LinearError::Changed),
+        }
+        let updated = self.update_issue_status(id, target).await?;
+        if updated.id != id {
+            return Err(LinearError::Retry(
+                "Linear returned an unexpected issue ID".into(),
+                None,
+            ));
+        }
+        (updated.state.id == target)
+            .then_some(())
+            .ok_or(LinearError::Changed)
     }
 }
 

@@ -55,6 +55,7 @@ impl Agent {
 pub enum RunEvent {
     Thread(String, oneshot::Sender<()>),
     Tool(DynamicToolCall),
+    FilesChanged,
 }
 
 pub struct Request {

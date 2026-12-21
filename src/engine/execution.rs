@@ -1,7 +1,10 @@
-use super::*;
+use super::{tracker::Comment, *};
 
 impl Engine {
     pub(super) async fn live(&self, j: &Job, r: &Repo) -> Result<Issue> {
+        if j.phase != Merged && self.signals.lock().unwrap().stopped.contains(&j.issue.id) {
+            return Err(Fault::Cancelled.into());
+        }
         let issue = self
             .tracker
             .issue(&j.issue.id)
@@ -17,11 +20,23 @@ impl Engine {
         Ok(issue)
     }
 
+    pub(super) async fn conversation(&self, issue: &str) -> Result<Vec<Comment>> {
+        let mut comments = self.tracker.comments(issue).await?;
+        let parents: HashSet<_> = comments
+            .iter()
+            .filter(|comment| !comment.ours)
+            .filter_map(|comment| comment.parent_id.clone())
+            .collect();
+        comments.retain(|comment| !comment.ours || parents.contains(&comment.id));
+        Ok(comments)
+    }
+
     pub(super) async fn execute(
         &self,
         j: &mut Job,
         r: &Repo,
         candidate: Option<&Candidate>,
+        comments: Option<Vec<Comment>>,
     ) -> Result<Run> {
         let role = if candidate.is_some() {
             Role::Reviewer
@@ -44,19 +59,25 @@ impl Engine {
             Role::Developer => include_str!("../../prompts/developer.md"),
             Role::Reviewer => include_str!("../../prompts/reviewer.md"),
         };
-        let comments: Vec<_> = self
-            .tracker
-            .comments(&j.issue.id)
-            .await?
-            .into_iter()
-            .filter(|comment| !comment.ours)
+        let comments = match comments {
+            Some(comments) => comments,
+            None => self.conversation(&j.issue.id).await?,
+        };
+        let clarifications: Vec<_> = j
+            .answers
+            .iter()
+            .filter_map(|answer| {
+                let reply = comments
+                    .iter()
+                    .find(|comment| Some(&comment.id) == answer.reply_id.as_ref())?;
+                Some(json!({"question": answer.question, "answer": reply.body}))
+            })
             .collect();
         let mut input = json!({
             "issue": j.issue,
             "issue_comments": comments,
-            "clarifications": j.answers,
+            "clarifications": clarifications,
             "handoff": j.feedback,
-            "pr_feedback": j.pr_feedback,
             "review_findings": j.findings,
             "developer_response": candidate.and(j.dev.as_ref()),
             "head_sha": candidate.map(|c| &c.head),
@@ -70,7 +91,7 @@ impl Engine {
             .map(|(_, id)| id.clone())
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let recover = j.app_server && attempt.is_some();
-        let cancel = CancellationToken::new();
+        let cancel = self.signals.lock().unwrap().active[&j.issue.id].clone();
         let (events, mut incoming) = tokio::sync::mpsc::channel(8);
         let request = Request {
             attempt_id: id.clone(),
@@ -90,37 +111,30 @@ impl Engine {
             events,
         };
 
+        let body = match role {
+            Role::Developer => "Development turn started.",
+            Role::Reviewer => "Independent review started.",
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Fault::Cancelled.into()),
+            _ = self.tracker.activity(&j.issue.id, ActivityContent::Thought { body }) => {}
+        }
         j.app_server = true;
-        j.attempt = Some((role, id.clone()));
+        j.attempt = Some((role, id));
         self.store.save(j).await?;
         tracing::info!(issue = %j.issue.identifier, ?role, round = j.round + 1, "Codex turn started");
         let run = self.runner.execute(request);
         tokio::pin!(run);
-        let snapshot = j.clone();
-        let tracker = async {
-            loop {
-                sleep(Duration::from_secs(self.cfg.service.poll_interval_seconds)).await;
-                if let Err(e) = self.live(&snapshot, r).await
-                    && !matches!(
-                        e.downcast_ref::<Fault>(),
-                        Some(Fault::Retry(..) | Fault::RateLimited(_))
-                    )
-                {
-                    return e;
-                }
-            }
-        };
-        tokio::pin!(tracker);
         let mut listening = true;
         let result = loop {
             tokio::select! {
-                result = &mut run => break result,
-                reason = &mut tracker => {
-                    cancel.cancel();
+                biased;
+                _ = cancel.cancelled() => {
                     let _ = run.await;
                     j.attempt = None;
                     self.store.save(j).await?;
-                    return Err(reason);
+                    return Err(Fault::Cancelled.into());
                 }
                 event = incoming.recv(), if listening => match event {
                     Some(RunEvent::Thread(thread, saved)) => {
@@ -132,15 +146,22 @@ impl Engine {
                         }
                         let _ = saved.send(());
                     }
+                    Some(RunEvent::FilesChanged) => self.report_edit(&j.issue.id, &cancel).await,
                     Some(RunEvent::Tool(call)) => {
-                        if let Err(error) = self.progress(j, r, role, call).await {
-                            cancel.cancel();
-                            let _ = run.await;
-                            return Err(error);
+                        tokio::select! {
+                            _ = cancel.cancelled() => {},
+                            _ = self.progress(&j.issue.id, call) => {},
                         }
                     }
                     None => listening = false,
-                }
+                },
+                result = &mut run => {
+                    // The final poll of the runner can send the milestone and complete together.
+                    if matches!(incoming.try_recv(), Ok(RunEvent::FilesChanged)) {
+                        self.report_edit(&j.issue.id, &cancel).await;
+                    }
+                    break result;
+                },
             }
         };
         let paused = self.codex_paused().await?;
@@ -173,40 +194,51 @@ impl Engine {
         }
     }
 
-    async fn progress(&self, j: &Job, r: &Repo, role: Role, call: DynamicToolCall) -> Result<()> {
-        let mut success = false;
-        if call.params.tool == "report_progress"
-            && call.params.namespace.is_none()
-            && let Some(message) = call.params.arguments["message"].as_str().map(str::trim)
-            && !message.is_empty()
-            && message.len() <= 2000
-        {
-            self.live(j, r).await?;
-            let message = self.clean(message);
-            // A replacement turn can repeat a tool call with a different call ID.
-            let marker = format!(
-                "looma-{}",
-                crate::config::hash(format!("{role:?}\n{message}"))
-            );
-            let body = format!(
-                "{marker}\n\n**Looma · {}**\n\n{message}",
-                j.issue.identifier
-            );
-            self.tracker.comment(&j.issue.id, &marker, &body).await?;
-            success = true;
-        }
-        let text = if success {
-            "Progress posted to Linear."
-        } else {
-            "Expected a short message for the current issue."
+    async fn report_edit(&self, issue: &str, cancel: &CancellationToken) {
+        let action = ActivityContent::Action {
+            action: "Edited files",
+            parameter: "Codex applied a workspace change.",
+            result: None,
         };
-        call.respond(DynamicToolCallResponse::Content {
-            content_items: vec![DynamicToolOutput::InputText { text: text.into() }],
-            success,
-        })
-        .await
-        .map_err(|error| Fault::Retry(error.to_string(), None))?;
-        Ok(())
+        tokio::select! {
+            _ = self.tracker.activity(issue, action) => {},
+            _ = cancel.cancelled() => {},
+        }
+    }
+
+    async fn progress(&self, issue: &str, call: DynamicToolCall) {
+        let message = call.params.arguments["message"]
+            .as_str()
+            .map(str::trim)
+            .filter(|message| {
+                call.params.tool == "report_progress"
+                    && call.params.namespace.is_none()
+                    && !message.is_empty()
+                    && message.len() <= 2000
+            });
+        let (success, text) = if let Some(message) = message {
+            let body = self.clean(message);
+            if self
+                .tracker
+                .activity(issue, ActivityContent::Thought { body: &body })
+                .await
+            {
+                (true, "Progress posted to the Linear session.")
+            } else {
+                (false, "Session progress is unavailable. Continue the task.")
+            }
+        } else {
+            (false, "Expected a short message for the current issue.")
+        };
+        if let Err(error) = call
+            .respond(DynamicToolCallResponse::Content {
+                content_items: vec![DynamicToolOutput::InputText { text: text.into() }],
+                success,
+            })
+            .await
+        {
+            warn!(%error, "Could not acknowledge Codex progress call");
+        }
     }
 
     pub(super) async fn codex_paused(&self) -> Result<bool> {

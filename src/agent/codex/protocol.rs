@@ -286,7 +286,7 @@ pub struct TurnError {
     pub additional_details: Option<String>,
 }
 
-/// Common item identity and the agent-message fields Looma consumes.
+/// Common item identity and the item fields Looma consumes.
 #[derive(Debug, Deserialize)]
 pub struct ThreadItem {
     pub id: String,
@@ -304,6 +304,17 @@ pub enum ThreadItemKind {
         text: String,
         phase: Option<MessagePhase>,
     },
+    FileChange {
+        status: PatchApplyStatus,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PatchApplyStatus {
+    Completed,
     #[serde(other)]
     Other,
 }

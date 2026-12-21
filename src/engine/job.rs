@@ -5,7 +5,7 @@ use crate::{
     engine::tracker::{Comment, Issue},
     git::{
         Work,
-        github::{Checks, Feedback, Pr},
+        github::{Checks, Pr},
     },
 };
 use serde::{Deserialize, Serialize};
@@ -40,7 +40,8 @@ pub struct Clarification {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Answer {
     pub question: String,
-    pub answer: String,
+    // Older checkpoints only stored a snapshot of the answer body.
+    pub reply_id: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
@@ -52,8 +53,6 @@ pub struct Job {
     pub answers: Vec<Answer>,
     #[serde(default)]
     pub findings: Vec<Finding>,
-    #[serde(default)]
-    pub pr_feedback: Vec<Feedback>,
     #[serde(default)]
     pub external_rework: bool,
     #[serde(default)]
@@ -101,7 +100,6 @@ impl Job {
             reviewer_thread: None,
             answers: Vec::new(),
             findings: Vec::new(),
-            pr_feedback: Vec::new(),
             external_rework: false,
             published_attempt: false,
             last_ready: None,

@@ -1,7 +1,8 @@
-use super::{BotActor, LinearClient};
+use super::{ActivityContent, BotActor, LinearClient};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::Deserialize;
 use sha2::Sha256;
+use std::sync::Arc;
 use time::OffsetDateTime;
 
 #[derive(Debug, thiserror::Error)]
@@ -25,6 +26,25 @@ pub struct VerifiedLinearEvent {
     pub delivery_id: String,
     pub metadata: WebhookMetadata,
     pub event: LinearEvent,
+}
+
+/// A verified change that can affect issue work.
+#[derive(Debug)]
+pub enum IssueNotification {
+    IssueChanged {
+        issue: Box<IssueSnapshot>,
+        removed: bool,
+        state_changed: bool,
+        human_routing_change: bool,
+    },
+    CommentChanged {
+        issue_id: String,
+        author_id: String,
+        parent_id: Option<String>,
+    },
+    StopRequested {
+        issue_id: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,13 +92,13 @@ pub enum EntityAction {
 #[serde(rename_all = "camelCase")]
 pub struct IssueEvent {
     pub action: EntityAction,
-    pub data: WebhookIssue,
+    pub data: IssueSnapshot,
     pub updated_from: Option<IssueChanges>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct WebhookIssue {
+pub struct IssueSnapshot {
     pub id: String,
     pub identifier: String,
     pub title: String,
@@ -283,5 +303,96 @@ impl LinearClient {
             metadata,
             event,
         })
+    }
+}
+
+impl LinearClient {
+    pub(super) fn notification(
+        self: &Arc<Self>,
+        verified: VerifiedLinearEvent,
+    ) -> Option<IssueNotification> {
+        use IssueNotification::*;
+        let app = self.identity().user_id.as_str();
+        let ours = verified
+            .metadata
+            .actor
+            .and_then(|actor| actor.id)
+            .as_deref()
+            == Some(app);
+        match verified.event {
+            LinearEvent::Issue(event) if event.action != EntityAction::Unknown => {
+                let state_changed = event
+                    .updated_from
+                    .as_ref()
+                    .and_then(|old| old.state_id.as_ref())
+                    .is_some_and(|old| old != &event.data.state_id);
+                let delegate_changed = event
+                    .updated_from
+                    .as_ref()
+                    .and_then(|old| old.delegate_id.as_ref())
+                    .is_some_and(|old| old != &event.data.delegate_id);
+                Some(IssueChanged {
+                    issue: Box::new(event.data),
+                    removed: event.action == EntityAction::Remove,
+                    state_changed,
+                    human_routing_change: !ours && (state_changed || delegate_changed),
+                })
+            }
+            LinearEvent::Comment(event) if !ours && event.data.bot_actor.is_none() => {
+                let changed = match event.action {
+                    EntityAction::Create => true,
+                    EntityAction::Update => event
+                        .updated_from
+                        .is_some_and(|old| old.body.is_some() || old.edited_at.is_some()),
+                    _ => false,
+                };
+                let author_id = event.data.user_id?;
+                (changed && author_id != app).then_some(CommentChanged {
+                    issue_id: event.data.issue_id?,
+                    author_id,
+                    parent_id: event.data.parent_id,
+                })
+            }
+            LinearEvent::Session(event) if event.app_user_id == app => {
+                let AgentSessionEvent {
+                    action,
+                    agent_session,
+                    agent_activity,
+                    ..
+                } = *event;
+                let issue_id = agent_session.issue_id?;
+                let session_id = agent_session.id;
+                let mut sessions = self.sessions.lock().unwrap();
+                match action {
+                    SessionAction::Created => {
+                        if sessions.get(&issue_id) != Some(&session_id) {
+                            sessions.insert(issue_id, session_id.clone());
+                            let client = self.clone();
+                            tokio::spawn(async move {
+                                client
+                                    .post_activity(
+                                        &session_id,
+                                        ActivityContent::Thought {
+                                            body: "Looma is listening for issue updates.",
+                                        },
+                                    )
+                                    .await;
+                            });
+                        }
+                        None
+                    }
+                    SessionAction::Prompted
+                        if agent_activity
+                            .is_some_and(|a| a.signal == Some(ActivitySignal::Stop))
+                            && sessions.get(&issue_id).is_none_or(|id| id == &session_id) =>
+                    {
+                        sessions.insert(issue_id.clone(), session_id);
+                        Some(StopRequested { issue_id })
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 }

@@ -3,6 +3,10 @@ services:
     image: ${LOOMA_IMAGE:-ghcr.io/iktrnch/looma:latest}
     command: [--config, /etc/looma/settings.toml, run]
     user: "${LOOMA_UID:-1000}:1000"
+    ports:
+      - host_ip: "${LOOMA_WEBHOOK_HOST:-127.0.0.1}"
+        published: "${LOOMA_WEBHOOK_PORT:-8080}"
+        target: ${LOOMA_WEBHOOK_CONTAINER_PORT:-8080}
     init: true
     restart: unless-stopped
     stop_grace_period: 90s

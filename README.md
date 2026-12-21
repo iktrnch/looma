@@ -36,7 +36,8 @@ sbx secret set openai --oauth
 1. As a workspace admin, create an OAuth application named Looma in the workspace that will use it and enable **Client credentials tokens**.
 2. Set `linear.client_id` and `linear.client_secret` in `settings.toml`. On startup, Looma exchanges these credentials for an app-actor token and renews it automatically.
 3. Looma requests `read`, `issues:create`, `comments:create`, `app:assignable` and `app:mentionable`. The app can initially access public teams. Configure any additional team access on the application's details page and verify that Looma appears in the assignment menu.
-4. Set the workflow status names in `settings.toml` to the exact names in each configured team. Mark the completion and cancellation statuses in `terminal_states` in that order.
+4. Set `linear.webhook_secret` to the Linear signing secret. Configure the app to send issue, issue comment and agent session events to `https://<your-host>/webhooks/linear`. Point an HTTPS reverse proxy at the Compose port, which defaults to `127.0.0.1:8080` on the host. `service.listen` sets the controller address and port inside the container. If you change the port, set `LOOMA_WEBHOOK_CONTAINER_PORT` to the same value. `LOOMA_WEBHOOK_HOST` and `LOOMA_WEBHOOK_PORT` set the host bind address and port. [Linear webhook setup](https://linear.app/developers/webhooks)
+5. Set the workflow status names in `settings.toml` to the exact names in each configured team. Mark the completion and cancellation statuses in `terminal_states` in that order.
 
 Client credentials create an app user for the workspace without an extra Linear seat. When you select Looma from the assignment menu, Linear sets its **delegate** and preserves the human assignee. Keep an active human assignee on the issue so Looma knows whose clarification replies to accept. [Linear application agents](https://linear.app/developers/agents) · [Client credentials](https://linear.app/developers/oauth-2-0-authentication#client-credentials-tokens)
 
@@ -58,7 +59,7 @@ docker compose logs -f looma
 
 Startup validates settings and checks Linear, GitHub and the local Sandboxes API. The Compose volume keeps SQLite and the controller's bare Git repositories across container replacement. Run `docker compose run --rm looma --config /etc/looma/settings.toml doctor` to check setup without dispatching work.
 
-Apalis runs issue steps from a durable SQLite queue. Linear polling discovers delegated Todo issues and schedules saved checkpoints for continuation. Apalis deduplicates active deliveries by issue ID and enforces the configured concurrency. Review and CI budgets are tracked per issue. Codex usage limits pause new turns until the saved cooldown expires.
+Linear webhooks start eligible Todo issues and wake issue changes and clarification replies. Apalis runs issue steps from its SQLite queue, coalesces active deliveries by issue ID and enforces the configured concurrency. The controller continues to check GitHub CI and merge status. Keep the webhook reachable while Looma runs. For already delegated issues missing a delivery, move them into Todo to send a fresh event. Review and CI budgets are tracked per issue. Codex usage limits pause new turns until the saved cooldown expires.
 
 ### Upgrade an existing controller
 
@@ -75,9 +76,9 @@ The registered socket path is opened on reconnect. Mount the dedicated daemon di
 ## Use Looma in Linear
 
 - Add the desired outcome, acceptance criteria and relevant testing instructions to an issue. Give it a human assignee, delegate it to Looma, and move it to Todo when its blockers are complete.
-- When Looma asks a question, reply in that specific comment thread as the issue's human assignee. An unrelated top-level comment will not resume it.
-- Reply directly to clarification comments in Linear as the current issue assignee. Both agents receive the saved answers.
-- Review and merge the single GitHub PR linked from Linear. Looma reads human PR discussion, inline comments and reviews. New comments or requests for changes are delivered to the developer. If a new version is needed, move the issue to Todo while keeping it delegated. Looma uses the same issue sandbox, branch and PR.
+- When Looma asks a question, reply directly to that Linear comment as the current issue assignee. Both agents receive the saved answer.
+- Give feedback in the Linear issue discussion or update the issue description. Looma brings the new context to the developer at a turn boundary. The agent sidebar shows progress and has a stop control.
+- Review and merge the PR linked from Linear in GitHub. Looma reuses the issue's sandbox, branch and PR for rework.
 - Move the issue to Canceled or remove its Looma delegation to stop execution and retain its work. A completed issue with a confirmed merged PR is eligible for automatic sandbox deletion. A manually completed issue with no merged PR retains its work.
 
 Only Looma's controller can access the host management socket and its Linear/GitHub credentials. Workers keep their checkouts, package installations, artifacts and Codex sessions on their microVMs. Each active issue has one App Server process with separate developer and read-only reviewer threads. The controller resumes saved thread IDs after a process restart. The optional `[codex]` model and reasoning effort provide defaults for both roles. Override them in `[codex.developer]` and `[codex.reviewer]`.

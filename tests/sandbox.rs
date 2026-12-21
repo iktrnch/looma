@@ -388,6 +388,7 @@ async fn real_codex_threads_share_a_checkout_and_resume_after_restart() {
                     }
                     Some(event) = incoming.recv() => match event {
                         RunEvent::Thread(_, ack) => ack.send(()).unwrap(),
+                        RunEvent::FilesChanged => {},
                         RunEvent::Tool(call) => {
                             assert_eq!(call.params.tool, "report_progress");
                             tool_called = true;

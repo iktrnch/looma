@@ -1,6 +1,8 @@
 # Copy to settings.toml. Keep the real file private to the controller UID.
 
 [linear]
+# Signing secret from the Linear application webhook settings.
+webhook_secret = ""
 client_id = "REPLACE_WITH_LINEAR_CLIENT_ID"
 client_secret = "REPLACE_WITH_LINEAR_CLIENT_SECRET"
 todo_state = "Todo"
@@ -31,6 +33,7 @@ credential = "openai"
 # reasoning_effort = "high"
 
 [service]
+listen = "0.0.0.0:8080"
 poll_interval_seconds = 30
 max_concurrent_issues = 2
 

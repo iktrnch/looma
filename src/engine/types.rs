@@ -223,7 +223,7 @@ pub fn schema(role: Role) -> Value {
 pub fn progress_tool() -> DynamicToolSpec {
     DynamicToolSpec::Function(DynamicToolFunction {
         name: "report_progress".into(),
-        description: "Post a brief, substantive progress update to the current Linear issue."
+        description: "Post a brief, substantive progress update to the current Linear session."
             .into(),
         input_schema: json!({"type":"object","required":["message"],"additionalProperties":false,"properties":{"message":{"type":"string"}}}),
         output_schema: None,

@@ -27,6 +27,13 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let args = Cli::parse();
     let cfg = looma::config::Config::load(&args.config)?;
+    let listen = cfg.service.listen;
+    if matches!(args.command, Command::Run) {
+        anyhow::ensure!(
+            !cfg.linear.webhook_secret.trim().is_empty(),
+            "configure linear.webhook_secret before running Looma"
+        );
+    }
     let db = &cfg.service.database;
     // Keeps the db lock guard alive for the duration of main
     let _lock = if matches!(args.command, Command::Run) {
@@ -37,12 +44,15 @@ async fn main() -> anyhow::Result<()> {
     let store = Store::open(db)
         .await
         .with_context(|| format!("opening or migrating state database {}", db.display()))?;
-    let engine = setup_engine(cfg, store).await?;
+    let (engine, linear) = setup_engine(cfg, store).await?;
     if matches!(args.command, Command::Doctor) {
         println!("Configuration, Linear, GitHub and Docker Sandboxes checks passed");
         return Ok(());
     }
-    tracing::info!("Looma started; polling Linear for delegated issues");
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("binding Linear webhook listener at {listen}"))?;
+    tracing::info!(address = %listener.local_addr()?, "Listening for Linear webhooks");
     let stop = tokio_util::sync::CancellationToken::new();
     let shutdown = stop.clone();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -50,13 +60,24 @@ async fn main() -> anyhow::Result<()> {
         tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
         shutdown.cancel();
     });
-    engine.run(stop).await
+    let server = axum::serve(
+        listener,
+        looma::linear::webhook_router(linear, engine.event_sender()),
+    )
+    .with_graceful_shutdown(stop.clone().cancelled_owned());
+    tokio::select! {
+        result = engine.run(stop) => result,
+        result = server => Ok(result?),
+    }
 }
 
 async fn setup_engine(
     cfg: looma::config::Config,
     store: Store,
-) -> anyhow::Result<looma::engine::Engine> {
+) -> anyhow::Result<(
+    looma::engine::Engine,
+    std::sync::Arc<looma::linear::LinearClient>,
+)> {
     use looma::{
         agent::{Codex, sandbox::Sandbox},
         engine::Engine,
@@ -78,7 +99,8 @@ async fn setup_engine(
             cfg.linear.client_id.clone(),
             cfg.linear.client_secret.clone(),
         )
-        .await?,
+        .await?
+        .with_webhook_secret(cfg.linear.webhook_secret.clone()),
     );
     for r in &cfg.repositories {
         if !r.linear_project_id.is_empty() {
@@ -109,7 +131,12 @@ async fn setup_engine(
         cfg.sandbox.credential.clone(),
         cfg.github.token.clone(),
     );
-    let secrets = vec![cfg.linear.client_secret.clone(), cfg.github.token.clone()];
+    let secrets = vec![
+        cfg.linear.client_secret.clone(),
+        cfg.linear.webhook_secret.clone(),
+        cfg.github.token.clone(),
+    ];
     let codex = Arc::new(Codex::new(sandbox));
-    Engine::with_git(cfg, store, linear, github, codex, secrets, git).await
+    let engine = Engine::with_git(cfg, store, linear.clone(), github, codex, secrets, git).await?;
+    Ok((engine, linear))
 }

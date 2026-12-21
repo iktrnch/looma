@@ -121,7 +121,7 @@ impl Session {
                     )
                     | CodexMessage::ServerRequest(_) => message,
                     CodexMessage::Event(CodexEvent::ItemCompleted(ref event))
-                        if answer(&event.item).is_some() =>
+                        if answer(&event.item).is_some() || workspace_edit(&event.item) =>
                     {
                         message
                     }
@@ -279,6 +279,7 @@ impl Session {
         });
         tokio::pin!(start);
         let mut starting = turn_id.is_none();
+        let mut reported_edit = false;
         let started_at = Instant::now();
         loop {
             let idle_at = (*self.activity.borrow()).max(started_at) + request.idle;
@@ -302,6 +303,11 @@ impl Session {
                         if let Some(text) = answer(&event.item) {
                             output = Some(text.to_owned());
                         }
+                        if !reported_edit
+                            && workspace_edit(&event.item)
+                        {
+                            reported_edit = request.events.try_send(RunEvent::FilesChanged).is_ok();
+                        }
                     }
                     Some(CodexMessage::Event(CodexEvent::TurnCompleted(event))) if event.thread_id == thread && turn_id.as_ref() == Some(&event.turn.id) => {
                         if event.turn.status == TurnStatus::Completed && output.is_none() && final_answer(&event.turn).is_none() {
@@ -322,6 +328,15 @@ impl Session {
             }
         }
     }
+}
+
+fn workspace_edit(item: &ThreadItem) -> bool {
+    matches!(
+        item.kind,
+        ThreadItemKind::FileChange {
+            status: super::codex::PatchApplyStatus::Completed
+        }
+    )
 }
 
 fn answer(item: &ThreadItem) -> Option<&str> {
@@ -406,15 +421,22 @@ mod tests {
             cancel: CancellationToken::new(),
         };
         let mut called = false;
+        let mut edits = 0;
         let run = session.execute(&request);
         tokio::pin!(run);
         loop {
             tokio::select! {
                 result = &mut run => {
+                    while let Ok(event) = incoming.try_recv() {
+                        assert!(matches!(event, RunEvent::FilesChanged));
+                        edits += 1;
+                    }
                     assert_eq!(called, progress);
+                    assert_eq!(edits, usize::from(progress));
                     return result.unwrap();
                 }
                 Some(event) = incoming.recv() => match event {
+                    RunEvent::FilesChanged => edits += 1,
                     RunEvent::Thread(thread, ack) => {
                         assert_eq!(thread, if role == Role::Developer { "developer" } else { "reviewer" });
                         ack.send(()).unwrap();

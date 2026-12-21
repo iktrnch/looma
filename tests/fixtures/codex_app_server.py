@@ -185,6 +185,10 @@ elif sys.argv[1].startswith("workflow-"):
         })
         assert receive()["result"]["success"] is True
         send(id=start["id"], result={"turn": turn})
+        for edit in ["edit-1", "edit-2"]:
+            send(method="item/completed", params={**ids, "item": {
+                "type": "fileChange", "id": edit, "changes": [], "status": "completed",
+            }, "completedAtMs": 123})
         send(method="item/completed", params={**ids, "item": output, "completedAtMs": 123})
         send(method="account/rateLimits/updated", params={
             "rateLimits": {"primary": {"usedPercent": 100, "resetsAt": 2147483647}}

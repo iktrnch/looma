@@ -1,17 +1,23 @@
 //! Typed bindings for the Linear GraphQL and webhook operations Looma uses.
 
+mod endpoint;
 mod graphql;
 #[cfg(test)]
 mod tests;
 mod types;
 mod webhook;
 
+pub use endpoint::webhook_router;
 pub use types::*;
 pub use webhook::*;
 
 use reqwest::{Client, Response, header::HeaderValue};
 use serde::Deserialize;
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    sync::Mutex as SyncMutex,
+    time::{Duration, Instant},
+};
 use tokio::sync::Mutex;
 
 #[derive(Debug, thiserror::Error)]
@@ -22,6 +28,8 @@ pub enum LinearError {
     Retry(String, Option<u64>),
     #[error("Linear rate limited")]
     RateLimited(Option<u64>),
+    #[error("Linear issue changed")]
+    Changed,
 }
 
 type Result<T> = std::result::Result<T, LinearError>;
@@ -33,6 +41,7 @@ pub struct LinearClient {
     credential: Mutex<Credential>,
     identity: AppIdentity,
     webhook_secret: Option<String>,
+    sessions: SyncMutex<HashMap<String, String>>,
 }
 
 struct OAuth {
@@ -152,6 +161,7 @@ impl LinearClient {
             credential: Mutex::new(credential),
             identity,
             webhook_secret: None,
+            sessions: SyncMutex::default(),
         })
     }
 
