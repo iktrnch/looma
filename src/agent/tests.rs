@@ -1,6 +1,5 @@
 use super::*;
-use crate::domain::Agent;
-use crate::domain::Role;
+use crate::engine::types;
 use serde_json::json;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -50,7 +49,7 @@ fn each_role_sets_permissions_and_only_explicit_sessions_are_resumed() {
         (Role::Reviewer, Some(OTHER)),
     ] {
         let (r, _) = request(role, resume);
-        let args = codex::launch(&r, "/tmp/input", "/tmp/schema");
+        let args = cli::launch(&r, "/tmp/input", "/tmp/schema");
         let home = if role == Role::Developer {
             "developer"
         } else {
@@ -127,7 +126,7 @@ fn failed_or_ambiguous_stream_cannot_produce_a_candidate() {
         assert!(
             stream
                 .finish(&request, 0, b"")
-                .and_then(|run| output::development(&run.output))
+                .and_then(|run| types::development(&run.output))
                 .is_err()
         );
     }
@@ -153,9 +152,9 @@ fn output_contract_checks_both_types_of_clarification() {
         "addressed": [],
         "disputed": [],
     });
-    assert!(output::development(&developer.clone().to_string()).is_err());
+    assert!(types::development(&developer.clone().to_string()).is_err());
     developer["human_questions"] = json!(["Where do archived exports go?"]);
-    assert!(output::development(&developer.to_string()).is_ok());
+    assert!(types::development(&developer.to_string()).is_ok());
 
     let head = "a".repeat(40);
     let base = "b".repeat(40);
@@ -169,13 +168,13 @@ fn output_contract_checks_both_types_of_clarification() {
         "limitations": [],
     });
     assert_eq!(
-        output::review(&review.clone().to_string(), &head, &base)
+        types::review(&review.clone().to_string(), &head, &base)
             .unwrap()
             .verdict,
-        output::Verdict::NeedsInput
+        types::Verdict::NeedsInput
     );
     review["summary"] = json!(" ");
-    assert!(output::review(&review.to_string(), &head, &base).is_err());
+    assert!(types::review(&review.to_string(), &head, &base).is_err());
 }
 
 async fn serve(listener: tokio::net::UnixListener, steps: Vec<(&str, &str, serde_json::Value)>) {

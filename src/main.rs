@@ -1,6 +1,6 @@
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use looma::{guard, store::Store};
+use looma::engine::{guard, store::Store};
 use std::{io::IsTerminal, path::PathBuf};
 
 #[derive(Parser)]
@@ -57,8 +57,12 @@ async fn setup_engine(
     cfg: looma::config::Config,
     store: Store,
 ) -> anyhow::Result<looma::engine::Engine> {
-    use looma::{agents, engine::Engine, github::Github, linear::Linear};
-    use looma::{sandbox::Sandbox, workspace::Git};
+    use looma::{
+        agent::{Codex, sandbox::Sandbox},
+        engine::Engine,
+        git::{Git, github::Github},
+        linear::Linear,
+    };
     use std::sync::Arc;
     let sandbox = Sandbox::new(&cfg.sandbox.socket)?;
     sandbox
@@ -101,7 +105,7 @@ async fn setup_engine(
         store,
         linear,
         github,
-        Arc::new(agents::Codex::new(sandbox)),
+        Arc::new(Codex::new(sandbox)),
         secrets,
         git,
     )

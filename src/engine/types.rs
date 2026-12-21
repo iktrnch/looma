@@ -1,6 +1,23 @@
-use crate::domain::*;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Fault {
+    #[error("requires intervention: {0}")]
+    Block(String),
+    #[error("temporary: {0}")]
+    Retry(String, Option<u64>),
+    #[error("temporary completed turn: {0}")]
+    TurnRetry(String, Option<u64>),
+    #[error("rate limited")]
+    RateLimited(Option<u64>),
+    #[error("cancelled")]
+    Cancelled,
+    #[error("remote changed")]
+    Changed,
+    #[error("session unavailable")]
+    Resume,
+}
+pub(crate) type Result<T> = std::result::Result<T, Fault>;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -57,39 +74,6 @@ pub struct Review {
     pub limitations: Vec<String>,
 }
 
-pub fn schema(role: Role) -> Value {
-    let string = json!({"type":"string"});
-    let list = json!({"type":"array","items":string});
-    let object = |props: Value| json!({"type":"object","additionalProperties":false,"required":props.as_object().unwrap().keys().collect::<Vec<_>>(),"properties":props});
-    match role {
-        Role::Developer => object(json!({
-            "status": {
-                "type": "string",
-                "enum": ["candidate", "needs_input", "failed"],
-                "description": "Use needs_input if development needs an answer from a human."
-            },
-            "summary": {
-                "type": "string",
-                "description": "Summarize the result, including useful implementation choices already made."
-            },
-            "tests": string,
-            "limitations": list,
-            "human_questions": {
-                "type": "array",
-                "items": string,
-                "description": "Return exactly one question for needs_input. Otherwise return an empty array."
-            }
-        })),
-        Role::Reviewer => {
-            let finding = object(
-                json!({"severity":{"type":"string","enum":["high","medium","advisory"]},"title":string,"path":string,"line_start":{"type":"integer"},"line_end":{"type":"integer"},"evidence":string,"impact":string,"requested_change":string}),
-            );
-            object(
-                json!({"schema_version":{"type":"integer","enum":[1]},"head_sha":string,"base_sha":string,"verdict":{"type":"string","enum":["approved","changes_requested","blocked","needs_input"]},"summary":{"type":"string","description":"For needs_input, return exactly one question in summary and no findings."},"findings":{"type":"array","items":finding},"limitations":list}),
-            )
-        }
-    }
-}
 fn invalid() -> Fault {
     Fault::Block("missing, contradictory or invalid structured agent output".into())
 }

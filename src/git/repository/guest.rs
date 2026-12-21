@@ -1,13 +1,11 @@
 use super::*;
-use crate::sandbox::Sandbox;
+use crate::agent::sandbox::{CHECKOUT, KIT, Sandbox};
 use std::io::Write;
 
-pub const CHECKOUT: &str = "/home/agent/workspace/checkout";
 const BUNDLE: &str = "/home/agent/workspace/.looma-base.bundle";
 const CANDIDATE: &str = "/home/agent/workspace/.looma-candidate.pack";
 const BASE_REF: &str = "refs/heads/looma-base";
 const MAX_PACK: usize = 512 * 1024 * 1024;
-const KIT: &str = "oci://docker.io/sbx/codex@sha256:a3d321cae341ea330a69d1e8a45f62b56fcb330b340bdfd313e16791b257fa15";
 
 #[derive(Clone)]
 pub(super) struct Guest {
@@ -40,7 +38,7 @@ impl Git {
     }
 
     #[cfg(test)]
-    pub fn isolated(&self) -> bool {
+    pub(crate) fn isolated(&self) -> bool {
         self.guest.is_some()
     }
 
@@ -52,7 +50,7 @@ impl Git {
         ))
     }
 
-    pub async fn provision(&self, w: &mut Work, deployment: &str) -> Result<()> {
+    pub(crate) async fn provision(&self, w: &mut Work, deployment: &str) -> Result<()> {
         let Some(guest) = &self.guest else {
             return Ok(());
         };
@@ -72,14 +70,14 @@ impl Git {
         Ok(())
     }
 
-    pub async fn stop(&self, w: &Work) -> Result<()> {
+    pub(crate) async fn stop(&self, w: &Work) -> Result<()> {
         if let (Some(guest), Some(id)) = (&self.guest, &w.sandbox) {
             guest.sandbox.stop(id).await?;
         }
         Ok(())
     }
 
-    pub async fn prepare(&self, repo: &Repo, work: &Work) -> Result<()> {
+    pub(crate) async fn prepare(&self, repo: &Repo, work: &Work) -> Result<()> {
         #[cfg(test)]
         if !self.isolated() {
             return self.prepare_fixture(repo, work).await;
@@ -199,7 +197,7 @@ impl Git {
         Ok(base)
     }
 
-    pub async fn candidate(&self, r: &Repo, w: &Work, commit: bool) -> Result<Candidate> {
+    pub(crate) async fn candidate(&self, r: &Repo, w: &Work, commit: bool) -> Result<Candidate> {
         #[cfg(test)]
         if !self.isolated() {
             return self.candidate_fixture(r, w, commit).await;
@@ -296,7 +294,7 @@ impl Git {
         })
     }
 
-    pub async fn accept_remote(&self, r: &Repo, w: &Work, head: &str) -> Result<()> {
+    pub(crate) async fn accept_remote(&self, r: &Repo, w: &Work, head: &str) -> Result<()> {
         #[cfg(test)]
         if !self.isolated() {
             return self.accept_remote_fixture(r, w, head).await;
@@ -307,7 +305,13 @@ impl Git {
         )
     }
 
-    pub async fn push(&self, r: &Repo, w: &Work, head: &str, expected: Option<&str>) -> Result<()> {
+    pub(crate) async fn push(
+        &self,
+        r: &Repo,
+        w: &Work,
+        head: &str,
+        expected: Option<&str>,
+    ) -> Result<()> {
         #[cfg(test)]
         if !self.isolated() {
             return self.push_fixture(r, w, head).await;

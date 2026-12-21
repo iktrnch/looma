@@ -1,5 +1,5 @@
 //! Simulate an abrupt supervisor exit with a surviving process.
-use looma::guard;
+use looma::engine::guard;
 use std::{
     fs::File,
     path::Path,

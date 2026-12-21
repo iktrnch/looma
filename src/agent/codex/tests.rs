@@ -9,7 +9,7 @@ fn fake(scenario: &str) -> Command {
     command.args([
         "-u",
         "-c",
-        include_str!("../../tests/fixtures/codex_app_server.py"),
+        include_str!("../../../tests/fixtures/codex_app_server.py"),
         scenario,
     ]);
     command

@@ -1,5 +1,5 @@
-use super::block;
-use crate::domain::{Fault, Request, Result, Run};
+use super::{Request, Run, block};
+use crate::engine::types::{Fault, Result};
 use serde_json::Value;
 use uuid::Uuid;
 

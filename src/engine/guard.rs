@@ -1,6 +1,6 @@
 //! A daemon lock plus a shared open file description inherited by children.
 //! An expired database heartbeat alone is never authority to start a writer.
-use crate::domain::{Fault, Result};
+use super::types::{Fault, Result};
 use std::{fs::File, os::fd::AsRawFd, path::Path, sync::OnceLock};
 static CHILDREN: OnceLock<File> = OnceLock::new();
 

@@ -1,15 +1,48 @@
 //! GitHub.com REST. The only mutating routes create a pull request or
 //! update its title and body. Retries belong to the durable workflow.
-use crate::domain::{Checks, Fault, Forge, Pr, Repo, Result, job_branch_parts};
+use super::repository::job_branch_parts;
+use crate::{
+    config::Repo,
+    engine::{
+        store::now,
+        types::{Fault, Result},
+    },
+};
 use async_trait::async_trait;
 use octocrab::{
     Octocrab,
     models::{IssueState, Status, StatusState, pulls::PullRequest},
 };
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{collections::HashMap, future::Future, time::Duration};
 use tokio::time::timeout;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Checks {
+    Behind(String),
+    Pending,
+    Passed,
+    Failed(Vec<String>),
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Pr {
+    pub number: u64,
+    pub url: String,
+    pub head: String,
+    pub base: String,
+    pub merged: bool,
+    pub closed: bool,
+    pub merge_sha: Option<String>,
+    pub mergeable: Option<bool>,
+    pub checks: Checks,
+}
+#[async_trait]
+pub trait Forge: Send + Sync {
+    async fn doctor(&self, repo: &Repo) -> Result<()>;
+    async fn discover(&self, repo: &Repo, branch: &str, number: Option<u64>) -> Result<Option<Pr>>;
+    async fn publish(&self, repo: &Repo, branch: &str, title: &str, body: &str) -> Result<Pr>;
+}
 
 pub struct Github {
     client: Octocrab,
@@ -116,7 +149,7 @@ impl Github {
                         Fault::RateLimited(after.or_else(|| {
                             source
                                 .rate_limit_reset
-                                .map(|t| t.saturating_sub(crate::store::now() as u64))
+                                .map(|t| t.saturating_sub(now() as u64))
                         }))
                     }
                     408 | 409 | 422 | 500.. => Fault::Retry(format!("GitHub HTTP {status}"), after),

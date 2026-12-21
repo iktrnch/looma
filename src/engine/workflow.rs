@@ -1,5 +1,4 @@
 use super::*;
-use crate::output;
 
 fn block(reason: impl Into<String>) -> anyhow::Error {
     Fault::Block(reason.into()).into()
@@ -288,7 +287,7 @@ impl Engine {
         self.provision(j).await?;
         self.git.prepare(r, &j.work).await?;
         let run = self.execute(j, r, None).await?;
-        let mut dev = output::development(&run.output)?;
+        let mut dev = types::development(&run.output)?;
         dev.redact(|value| self.clean(value));
         match dev.status {
             Status::NeedsInput => {
@@ -331,7 +330,7 @@ impl Engine {
             j.base = Some(candidate.base.clone());
         }
         let run = self.execute(j, r, Some(&candidate)).await?;
-        let mut review = output::review(&run.output, &candidate.head, &candidate.base)?;
+        let mut review = types::review(&run.output, &candidate.head, &candidate.base)?;
         review.redact(|value| self.clean(value));
         let after = self.git.candidate(r, &j.work, false).await?;
         if after.head != candidate.head {

@@ -1,5 +1,5 @@
 //! Controller-only client for the local Docker Sandboxes REST API.
-use crate::domain::{Fault, Result};
+use crate::engine::types::{Fault, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, header};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -12,6 +12,8 @@ use std::{
 use tokio::time::{Instant, sleep};
 
 pub const TESTED_RUNTIME: &str = "sbx v0.57.0 (9d19048e5ee8fb0caeefbb564ec858260a6ce6dc)";
+pub(crate) const CHECKOUT: &str = "/home/agent/workspace/checkout";
+pub(crate) const KIT: &str = "oci://docker.io/sbx/codex@sha256:a3d321cae341ea330a69d1e8a45f62b56fcb330b340bdfd313e16791b257fa15";
 const JSON_LIMIT: usize = 8 * 1024 * 1024;
 const OUTPUT_PAGE: &str = "262144";
 const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(300);

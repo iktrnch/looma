@@ -1,11 +1,16 @@
 //! Exercise full polls and restart against real Git and SQLite. The three
 //! external services are deterministic and observe the same published refs.
-use crate::{
-    config::Config,
-    domain::*,
-    engine::Engine,
+use super::{
+    Engine,
     job::{Job, Phase},
     store::Store,
+    types::{Fault, Result},
+};
+use crate::{
+    agent::{Request, Role, Run, Runner},
+    config::{Config, Repo},
+    git::github::{Checks, Forge, Pr},
+    linear::{Blocker, Comment, Issue, Tracker},
 };
 use async_trait::async_trait;
 use serde_json::json;
@@ -1134,7 +1139,7 @@ async fn apalis_recovers_orphaned_delivery_after_controller_restart() {
 }
 
 async fn enqueue(f: &Fixture, issue: &str, repo: &str) {
-    use crate::store::Dispatch;
+    use super::store::Dispatch;
     f.store
         .enqueue(
             &[Dispatch {

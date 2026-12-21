@@ -259,7 +259,7 @@ impl Git {
         fs::write(published, head).map_err(io_fault)
     }
 
-    pub async fn snapshot(&self, r: &Repo, w: &Work, c: &Candidate) -> Result<TempDir> {
+    pub(crate) async fn snapshot(&self, r: &Repo, w: &Work, c: &Candidate) -> Result<TempDir> {
         self.verify(r, w).await?;
         ensure(
             self.rev(&w.path, "HEAD").await? == c.head && self.clean(w).await?,

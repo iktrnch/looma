@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent::sandbox::CHECKOUT;
 use std::{os::unix::fs::symlink, process::Command as Shell};
 
 fn git(p: &Path, args: &[&str]) -> String {
@@ -198,7 +199,7 @@ async fn disallow_redefining_actions_in_the_candidate() {
 #[tokio::test]
 #[ignore = "requires an authenticated local Docker Sandboxes daemon"]
 async fn real_worker_transfers_and_publishes_only_git_objects() {
-    use crate::sandbox::Sandbox;
+    use crate::agent::sandbox::Sandbox;
     use serde_json::{Value, json};
 
     let (_temp, git_fixture, repo) = fixture();
@@ -276,7 +277,7 @@ async fn trusted_publisher_uses_the_issue_branch_and_requires_the_recorded_remot
         fixture.name,
         fixture.email,
         Duration::from_secs(30),
-        crate::sandbox::Sandbox::new(&temp.path().join("unused.sock")).unwrap(),
+        crate::agent::sandbox::Sandbox::new(&temp.path().join("unused.sock")).unwrap(),
         String::new(),
         String::new(),
     );

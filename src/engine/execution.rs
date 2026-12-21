@@ -40,7 +40,7 @@ impl Engine {
         } else {
             None
         };
-        let workspace = std::path::PathBuf::from(crate::workspace::CHECKOUT);
+        let workspace = std::path::PathBuf::from(crate::agent::sandbox::CHECKOUT);
         #[cfg(test)]
         let workspace = if self.git.isolated() {
             workspace

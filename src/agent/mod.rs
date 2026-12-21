@@ -1,19 +1,56 @@
 //! Run Codex inside a persistent issue sandbox and consume its JSONL events.
 
-use crate::{
-    domain::{Fault, Request, Result, Run, Runner},
-    output,
-    sandbox::{Process, Sandbox},
-};
+use crate::engine::types::{Fault, Result};
 use async_trait::async_trait;
-use std::{collections::BTreeMap, time::Duration};
+use sandbox::{Process, Sandbox};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-mod codex;
+mod cli;
+pub mod codex;
+pub mod sandbox;
 mod stream;
 #[cfg(test)]
 mod tests;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Role {
+    Developer,
+    Reviewer,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[derive(Default)]
+pub struct Agent {
+    pub model: Option<String>,
+}
+pub struct Request {
+    pub attempt_id: String,
+    pub agent: Agent,
+    pub role: Role,
+    pub workspace: PathBuf,
+    pub sandbox_id: String,
+    pub review_round: u32,
+    pub session_updates: tokio::sync::watch::Sender<Option<String>>,
+    pub prompt: String,
+    pub resume: Option<String>,
+    pub timeout: Duration,
+    pub idle: Duration,
+    pub cancel: CancellationToken,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Run {
+    pub session: Option<String>,
+    pub output: String,
+}
+#[async_trait]
+pub trait Runner: Send + Sync {
+    async fn execute(&self, request: Request) -> Result<Run>;
+}
 
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
 const MAX_OUTPUT: usize = 32 * 1024 * 1024;
@@ -37,16 +74,16 @@ impl Codex {
             return Ok(process);
         }
         let prompt = format!("/tmp/looma-{id}.prompt");
-        let schema = match r.role {
-            crate::domain::Role::Developer => "/tmp/looma-developer.schema.json",
-            crate::domain::Role::Reviewer => "/tmp/looma-reviewer.schema.json",
+        let schema_path = match r.role {
+            Role::Developer => "/tmp/looma-developer.schema.json",
+            Role::Reviewer => "/tmp/looma-reviewer.schema.json",
         };
-        let cmd = codex::launch(r, &prompt, schema);
+        let cmd = cli::launch(r, &prompt, schema_path);
         self.sandbox
             .upload(
                 &r.sandbox_id,
-                schema,
-                output::schema(r.role).to_string().into_bytes(),
+                schema_path,
+                schema(r.role).to_string().into_bytes(),
             )
             .await?;
         self.sandbox
@@ -162,6 +199,40 @@ impl Runner for Codex {
                 Err(Fault::TurnRetry(reason, after))
             }
             other => other,
+        }
+    }
+}
+
+pub fn schema(role: Role) -> Value {
+    let string = json!({"type":"string"});
+    let list = json!({"type":"array","items":string});
+    let object = |props: Value| json!({"type":"object","additionalProperties":false,"required":props.as_object().unwrap().keys().collect::<Vec<_>>(),"properties":props});
+    match role {
+        Role::Developer => object(json!({
+            "status": {
+                "type": "string",
+                "enum": ["candidate", "needs_input", "failed"],
+                "description": "Use needs_input if development needs an answer from a human."
+            },
+            "summary": {
+                "type": "string",
+                "description": "Summarize the result, including useful implementation choices already made."
+            },
+            "tests": string,
+            "limitations": list,
+            "human_questions": {
+                "type": "array",
+                "items": string,
+                "description": "Return exactly one question for needs_input. Otherwise return an empty array."
+            }
+        })),
+        Role::Reviewer => {
+            let finding = object(
+                json!({"severity":{"type":"string","enum":["high","medium","advisory"]},"title":string,"path":string,"line_start":{"type":"integer"},"line_end":{"type":"integer"},"evidence":string,"impact":string,"requested_change":string}),
+            );
+            object(
+                json!({"schema_version":{"type":"integer","enum":[1]},"head_sha":string,"base_sha":string,"verdict":{"type":"string","enum":["approved","changes_requested","blocked","needs_input"]},"summary":{"type":"string","description":"For needs_input, return exactly one question in summary and no findings."},"findings":{"type":"array","items":finding},"limitations":list}),
+            )
         }
     }
 }

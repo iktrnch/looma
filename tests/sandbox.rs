@@ -1,4 +1,4 @@
-use looma::sandbox::Sandbox;
+use looma::agent::sandbox::Sandbox;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use tempfile::TempDir;
@@ -243,8 +243,7 @@ async fn rejects_oversize_download_and_malformed_output() {
 async fn cleanup_checks_the_saved_worker_identity_before_deleting() {
     use looma::{
         config::{Config, hash},
-        domain::Work,
-        workspace::Git,
+        git::{Git, Work},
     };
 
     let stem = "TEST-1-worker";
@@ -434,10 +433,7 @@ async fn real_local_microvm_lifecycle() {
 #[tokio::test]
 #[ignore = "requires local Docker Sandboxes, a configured OpenAI credential and live model calls"]
 async fn real_codex_session_resumes_after_stop() {
-    use looma::{
-        agents::Codex,
-        domain::{Agent, Request, Role, Runner},
-    };
+    use looma::agent::{Agent, Codex, Request, Role, Runner};
 
     let client = Sandbox::new(&live_socket()).unwrap();
     let credential = std::env::var("LOOMA_SANDBOX_TEST_OPENAI_ID")

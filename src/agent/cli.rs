@@ -1,4 +1,4 @@
-use crate::domain::{Request, Role};
+use super::{Request, Role};
 
 // All input reaches the wrapper as arguments or a file in the worker. The
 // prompt is consumed on stdin and unlinked before any model tools can run.

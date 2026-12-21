@@ -1,5 +1,5 @@
 //! SQLite workflow checkpoints and Apalis queue setup.
-use crate::job::Job;
+use super::job::Job;
 use anyhow::Result;
 use apalis::prelude::TaskBuilder;
 use apalis_sqlite::{Config, SqliteStorage};
@@ -16,7 +16,7 @@ use std::{
 const QUEUE: &str = "looma-issues-v3";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct Dispatch {
+pub(super) struct Dispatch {
     pub issue: String,
     pub repository: String,
 }
@@ -50,7 +50,7 @@ impl Store {
         Ok(Self { pool })
     }
 
-    pub async fn deployment(&self) -> Result<String> {
+    pub(super) async fn deployment(&self) -> Result<String> {
         query("INSERT OR IGNORE INTO controller (id,deployment) VALUES(1,?)")
             .bind(uuid::Uuid::new_v4().to_string())
             .execute(&self.pool)
@@ -76,7 +76,7 @@ impl Store {
         )
     }
 
-    pub async fn jobs(&self) -> Result<Vec<Job>> {
+    pub(super) async fn jobs(&self) -> Result<Vec<Job>> {
         query_scalar::<_, String>("SELECT data FROM checkpoints")
             .fetch_all(&self.pool)
             .await?
@@ -85,7 +85,7 @@ impl Store {
             .collect()
     }
 
-    pub(crate) async fn checkpoint(&self, issue: &str) -> Result<Option<Job>> {
+    pub(super) async fn checkpoint(&self, issue: &str) -> Result<Option<Job>> {
         query_scalar::<_, String>("SELECT data FROM checkpoints WHERE issue=?")
             .bind(issue)
             .fetch_optional(&self.pool)
@@ -94,13 +94,13 @@ impl Store {
             .transpose()
     }
 
-    pub async fn save(&self, job: &Job) -> Result<()> {
+    pub(super) async fn save(&self, job: &Job) -> Result<()> {
         query("INSERT INTO checkpoints (issue,data) VALUES(?,?) ON CONFLICT(issue) DO UPDATE SET data=excluded.data")
             .bind(&job.issue.id).bind(serde_json::to_string(job)?).execute(&self.pool).await?;
         Ok(())
     }
 
-    pub(crate) fn queue(&self) -> SqliteStorage<Dispatch> {
+    pub(super) fn queue(&self) -> SqliteStorage<Dispatch> {
         SqliteStorage::new(&self.pool).with_config(
             Config::default()
                 .queue(QUEUE)
@@ -110,7 +110,7 @@ impl Store {
         )
     }
 
-    pub(crate) async fn enqueue(&self, tasks: &[Dispatch], attempts: usize) -> Result<()> {
+    pub(super) async fn enqueue(&self, tasks: &[Dispatch], attempts: usize) -> Result<()> {
         let tasks = tasks
             .iter()
             .enumerate()

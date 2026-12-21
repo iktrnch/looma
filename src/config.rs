@@ -1,12 +1,26 @@
-use crate::domain::*;
+use crate::{agent::Agent, git::job_branch_parts};
 use anyhow::{Context, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
 };
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Repo {
+    pub key: String,
+    pub linear_team_id: String,
+    #[serde(default)]
+    pub linear_project_id: String,
+    pub github_repo: String,
+    #[serde(skip)]
+    pub clone_url: String,
+    pub base_branch: String,
+    pub required_checks: Vec<String>,
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

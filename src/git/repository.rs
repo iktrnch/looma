@@ -1,12 +1,16 @@
 //! Trusted Git publication and isolated worker workspaces.
 use crate::{
-    domain::{Candidate, Fault, JOB_BRANCH_NAMESPACE, Repo, Result, Work, job_branch_parts},
-    guard,
+    config::Repo,
+    engine::{
+        guard,
+        types::{Fault, Result},
+    },
 };
 use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -23,7 +27,28 @@ mod native_fixture;
 mod tests;
 
 mod guest;
-pub use guest::CHECKOUT;
+pub(crate) const JOB_BRANCH_NAMESPACE: &str = "looma";
+
+pub(crate) fn job_branch_parts(branch: &str) -> Option<(&str, &str)> {
+    let (namespace, stem) = branch.split_once('/')?;
+    // Recorded jobs retain their original remote branch and PR identity.
+    matches!(namespace, JOB_BRANCH_NAMESPACE | "twillom").then_some((namespace, stem))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Work {
+    #[serde(default)]
+    pub sandbox: Option<String>,
+    pub path: PathBuf,
+    pub branch: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Candidate {
+    pub head: String,
+    pub base: String,
+    pub merge_base: String,
+    pub diff: String,
+}
 
 #[derive(Clone)]
 pub struct Git {
@@ -79,7 +104,7 @@ impl Git {
         }
     }
 
-    pub fn work(&self, repo: &Repo, id: &str, identifier: &str) -> Work {
+    pub(crate) fn work(&self, repo: &Repo, id: &str, identifier: &str) -> Work {
         // Preserve the existing branch and sandbox names for jobs claimed during an upgrade.
         let digest = crate::config::hash(format!("{}:{}:{id}:1", repo.key.len(), repo.key));
         let display: String = identifier
@@ -262,7 +287,7 @@ impl Git {
         Ok(Some(sha.to_owned()))
     }
 
-    pub async fn doctor(&self, r: &Repo) -> Result<()> {
+    pub(crate) async fn doctor(&self, r: &Repo) -> Result<()> {
         canonical_dir(&self.root)?;
         ensure(
             !self.root.join(".git").exists(),
@@ -282,7 +307,7 @@ impl Git {
         Ok(s.trim().to_owned())
     }
 
-    pub async fn contains(&self, r: &Repo, sha: &str) -> Result<bool> {
+    pub(crate) async fn contains(&self, r: &Repo, sha: &str) -> Result<bool> {
         ensure(valid_sha(sha), "invalid merge commit")?;
         let tmp = tempfile::tempdir_in(&self.root).map_err(io_fault)?;
         self.git(tmp.path(), &["init", "--template="]).await?;

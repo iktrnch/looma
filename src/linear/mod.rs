@@ -1,12 +1,15 @@
 //! Linear GraphQL. Keep writes single-shot so the workflow can reconcile an
 //! uncertain response before trying again.
-use crate::domain::{Blocker, Comment, Fault, Issue, Repo, Result, Tracker};
+use crate::{
+    config::Repo,
+    engine::types::{Fault, Result},
+};
 use async_trait::async_trait;
 use reqwest::{
     Client, Response,
     header::{AUTHORIZATION, HeaderValue},
 };
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -50,6 +53,44 @@ struct LinearIssue {
     assignee: Option<Node>,
     inverse_relations: Value,
     created_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+pub struct Issue {
+    pub id: String,
+    pub identifier: String,
+    pub title: String,
+    pub description: String,
+    pub state: String,
+    pub priority: u32,
+    pub project: String,
+    pub team: String,
+    #[serde(default)]
+    pub delegate: Option<String>,
+    pub assignee: Option<String>,
+    pub blockers: Vec<Blocker>,
+    pub created: String,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Blocker {
+    pub id: String,
+    pub completed: bool,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Comment {
+    pub id: String,
+    pub body: String,
+    pub ours: bool,
+}
+#[async_trait]
+pub trait Tracker: Send + Sync {
+    fn actor_id(&self) -> &str;
+    async fn reply(&self, issue: &str, parent: &str, author: &str) -> Result<Option<Comment>>;
+    async fn states(&self, team: &str) -> Result<Vec<(String, String)>>; // (name,id)
+    async fn issues(&self, repo: &Repo, todo: &str) -> Result<Vec<Issue>>;
+    async fn issue(&self, id: &str) -> Result<Option<Issue>>;
+    async fn comment(&self, id: &str, marker: &str, body: &str) -> Result<String>; // dedupe own, marker included in body
+    async fn transition(&self, id: &str, expected: &str, target: &str) -> Result<()>;
 }
 
 pub struct Linear {

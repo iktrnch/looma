@@ -1,4 +1,7 @@
-use looma::output::*;
+use looma::{
+    agent::{Role, schema},
+    engine::types::{development, review},
+};
 use serde_json::json;
 #[test]
 fn exact_binding() {
@@ -22,8 +25,6 @@ fn exact_binding() {
 
 #[test]
 fn developer_contract_distinguishes_implementation_choices_from_human_questions() {
-    use looma::domain::Role;
-
     let schema = schema(Role::Developer);
     assert!(schema["properties"]["human_questions"]["description"].is_string());
     assert!(schema["properties"].get("decisions").is_none());
