@@ -1,0 +1,24 @@
+# syntax=docker/sandbox-kit:3
+schemaVersion: '3'
+kind: mixin
+displayName: Rust toolchain
+version: '1.0.0'
+
+provides: ['rust']
+
+capabilities:
+    - type: com.docker.sandbox/network-policy@1
+      config:
+          runtime:
+              allow:
+                  - index.crates.io:443
+                  - static.crates.io:443
+                  - static.rust-lang.org:443
+    - type: com.docker.sandbox/lifecycle@1
+      config:
+          install:
+              - command: |
+                    apt-get update
+                    apt-get install -y --no-install-recommends \
+                      build-essential pkg-config libssl-dev
+                user: '0'
