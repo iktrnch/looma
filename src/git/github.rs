@@ -1,5 +1,5 @@
 //! GitHub App authentication, pull requests, required checks and reviews.
-use super::repository::job_branch_parts;
+use super::{Message, Thread, repository::job_branch_parts};
 use crate::{
     config::{GithubConfig, Repo},
     engine::types::{Fault, Result, Review, Verdict},
@@ -43,6 +43,20 @@ pub struct Pr {
 }
 #[async_trait]
 pub(crate) trait Forge: Send + Sync {
+    async fn authorize_message(
+        &self,
+        repo: &Repo,
+        number: u64,
+        message: &mut Message,
+    ) -> Result<bool>;
+    async fn respond_to_message(
+        &self,
+        repo: &Repo,
+        number: u64,
+        message: &Message,
+        reply: Option<&str>,
+        actionable: bool,
+    ) -> Result<()>;
     async fn git_authorization(&self, repo: &Repo) -> Result<String>;
     async fn doctor(&self, repo: &Repo) -> Result<()>;
     async fn discover(&self, repo: &Repo, branch: &str, number: Option<u64>) -> Result<Option<Pr>>;
@@ -381,6 +395,85 @@ fn required(
 
 #[async_trait]
 impl Forge for Github {
+    async fn authorize_message(
+        &self,
+        r: &Repo,
+        number: u64,
+        message: &mut Message,
+    ) -> Result<bool> {
+        let login = &message.author;
+        if login.is_empty()
+            || !login
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        {
+            return Ok(false);
+        }
+        let permission: Value = self
+            .get(r, &format!("collaborators/{login}/permission"))
+            .await?;
+        if !matches!(
+            permission["permission"].as_str(),
+            Some("write" | "maintain" | "admin")
+        ) {
+            return Ok(false);
+        }
+        if let Thread::Inline { parent, review, .. } = message.thread {
+            let route = parent
+                .map(|id| format!("pulls/comments/{id}"))
+                .or_else(|| review.map(|id| format!("pulls/{number}/reviews/{id}")));
+            if let Some(route) = route
+                && let Ok(parent) = self.get::<Value>(r, &route).await
+                && let Some(body) = parent["body"].as_str().filter(|body| !body.is_empty())
+            {
+                let author = parent["user"]["login"].as_str().unwrap_or("unknown");
+                message.parent = Some(format!("{author}: {body}"));
+            }
+        }
+        Ok(true)
+    }
+
+    async fn respond_to_message(
+        &self,
+        r: &Repo,
+        number: u64,
+        message: &Message,
+        reply: Option<&str>,
+        actionable: bool,
+    ) -> Result<()> {
+        if let Some(body) = reply {
+            let route = match message.thread {
+                Thread::Inline { id, parent, .. } => {
+                    format!("pulls/{number}/comments/{}/replies", parent.unwrap_or(id))
+                }
+                Thread::Comment(_) | Thread::Review(_) => format!("issues/{number}/comments"),
+            };
+            let _: Value = self
+                .response(self.client(r).post(
+                    format!("/repos/{}/{route}", r.github_repo),
+                    Some(&json!({"body":body})),
+                ))
+                .await?;
+        }
+        if actionable {
+            let route = match message.thread {
+                Thread::Comment(id) => format!("issues/comments/{id}/reactions"),
+                Thread::Inline { id, .. } => format!("pulls/comments/{id}/reactions"),
+                Thread::Review(_) => return Ok(()),
+            };
+            let result = self
+                .response(self.client(r).post::<_, Value>(
+                    format!("/repos/{}/{route}", r.github_repo),
+                    Some(&json!({"content":"+1"})),
+                ))
+                .await;
+            if let Err(error) = result {
+                tracing::debug!(%error, "Could not acknowledge GitHub feedback");
+            }
+        }
+        Ok(())
+    }
+
     async fn git_authorization(&self, r: &Repo) -> Result<String> {
         let token = self.response(self.client(r).installation_token()).await?;
         let auth = base64::engine::general_purpose::STANDARD

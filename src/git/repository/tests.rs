@@ -37,6 +37,7 @@ fn fixture() -> (TempDir, Git, Repo) {
             Github::new(
                 &crate::config::GithubConfig {
                     app_id: 1,
+                    webhook_secret: String::new(),
                     private_key: Path::new(env!("CARGO_MANIFEST_DIR"))
                         .join("tests/fixtures/github-app-test.pem"),
                 },

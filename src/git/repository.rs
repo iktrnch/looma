@@ -100,6 +100,28 @@ impl Drop for Group {
 }
 
 impl Git {
+    pub(crate) async fn authorize_message(
+        &self,
+        r: &Repo,
+        number: u64,
+        message: &mut super::Message,
+    ) -> Result<bool> {
+        self.forge.authorize_message(r, number, message).await
+    }
+
+    pub(crate) async fn respond_to_message(
+        &self,
+        r: &Repo,
+        pr: &Pr,
+        message: &super::Message,
+        reply: Option<&str>,
+        actionable: bool,
+    ) -> Result<()> {
+        self.forge
+            .respond_to_message(r, pr.number, message, reply, actionable)
+            .await
+    }
+
     #[cfg(test)]
     pub(crate) fn new(
         root: PathBuf,

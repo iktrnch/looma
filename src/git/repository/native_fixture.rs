@@ -211,14 +211,38 @@ impl Git {
         })
     }
 
-    pub(super) async fn accept_remote_fixture(&self, r: &Repo, w: &Work, head: &str) -> Result<()> {
+    pub(super) async fn synchronize_fixture(
+        &self,
+        r: &Repo,
+        w: &Work,
+        head: &str,
+        previous: &str,
+    ) -> Result<()> {
         let (namespace, _) = self.verify(r, w).await?;
+        let current = self.rev(&w.path, "HEAD").await?;
         ensure(
-            self.remote(r, &w.branch).await?.as_deref() == Some(head)
-                && self.rev(&w.path, "HEAD").await? == head
-                && self.clean(w).await?,
-            "synchronized branch required",
+            self.clean(w).await? && (current == previous || current == head),
+            "preserving unpublished workspace changes",
         )?;
+        self.git(
+            &w.path,
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "origin",
+                &format!("refs/heads/{}", w.branch),
+            ],
+        )
+        .await?;
+        if self.rev(&w.path, "FETCH_HEAD").await? != head {
+            return Err(Fault::Changed);
+        }
+        self.git(
+            &w.path,
+            &["switch", "--no-overwrite-ignore", "-C", &w.branch, head],
+        )
+        .await?;
         fs::write(w.path.join(format!(".git/{namespace}-published")), head).map_err(io_fault)
     }
 

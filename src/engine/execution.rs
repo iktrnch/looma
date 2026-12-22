@@ -89,6 +89,7 @@ impl Engine {
             "clarifications": clarifications,
             "handoff": j.feedback,
             "review_findings": j.findings,
+            "github_feedback": (role == Role::Developer).then_some(&j.github_pending),
             "developer_response": candidate.and(j.dev.as_ref()),
             "pull_request": review.map(|(_, pr)| json!({
                 "number": pr.number,
@@ -218,14 +219,16 @@ impl Engine {
             Ok(run) => {
                 info!(issue = %j.issue.identifier, sandbox = ?j.work.sandbox, ?role, round, "Codex turn finished");
                 self.live(j, r).await?;
+                let mut github = Vec::new();
                 if let Some(wake) = self.signals.lock().unwrap().pending.get(&j.issue.id) {
-                    j.prompts.extend(
-                        wake.prompts
+                    github.extend(
+                        wake.github
                             .iter()
-                            .filter(|p| steered.contains(&p.id))
+                            .filter(|m| steered.contains(&m.id))
                             .cloned(),
                     );
                 }
+                j.queue_github(github);
                 Ok(run)
             }
             Err(Fault::ThreadMissing) => {

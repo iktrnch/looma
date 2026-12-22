@@ -5,6 +5,7 @@ use std::io::Write;
 const BUNDLE: &str = "/home/agent/workspace/.looma-base.bundle";
 const CANDIDATE: &str = "/home/agent/workspace/.looma-candidate.pack";
 const BASE_REF: &str = "refs/heads/looma-base";
+const PR_REF: &str = "refs/heads/looma-pr";
 const MAX_PACK: usize = 512 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -129,9 +130,9 @@ impl Git {
         )
     }
 
-    async fn update_guest_base(&self, r: &Repo, w: &Work) -> Result<String> {
+    async fn fetch_ref(&self, r: &Repo, w: &Work, branch: &str, target: &str) -> Result<String> {
         self.trusted_git_dir(w).await?;
-        let refspec = format!("+refs/heads/{}:{BASE_REF}", r.base_branch);
+        let refspec = format!("+refs/heads/{branch}:{target}");
         self.git_remote(
             r,
             &w.path,
@@ -145,7 +146,11 @@ impl Git {
             ],
         )
         .await?;
-        let base = self.rev(&w.path, BASE_REF).await?;
+        self.rev(&w.path, target).await
+    }
+
+    async fn update_guest_base(&self, r: &Repo, w: &Work) -> Result<String> {
+        let base = self.fetch_ref(r, w, &r.base_branch, BASE_REF).await?;
         let checkout_base = self
             .shell(
                 w,
@@ -159,27 +164,7 @@ impl Git {
             )
             .await?;
         if checkout_base.trim() != base {
-            let transfer = tempfile::tempdir_in(&self.root).map_err(io_fault)?;
-            let path = transfer.path().join("base.bundle");
-            self.git(
-                &w.path,
-                &[
-                    "bundle",
-                    "create",
-                    path.to_str()
-                        .ok_or_else(|| block("invalid transfer path"))?,
-                    BASE_REF,
-                ],
-            )
-            .await?;
-            ensure(
-                path.metadata().map_err(io_fault)?.len() <= MAX_PACK as u64,
-                "base bundle exceeds transfer limit",
-            )?;
-            let (sandbox, id) = self.worker(w)?;
-            sandbox
-                .upload(id, BUNDLE, fs::read(path).map_err(io_fault)?)
-                .await?;
+            self.upload_bundle(w, BASE_REF).await?;
             self.shell(w, None, r#"
                 if [ ! -d "$1/.git" ]; then
                     mkdir -p "$1"
@@ -193,6 +178,31 @@ impl Git {
             "#, &[CHECKOUT, BUNDLE, &w.branch]).await?;
         }
         Ok(base)
+    }
+
+    async fn upload_bundle(&self, w: &Work, reference: &str) -> Result<()> {
+        let transfer = tempfile::tempdir_in(&self.root).map_err(io_fault)?;
+        let path = transfer.path().join("transfer.bundle");
+        self.git(
+            &w.path,
+            &[
+                "bundle",
+                "create",
+                path.to_str()
+                    .ok_or_else(|| block("invalid transfer path"))?,
+                reference,
+            ],
+        )
+        .await?;
+        ensure(
+            path.metadata().map_err(io_fault)?.len() <= MAX_PACK as u64,
+            "Git bundle exceeds transfer limit",
+        )?;
+        let (sandbox, id) = self.worker(w)?;
+        sandbox
+            .upload(id, BUNDLE, fs::read(path).map_err(io_fault)?)
+            .await?;
+        Ok(())
     }
 
     pub(crate) async fn candidate(&self, r: &Repo, w: &Work, commit: bool) -> Result<Candidate> {
@@ -292,20 +302,35 @@ impl Git {
         })
     }
 
-    pub(crate) async fn synchronize_candidate(&self, r: &Repo, w: &Work, pr: &Pr) -> Result<()> {
-        let current = self.candidate(r, w, false).await?;
-        ensure(
-            current.head == pr.head && current.base == pr.base,
-            "synchronize the worker branch with the recorded PR before requeue",
-        )?;
+    pub(crate) async fn synchronize_candidate(
+        &self,
+        r: &Repo,
+        w: &Work,
+        pr: &Pr,
+        previous: &str,
+    ) -> Result<()> {
         #[cfg(test)]
         if !self.isolated() {
-            return self.accept_remote_fixture(r, w, &pr.head).await;
+            return self.synchronize_fixture(r, w, &pr.head, previous).await;
         }
-        ensure(
-            self.remote(r, &w.branch).await?.as_deref() == Some(pr.head.as_str()),
-            "unexpected remote candidate",
-        )
+        self.update_guest_base(r, w).await?;
+        let fetched = self.fetch_ref(r, w, &w.branch, PR_REF).await?;
+        if fetched != pr.head {
+            return Err(Fault::Changed);
+        }
+        self.upload_bundle(w, PR_REF).await?;
+        self.shell(w, Some(CHECKOUT), r#"
+            export GIT_NO_REPLACE_OBJECTS=1
+            test "$(git symbolic-ref HEAD)" = "refs/heads/$1"
+            test -z "$(git status --porcelain --ignore-submodules=none)"
+            current="$(git rev-parse --verify HEAD)"
+            test "$current" = "$2" || test "$current" = "$3"
+            git -c core.hooksPath=/dev/null fetch --no-tags --no-recurse-submodules "$4" "$5"
+            test "$(git rev-parse --verify FETCH_HEAD)" = "$3"
+            git -c core.hooksPath=/dev/null -c submodule.recurse=false switch --no-overwrite-ignore -C "$1" "$3"
+            rm -- "$4"
+        "#, &[&w.branch, previous, &pr.head, BUNDLE, PR_REF]).await?;
+        Ok(())
     }
 
     pub(crate) async fn publish_branch(

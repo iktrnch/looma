@@ -43,6 +43,15 @@ pub struct Development {
     pub addressed: Vec<String>,
     #[serde(default)]
     pub disputed: Vec<String>,
+    #[serde(default)]
+    pub pr_replies: Vec<PrReply>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PrReply {
+    pub id: String,
+    pub body: String,
+    pub actionable: bool,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -153,6 +162,7 @@ impl Development {
             .chain(&mut self.limitations)
             .chain(&mut self.addressed)
             .chain(&mut self.disputed)
+            .chain(self.pr_replies.iter_mut().map(|reply| &mut reply.body))
         {
             *value = clean(value);
         }
@@ -199,6 +209,11 @@ pub fn schema(role: Role) -> Value {
             "limitations": list,
             "addressed": list,
             "disputed": list,
+            "pr_replies": {"type":"array","items":object(json!({
+                "id": string,
+                "body": string,
+                "actionable": {"type":"boolean"}
+            }))},
             "human_questions": {
                 "type": "array",
                 "items": string,

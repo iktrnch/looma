@@ -13,7 +13,7 @@ use crate::{
     },
     config::{Config, Repo},
     engine::tracker::{Blocker, Comment, Issue, Tracker},
-    git::{Checks, Forge, Git, Pr},
+    git::{Checks, Event, Forge, Git, GithubNotification, Message, Pr, Thread},
     linear::{ActivityContent, IssueNotification},
 };
 use async_trait::async_trait;
@@ -65,6 +65,7 @@ struct Scenario {
     reviewer_prompts: Vec<String>,
     rate_limits: Vec<RateLimitSnapshot>,
     no_edit: bool,
+    github_replies: Vec<(Message, Option<String>, bool)>,
     pr: Option<Pr>,
     branch: Option<String>,
     creates: u32,
@@ -256,6 +257,29 @@ fn remote(r: &Repo, branch: &str) -> String {
 
 #[async_trait]
 impl Forge for External {
+    async fn authorize_message(&self, _: &Repo, _: u64, message: &mut Message) -> Result<bool> {
+        if matches!(message.thread, Thread::Inline { .. }) {
+            message.parent = Some("looma[bot]: preserve record order".into());
+        }
+        Ok(message.author == "alice")
+    }
+
+    async fn respond_to_message(
+        &self,
+        _: &Repo,
+        _: u64,
+        message: &Message,
+        reply: Option<&str>,
+        actionable: bool,
+    ) -> Result<()> {
+        self.0.lock().unwrap().github_replies.push((
+            message.clone(),
+            reply.map(str::to_owned),
+            actionable,
+        ));
+        Ok(())
+    }
+
     async fn git_authorization(&self, _: &Repo) -> Result<String> {
         unreachable!("native Git fixtures use local remotes")
     }
@@ -435,7 +459,26 @@ impl Runner for External {
 
         match request.role {
             Role::Developer => {
-                assert!(s.pr.as_ref().is_none_or(|pr| pr.draft));
+                let context: serde_json::Value =
+                    serde_json::from_str(request.prompt.split_once('\n').unwrap().1).unwrap();
+                let feedback = context["github_feedback"].as_array().unwrap();
+                assert!(
+                    s.pr.as_ref()
+                        .is_none_or(|pr| pr.draft || !feedback.is_empty())
+                );
+                let replies: Vec<_> = feedback
+                    .iter()
+                    .filter_map(|message| {
+                        let body = message["body"].as_str().unwrap();
+                        (!body.starts_with("Thanks")).then(|| {
+                            json!({
+                                "id": message["id"],
+                                "body": "Verified record ordering.",
+                                "actionable": body.starts_with("Replace"),
+                            })
+                        })
+                    })
+                    .collect();
                 let mut addressed = vec![];
                 if let Some(previous) = s.developers.first() {
                     assert_eq!(&request.workspace, previous);
@@ -482,7 +525,7 @@ impl Runner for External {
                 }
                 Ok(Run {
                     session: Some(SESSION.into()),
-                    output: json!({"status":"candidate","summary":"updated index PRIVATE_KEY_FOR_TEST","tests":"cargo test passed","human_questions":if s.developer_has_questions {vec!["Which tenant?"]} else {vec![]},"limitations":[],"addressed":addressed,"disputed":[]}).to_string(),
+                    output: json!({"status":"candidate","summary":"updated index PRIVATE_KEY_FOR_TEST","tests":"cargo test passed","human_questions":if s.developer_has_questions {vec!["Which tenant?"]} else {vec![]},"limitations":[],"addressed":addressed,"disputed":[],"pr_replies":replies}).to_string(),
                 })
             }
             Role::Reviewer => {
@@ -590,6 +633,7 @@ impl Fixture {
             reviewer_prompts: vec![],
             rate_limits: vec![],
             no_edit: false,
+            github_replies: vec![],
             pr: None,
             branch: None,
             creates: 0,
@@ -664,6 +708,13 @@ impl Fixture {
     async fn job(&self) -> Job {
         self.store.jobs().await.unwrap().pop().expect("no job")
     }
+    fn github(&self, event: Event) -> GithubNotification {
+        GithubNotification {
+            repository: self.cfg.repositories[0].github_repo.clone(),
+            event,
+        }
+    }
+
     fn issue_event(&self) -> IssueNotification {
         issue_event(&self.scenario().issue)
     }
@@ -1097,9 +1148,13 @@ async fn sidebar_recovers_only_an_authorised_missing_association() {
         (
             "session",
             "response",
-            "I can take input from the assignee of an active issue delegated to Looma. Requeue a stopped issue to continue.",
+            "Use the Linear issue discussion for requirements and clarification.",
         ),
-        ("session", "thought", "Input received and queued."),
+        (
+            "session",
+            "response",
+            "Use the GitHub PR for implementation feedback or the Linear issue for requirements.",
+        ),
         (
             "stale",
             "response",
@@ -1151,109 +1206,88 @@ async fn sidebar_recovers_only_an_authorised_missing_association() {
 }
 
 #[tokio::test]
-async fn sidebar_steers_only_the_developer_and_retains_unsteered_input() {
-    for (role, late) in [
-        (Role::Developer, false),
-        (Role::Developer, true),
-        (Role::Reviewer, false),
-    ] {
+async fn github_feedback_steers_development_and_queues_during_review() {
+    for role in [Role::Developer, Role::Reviewer] {
         let mut f = Fixture::new().await;
         f.cfg.service.poll_interval_seconds = 1;
+        let engine = f.start().await;
+        f.until(&engine, Phase::ReadyForHuman).await;
+        if role == Role::Reviewer {
+            f.scenario().issue.state = state("In Progress");
+            f.until(&engine, Phase::Reviewing).await;
+        }
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        f.scenario().prompt_turn = Some((role, entered.clone(), release.clone()));
-        let engine = f.start().await;
-        let events = engine.event_sender();
-        events.send(f.issue_event()).await.unwrap();
+        {
+            let mut s = f.scenario();
+            s.no_edit = true;
+            s.prompt_turn = Some((role, entered.clone(), release.clone()));
+        }
+        if role == Role::Developer {
+            let question = github_message("comment-30", Thread::Comment(30), "Why this index?");
+            engine
+                .route_github(f.github(Event::Discussion(7, Box::new(question))))
+                .await
+                .unwrap();
+        }
         let stop = CancellationToken::new();
-        let shutdown = stop.clone();
         let worker = engine.clone();
+        let shutdown = stop.clone();
         let daemon = tokio::spawn(async move { worker.run(shutdown).await });
         timeout(Duration::from_secs(5), entered.notified())
             .await
             .unwrap();
+
+        let followup = github_message(
+            "comment-31",
+            Thread::Comment(31),
+            "What about record ordering?",
+        );
         engine
-            .route(f.sidebar("unauthorised", "teammate"))
+            .route_github(f.github(Event::Discussion(7, Box::new(followup))))
             .await
             .unwrap();
-        engine.route(f.sidebar("active", "human")).await.unwrap();
-        if late {
-            engine.route(f.sidebar("late", "human")).await.unwrap();
-        }
         release.notify_one();
         wait_for(&f, |s| {
-            s.activities
+            s.github_replies
                 .iter()
-                .any(|a| a.contains("ready for human review"))
+                .any(|(message, _, _)| message.id == "comment-31")
         })
         .await;
         stop.cancel();
         daemon.await.unwrap().unwrap();
-        let active = f.job().await;
-        let expected = if late {
-            ["active", "late"].as_slice()
-        } else {
-            ["active"].as_slice()
-        };
-        assert_eq!(
-            active
-                .prompts
-                .iter()
-                .map(|p| p.id.as_str())
-                .collect::<Vec<_>>(),
-            expected
-        );
         let s = f.scenario();
-        let thought = |body| {
-            s.activities.iter().any(|a| {
-                serde_json::from_str::<serde_json::Value>(a).unwrap()
-                    == json!({
-                        "content": {"type": "thought", "body": body},
-                        "ephemeral": true,
-                    })
-            })
-        };
-        assert!(thought("Input received and queued."));
-        assert_eq!(
-            thought("Input sent to the developer turn."),
-            role == Role::Developer
-        );
         assert_eq!(s.steered.len(), usize::from(role == Role::Developer));
-        if late || role == Role::Reviewer {
-            assert_eq!(s.developers.len(), 2);
-            assert!(s.developer_prompts[1].contains("Sidebar feedback active"));
-        } else {
-            assert_eq!(s.developers.len(), 1);
+        if role == Role::Reviewer {
+            assert!(
+                s.developer_prompts
+                    .last()
+                    .unwrap()
+                    .contains("What about record ordering?")
+            );
+            assert!(
+                !s.reviewer_prompts
+                    .last()
+                    .unwrap()
+                    .contains("What about record ordering?")
+            );
         }
-        assert!(
-            s.reviewer_prompts
-                .last()
-                .unwrap()
-                .contains("Sidebar feedback active")
-        );
     }
 }
 
 #[tokio::test]
-async fn sidebar_feedback_after_readiness_reuses_the_thread_and_requires_fresh_review() {
+async fn sidebar_redirect_preserves_pr_readiness() {
     let f = Fixture::new().await;
     let engine = f.start().await;
     let first = f.until(&engine, Phase::ReadyForHuman).await;
-    f.scenario().no_edit = true;
     engine.route(f.sidebar("followup", "human")).await.unwrap();
-    let revised = f.until(&engine, Phase::ReadyForHuman).await;
-    assert_eq!(revised.session, first.session);
-    assert_eq!(revised.head, first.head);
-    assert_eq!(f.scenario().reviews.len(), 2);
-    assert!(f.scenario().developer_prompts[1].contains("Sidebar feedback followup"));
-    f.scenario().pr.as_mut().unwrap().merged = true;
-    f.until(&engine, Phase::Merged).await;
-    engine
-        .route(f.sidebar("after-merge", "human"))
-        .await
-        .unwrap();
     f.tick(&engine).await.unwrap();
-    assert_eq!(f.scenario().developers.len(), 2);
+    let current = f.job().await;
+    let s = f.scenario();
+    assert_eq!(current.phase, Phase::ReadyForHuman);
+    assert_eq!(current.head, first.head);
+    assert_eq!(s.reviews.len(), 1);
+    assert_eq!(s.developers.len(), 1);
 }
 
 #[tokio::test]
@@ -1671,28 +1705,53 @@ async fn slow_first_reconciliation_cannot_starve_next_job_in_daemon() {
 }
 
 #[tokio::test]
-async fn explicit_requeue_after_operator_sync_revalidates_the_same_pr() {
+async fn human_commit_waits_for_ci_and_duplicate_events_do_not_repeat_review() {
     let f = Fixture::new().await;
     let engine = f.start().await;
     let first = f.until(&engine, Phase::ReadyForHuman).await;
-    let path = &first.work.path;
-    fs::write(path.join("operator"), "manual resolution").unwrap();
-    git(path, &["add", "operator"]);
-    git(path, &["commit", "-m", "operator update"]);
-    git(path, &["push", "origin", &first.work.branch]);
-    let operator = git(path, &["rev-parse", "HEAD"]);
-    f.until(&engine, Phase::Blocked).await;
-    assert_eq!(f.scenario().issue.state, state("Blocked"));
-    assert!(f.scenario().pr.as_ref().unwrap().draft);
-    assert!(f.job().await.approved_spec.is_none());
-    f.scenario().issue.state = state("In Progress");
+    let other = tempfile::tempdir().unwrap();
+    let workspace = other.path();
+    git(
+        workspace,
+        &[
+            "clone",
+            "-b",
+            &first.work.branch,
+            &f.cfg.repositories[0].clone_url,
+            ".",
+        ],
+    );
+    fs::write(workspace.join("operator"), "human commit").unwrap();
+    git(workspace, &["add", "operator"]);
+    git(workspace, &["commit", "-m", "operator update"]);
+    let operator = git(workspace, &["rev-parse", "HEAD"]);
+    git(workspace, &["push", "origin", &first.work.branch]);
+    f.scenario().pending_ci = true;
+    for _ in 0..2 {
+        engine.route_github(f.github(Event::Pull(7))).await.unwrap();
+    }
+    let waiting = f.until(&engine, Phase::AwaitingCI).await;
+    assert_eq!(waiting.head.as_deref(), Some(operator.as_str()));
+    assert!(waiting.approved_spec.is_none() && waiting.pr.as_ref().unwrap().draft);
+    assert_eq!(git(&waiting.work.path, &["rev-parse", "HEAD"]), operator);
+    assert_eq!(f.scenario().reviews.len(), 1);
+
+    f.scenario().pending_ci = false;
+    for _ in 0..3 {
+        engine
+            .route_github(f.github(Event::Checks(operator.clone())))
+            .await
+            .unwrap();
+    }
     let ready = f.until(&engine, Phase::ReadyForHuman).await;
+    engine.route_github(f.github(Event::Pull(7))).await.unwrap();
+    f.tick(&engine).await.unwrap();
     let s = f.scenario();
     assert_eq!(s.creates, 1);
-    assert_eq!(ready.work.branch, first.work.branch);
+    assert_eq!(s.developers.len(), 1);
     assert_eq!(s.reviews.len(), 2);
+    assert_eq!(s.reviews[1].0, operator);
     assert!(ready.approved(s.pr.as_ref().unwrap()));
-    git(path, &["merge-base", "--is-ancestor", &operator, "HEAD"]);
 }
 
 #[tokio::test]
@@ -2515,4 +2574,139 @@ async fn agent_session_stop_interrupts_the_active_codex_turn_and_holds_the_issue
     assert_eq!(activity["ephemeral"], false);
     stop.cancel();
     daemon.await.unwrap().unwrap();
+}
+
+fn github_message(id: &str, thread: Thread, body: &str) -> Message {
+    Message {
+        authorized: false,
+        id: id.into(),
+        thread,
+        author: "alice".into(),
+        body: body.into(),
+        path: None,
+        line: None,
+        diff_hunk: None,
+        parent: None,
+    }
+}
+
+#[tokio::test]
+async fn github_question_replies_and_thanks_preserves_ready_review() {
+    let f = Fixture::new().await;
+    let engine = f.start().await;
+    let original = f.until(&engine, Phase::ReadyForHuman).await;
+    f.scenario().no_edit = true;
+    let question = github_message(
+        "inline-12",
+        Thread::Inline {
+            id: 12,
+            parent: Some(11),
+            review: Some(8),
+        },
+        "Why this approach?",
+    );
+    for _ in 0..2 {
+        engine
+            .route_github(f.github(Event::Discussion(7, Box::new(question.clone()))))
+            .await
+            .unwrap();
+    }
+    f.tick(&engine).await.unwrap();
+    engine
+        .route_github(f.github(Event::Discussion(7, Box::new(question))))
+        .await
+        .unwrap();
+    let thanks = github_message(
+        "comment-13",
+        Thread::Comment(13),
+        "Thanks, that makes sense.",
+    );
+    engine
+        .route_github(f.github(Event::Discussion(7, Box::new(thanks))))
+        .await
+        .unwrap();
+    let mut outsider = github_message("comment-14", Thread::Comment(14), "Replace the index.");
+    outsider.author = "outsider".into();
+    engine
+        .route_github(f.github(Event::Discussion(7, Box::new(outsider))))
+        .await
+        .unwrap();
+    f.tick(&engine).await.unwrap();
+    let current = f.job().await;
+    let s = f.scenario();
+    assert_eq!(current.phase, Phase::ReadyForHuman);
+    assert_eq!(current.head, original.head);
+    assert_eq!(current.approved_spec, original.approved_spec);
+    assert_eq!(current.reviewer_thread, original.reviewer_thread);
+    assert_eq!(s.reviews.len(), 1);
+    assert_eq!(s.publishes, 1);
+    assert_eq!(s.developers.len(), 3);
+    assert!(!s.pr.as_ref().unwrap().draft);
+    assert!(s.developer_prompts[1].contains("looma[bot]: preserve record order"));
+    let (question, response, actionable) = &s.github_replies[0];
+    assert!(matches!(
+        question.thread,
+        Thread::Inline {
+            parent: Some(11),
+            ..
+        }
+    ));
+    assert_eq!(response.as_deref(), Some("Verified record ordering."));
+    assert!(!actionable);
+    assert_eq!(s.github_replies[1].1, None);
+}
+
+#[tokio::test]
+async fn github_change_request_publishes_and_reviews_the_new_head() {
+    let f = Fixture::new().await;
+    let engine = f.start().await;
+    let first = f.until(&engine, Phase::ReadyForHuman).await;
+    let message = github_message(
+        "review-18",
+        Thread::Review(18),
+        "Replace the index implementation.",
+    );
+    engine
+        .route_github(f.github(Event::Discussion(7, Box::new(message))))
+        .await
+        .unwrap();
+    let next = f.until(&engine, Phase::ReadyForHuman).await;
+    let s = f.scenario();
+    assert_eq!(s.creates, 1);
+    assert_eq!(s.publishes, 2);
+    assert_eq!(s.reviews.len(), 2);
+    assert_ne!(first.head, next.head);
+    assert_eq!(next.head.as_ref(), Some(&s.reviews[1].0));
+    assert!(s.github_replies[0].2);
+}
+
+#[tokio::test]
+async fn github_close_notification_completes_session_and_cleans_merged_workspace() {
+    let f = Fixture::new().await;
+    let engine = f.start().await;
+    let first = f.until(&engine, Phase::ReadyForHuman).await;
+    {
+        let mut s = f.scenario();
+        git(
+            Path::new(&f.cfg.repositories[0].clone_url),
+            &["merge", "--ff-only", &first.work.branch],
+        );
+        let pr = s.pr.as_mut().unwrap();
+        pr.closed = true;
+        pr.merged = true;
+        pr.merge_sha = Some(pr.head.clone());
+    }
+    engine.route_github(f.github(Event::Pull(7))).await.unwrap();
+    f.tick(&engine).await.unwrap();
+    let merged = f.job().await;
+    assert_eq!(merged.phase, Phase::Merged);
+    assert!(merged.cleaned && !first.work.path.exists());
+    let s = f.scenario();
+    assert_eq!(s.issue.state, state("Done"));
+    assert!(
+        s.activities
+            .last()
+            .unwrap()
+            .contains("The pull request was merged.")
+    );
 }

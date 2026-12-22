@@ -43,7 +43,7 @@ Client credentials create an app user for the workspace without an extra Linear 
 
 ### 3. Give the controller access to GitHub
 
-Create a GitHub App and generate a private key. Set `github.app_id` to the numeric App ID and `github.private_key` to the absolute path of the PEM in the controller. Keep the App's webhook disabled for Looma. Install the App on every configured owner or organization, select the repositories Looma will use, and set each repository's `installation_id` to the numeric ID in that installation's settings URL. A single App can have multiple installations. Installations on other owners require an App that those owners can install. [GitHub App installation authentication](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)
+Create a GitHub App and generate a private key. Set `github.app_id` to the numeric App ID and `github.private_key` to the absolute path of the PEM in the controller. Install the App on every configured owner or organization, select the repositories Looma will use, and set each repository's `installation_id` to the numeric ID in that installation's settings URL. A single App can have multiple installations. Installations on other owners require an App that those owners can install. [GitHub App installation authentication](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)
 
 Grant these repository permissions.
 
@@ -51,9 +51,14 @@ Grant these repository permissions.
 | --- | --- |
 | Contents | Read and write |
 | Pull requests | Read and write |
+| Issues | Read and write for PR conversation and reactions |
 | Checks | Read |
 | Commit statuses | Read |
 | Metadata | Read, granted automatically |
+
+Enable the App webhook and set its payload URL to `https://<your-host>/webhooks/github`. Set the same secret in `github.webhook_secret` and route the endpoint through the HTTPS proxy used for Linear. Subscribe to **Issue comment**, **Pull request review comment**, **Pull request review**, **Pull request**, **Check run**, **Check suite**, and **Status**. Accept any updated installation permissions in GitHub. Leaving the secret empty disables GitHub webhooks. [GitHub webhook events and permissions](https://docs.github.com/en/webhooks/webhook-events-and-payloads)
+
+Use Linear issue discussion for requirements and clarifications and GitHub PR discussion for implementation questions, code review and feedback. Linear’s agent sidebar reports workflow progress. Looma accepts instructions on managed PRs from collaborators with effective write access or higher and replies inline when the thread supports it. Changes from collaborators go through CI and independent review. Conversation that leaves the commit unchanged preserves readiness. [GitHub collaborator permissions](https://docs.github.com/en/rest/collaborators/collaborators#get-repository-permissions-for-a-user)
 
 Configure branch protection and list the required check names under each repository's `required_checks`. CI must publish those checks for the PR head while the PR is still in draft, including on branch updates. GitHub must support draft PRs for the configured repositories. Keep a human responsible for merging. [GitHub App permissions](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/choosing-permissions-for-a-github-app) · [GitHub Actions triggers](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
 
@@ -73,7 +78,7 @@ docker compose logs -f looma
 
 Startup validates settings and checks Linear, GitHub and the local Sandboxes API. The Compose volume keeps SQLite and the controller's bare Git repositories across container replacement. Run `docker compose run --rm looma --config /etc/looma/settings.toml doctor` to check setup without dispatching work.
 
-Linear webhooks start eligible Todo issues and wake issue changes and clarification replies. Apalis runs issue steps from its SQLite queue, coalesces active deliveries by issue ID and enforces the configured concurrency. The controller continues to check GitHub CI and merge status. Keep the webhook reachable while Looma runs. For already delegated issues missing a delivery, move them into Todo to send a fresh event. Review and CI budgets are tracked per issue. Codex usage limits pause new turns until the saved cooldown expires.
+Linear webhooks start eligible Todo issues and wake issue changes and clarification replies. Apalis runs issue steps from its SQLite queue, coalesces active deliveries by issue ID and enforces the configured concurrency. GitHub notifications wake the same issue deliveries. Polling continues as recovery for missed CI, revision and merge notifications. Keep both webhook endpoints reachable while Looma runs. Looma moves a merged issue to Done and cleans up its worker without requiring Linear’s GitHub status automation. For already delegated issues missing a delivery, move them into Todo to send a fresh event. Review and CI budgets are tracked per issue. Codex usage limits pause new turns until the saved cooldown expires.
 
 ### Add repository mixins
 
@@ -109,7 +114,7 @@ The registered socket path is opened on reconnect. Mount the dedicated daemon di
 
 - Add the desired outcome, acceptance criteria and relevant testing instructions to an issue. Give it a human assignee, delegate it to Looma, and move it to Todo when its blockers are complete.
 - When Looma asks a question, reply directly to that Linear comment as the current issue assignee. Both agents receive the saved answer.
-- Give feedback in the Linear issue discussion or update the issue description. Looma brings the new context to the developer at a turn boundary. The agent sidebar shows progress and has a stop control.
+- Raise requirements in Linear and discuss implementation on the GitHub PR. The Linear agent sidebar shows progress and has a stop control.
 - Review and merge the PR linked from Linear in GitHub. Looma reuses the issue's sandbox, branch and PR for rework.
 - Move the issue to Canceled or remove its Looma delegation to stop execution and retain its work. A completed issue with a confirmed merged PR is eligible for automatic sandbox deletion. A manually completed issue with no merged PR retains its work.
 

@@ -14,6 +14,8 @@ terminal_states = ["Done", "Canceled"]
 
 [github]
 app_id = 123456
+# Match the secret in the App's webhook settings. Leave empty for polling only.
+webhook_secret = ""
 # Read-only Compose secret. For native runs use the absolute path to the PEM.
 private_key = "/run/secrets/looma-github-app.pem"
 

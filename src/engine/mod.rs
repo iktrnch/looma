@@ -4,7 +4,7 @@ use crate::{
         codex::{DynamicToolCall, DynamicToolCallResponse, DynamicToolOutput},
     },
     config::{Config, Repo, States},
-    git::{Candidate, Checks, Git},
+    git::{Candidate, Checks, Git, GithubNotification},
     linear::{ActivityContent, IssueNotification},
 };
 use anyhow::{Context, Result};
@@ -61,6 +61,8 @@ pub struct Engine {
     signals: Arc<Mutex<Signals>>,
     events: mpsc::Sender<IssueNotification>,
     deliveries: Arc<Mutex<Option<mpsc::Receiver<IssueNotification>>>>,
+    github_events: mpsc::Sender<GithubNotification>,
+    github_deliveries: Arc<Mutex<Option<mpsc::Receiver<GithubNotification>>>>,
 }
 impl Engine {
     pub async fn with_git(
@@ -86,6 +88,7 @@ impl Engine {
             }
         }
         let (events, deliveries) = mpsc::channel(128);
+        let (github_events, github_deliveries) = mpsc::channel(128);
         Ok(Self {
             cfg: Arc::new(cfg),
             store,
@@ -97,6 +100,8 @@ impl Engine {
             secrets: Arc::new(secrets),
             signals: Arc::default(),
             events,
+            github_events,
+            github_deliveries: Arc::new(Mutex::new(Some(github_deliveries))),
             deliveries: Arc::new(Mutex::new(Some(deliveries))),
         })
     }
@@ -177,21 +182,31 @@ impl Engine {
             .unwrap()
             .take()
             .context("engine already running")?;
+        let github = self
+            .github_deliveries
+            .lock()
+            .unwrap()
+            .take()
+            .context("engine already running")?;
         // The next controller reconciles interrupted deliveries using persisted threads.
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => Ok(()),
-            _ = self.dispatch_events(events) => Ok(()),
+            _ = self.dispatch_events(events, github) => Ok(()),
             result = worker => Ok(result?),
         }
     }
 
     async fn advance(&self, task: &Dispatch, continuous: bool) -> Result<()> {
-        self.signals
-            .lock()
-            .unwrap()
-            .active
-            .insert(task.issue.clone(), CancellationToken::new());
+        {
+            let mut signals = self.signals.lock().unwrap();
+            let std::collections::hash_map::Entry::Vacant(active) =
+                signals.active.entry(task.issue.clone())
+            else {
+                return Ok(());
+            };
+            active.insert(CancellationToken::new());
+        }
         let result = self.advance_job(task, continuous).await;
         let mut signals = self.signals.lock().unwrap();
         signals.active.remove(&task.issue);
@@ -257,12 +272,7 @@ impl Engine {
                     self.report_thought(&issue.id, "Issue accepted and queued.", false)
                         .await;
                 }
-                if next_wake
-                    .as_ref()
-                    .is_none_or(|wake| wake.prompts.is_empty())
-                {
-                    next_wake = None;
-                }
+                next_wake = None;
                 let work = self.git.work(repo, &issue.id, &issue.identifier);
                 let job = Job::new(issue, repo, work);
                 self.store.save(&job).await?;

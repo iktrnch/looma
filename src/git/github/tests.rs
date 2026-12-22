@@ -479,3 +479,79 @@ async fn a_commit_change_during_ready_mutation_returns_pr_to_draft() {
         Err(Fault::Changed)
     ));
 }
+
+#[tokio::test]
+async fn replies_to_the_inline_root_and_reacts_to_the_received_comment() {
+    let server = MockServer::start().await;
+    let github = mock_github(&server.uri());
+    get(
+        &server,
+        "collaborators/alice/permission",
+        json!({"permission":"write"}),
+    )
+    .await;
+    get(
+        &server,
+        "collaborators/reader/permission",
+        json!({"permission":"read"}),
+    )
+    .await;
+    get(
+        &server,
+        "pulls/comments/18",
+        json!({"body":"Keep original order", "user":{"login":"looma[bot]"}}),
+    )
+    .await;
+    let mut message = Message {
+        authorized: false,
+        id: "inline-19".into(),
+        thread: Thread::Inline {
+            id: 19,
+            parent: Some(18),
+            review: Some(8),
+        },
+        author: "alice".into(),
+        body: "Replace this comparison.".into(),
+        path: Some("src/lib.rs".into()),
+        line: Some(12),
+        diff_hunk: None,
+        parent: None,
+    };
+    assert!(
+        github
+            .authorize_message(&repo(), 7, &mut message)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        message.parent.as_deref(),
+        Some("looma[bot]: Keep original order")
+    );
+    let mut reader = message.clone();
+    reader.author = "reader".into();
+    assert!(
+        !github
+            .authorize_message(&repo(), 7, &mut reader)
+            .await
+            .unwrap()
+    );
+    for (route, body) in [
+        (
+            "pulls/7/comments/18/replies",
+            json!({"body":"Updated the comparison."}),
+        ),
+        ("pulls/comments/19/reactions", json!({"content":"+1"})),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(format!("/repos/org/repo/{route}")))
+            .and(wiremock::matchers::body_json(body))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    github
+        .respond_to_message(&repo(), 7, &message, Some("Updated the comparison."), true)
+        .await
+        .unwrap();
+}

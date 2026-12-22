@@ -34,6 +34,7 @@ async fn main() -> anyhow::Result<()> {
             "configure linear.webhook_secret before running Looma"
         );
     }
+    let github_webhook = (cfg.github.webhook_secret.clone(), cfg.repositories.clone());
     let db = &cfg.service.database;
     // Keeps the db lock guard alive for the duration of main
     let _lock = if matches!(args.command, Command::Run) {
@@ -51,8 +52,8 @@ async fn main() -> anyhow::Result<()> {
     }
     let listener = tokio::net::TcpListener::bind(listen)
         .await
-        .with_context(|| format!("binding Linear webhook listener at {listen}"))?;
-    tracing::info!(address = %listener.local_addr()?, "Listening for Linear webhooks");
+        .with_context(|| format!("binding webhook listener at {listen}"))?;
+    tracing::info!(address = %listener.local_addr()?, "Listening for webhooks");
     let stop = tokio_util::sync::CancellationToken::new();
     let shutdown = stop.clone();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -62,7 +63,13 @@ async fn main() -> anyhow::Result<()> {
     });
     let server = axum::serve(
         listener,
-        looma::linear::webhook_router(linear, engine.event_sender()),
+        looma::linear::webhook_router(linear, engine.event_sender()).merge(
+            looma::git::github_webhook_router(
+                github_webhook.0,
+                github_webhook.1,
+                engine.github_event_sender(),
+            ),
+        ),
     )
     .with_graceful_shutdown(stop.clone().cancelled_owned());
     tokio::select! {
@@ -126,6 +133,7 @@ async fn setup_engine(
     let secrets = vec![
         cfg.linear.client_secret.clone(),
         cfg.linear.webhook_secret.clone(),
+        cfg.github.webhook_secret.clone(),
     ];
     let codex = Arc::new(Codex::new(sandbox));
     let engine = Engine::with_git(cfg, store, linear.clone(), codex, secrets, git).await?;

@@ -3,7 +3,7 @@ use crate::{
     agent::Role,
     config::{Repo, hash},
     engine::tracker::{Comment, Issue},
-    git::{Checks, Pr, Work},
+    git::{Checks, Message, Pr, Work},
     linear::SessionPrompt,
 };
 use serde::{Deserialize, Deserializer, Serialize};
@@ -34,6 +34,8 @@ pub struct Clarification {
     pub question: String,
     pub comment_id: Option<String>,
     pub answer: Option<Comment>,
+    #[serde(default)]
+    pub discussion_phase: Option<Phase>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Answer {
@@ -63,6 +65,10 @@ fn pending_review<'de, D: Deserializer<'de>>(data: D) -> Result<Option<PendingRe
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
+    #[serde(default)]
+    pub github_pending: Vec<Message>,
+    #[serde(default)]
+    pub github_handled: std::collections::HashSet<String>,
     #[serde(default)]
     pub app_server: bool,
     #[serde(default)]
@@ -116,6 +122,8 @@ pub fn spec(i: &Issue) -> String {
 impl Job {
     pub fn new(issue: Issue, r: &Repo, work: Work) -> Self {
         Self {
+            github_pending: Vec::new(),
+            github_handled: Default::default(),
             app_server: false,
             reviewer_thread: None,
             answers: Vec::new(),
@@ -184,6 +192,15 @@ impl Job {
     pub fn await_ci(&mut self) {
         self.phase = Phase::AwaitingCI;
         self.since = super::store::now();
+    }
+    pub fn queue_github(&mut self, messages: impl IntoIterator<Item = Message>) {
+        for message in messages {
+            if !self.github_handled.contains(&message.id)
+                && !self.github_pending.iter().any(|m| m.id == message.id)
+            {
+                self.github_pending.push(message);
+            }
+        }
     }
     pub fn ci_passed(&self, p: &Pr) -> bool {
         self.head.as_ref() == Some(&p.head)

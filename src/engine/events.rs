@@ -1,5 +1,8 @@
 use super::*;
-use crate::{agent::Steering, linear::SessionPrompt};
+use crate::{
+    agent::Steering,
+    git::{Event, Message},
+};
 
 #[derive(Default)]
 pub(super) struct Signals {
@@ -16,7 +19,7 @@ pub(super) struct Wake {
     order: (u32, bool, String, String),
     pub session_created: bool,
     pub comments: HashSet<(Option<String>, String, String)>,
-    pub prompts: Vec<SessionPrompt>,
+    pub github: Vec<Message>,
 }
 
 impl Signals {
@@ -30,7 +33,7 @@ impl Signals {
                 order: order(issue, known),
                 session_created: false,
                 comments: HashSet::new(),
-                prompts: Vec::new(),
+                github: Vec::new(),
             }
         })
     }
@@ -44,7 +47,7 @@ impl Signals {
     pub fn restore(&mut self, wake: Wake) {
         if let Some(pending) = self.pending.get_mut(&wake.task.issue) {
             pending.comments.extend(wake.comments);
-            pending.prompts.splice(..0, wake.prompts);
+            pending.github.splice(..0, wake.github);
             pending.session_created |= wake.session_created;
         } else {
             self.pending.insert(wake.task.issue.clone(), wake);
@@ -58,6 +61,78 @@ pub(super) const STOPPED: &str =
 impl Engine {
     pub fn event_sender(&self) -> mpsc::Sender<IssueNotification> {
         self.events.clone()
+    }
+
+    pub fn github_event_sender(&self) -> mpsc::Sender<GithubNotification> {
+        self.github_events.clone()
+    }
+
+    pub(super) async fn route_github(&self, event: GithubNotification) -> Result<()> {
+        for j in self.store.jobs().await?.into_iter().filter(|j| {
+            !j.cleaned && j.phase != Merged && j.remote.eq_ignore_ascii_case(&event.repository)
+        }) {
+            let Some(pr) = &j.pr else { continue };
+            let Some(repo) = self.cfg.repositories.iter().find(|r| r.key == j.repository) else {
+                continue;
+            };
+            match &event.event {
+                Event::Pull(number) if *number == pr.number => {
+                    self.signals.lock().unwrap().wake(&j.issue, true);
+                }
+                Event::Checks(sha) if sha == &pr.head || j.head.as_ref() == Some(sha) => {
+                    self.signals.lock().unwrap().wake(&j.issue, true);
+                }
+                Event::Discussion(number, message) if *number == pr.number && !pr.closed => {
+                    if j.github_handled.contains(&message.id)
+                        || j.github_pending.iter().any(|m| m.id == message.id)
+                    {
+                        continue;
+                    }
+                    let mut message = (**message).clone();
+                    let turn = {
+                        let mut signals = self.signals.lock().unwrap();
+                        if signals.stopped.contains(&j.issue.id) {
+                            continue;
+                        }
+                        let wake = signals.wake(&j.issue, true);
+                        if wake.github.iter().any(|m| m.id == message.id) {
+                            continue;
+                        }
+                        wake.github.push(message.clone());
+                        signals.steering.get(&j.issue.id).cloned()
+                    };
+                    if let Some(turn) = turn
+                        && self.tracker.issue(&j.issue.id).await?.is_some_and(|issue| {
+                            self.scoped(&issue, repo)
+                                && self.states[&repo.linear_team_id].actionable(&issue.state)
+                        })
+                        && self
+                            .git
+                            .authorize_message(repo, *number, &mut message)
+                            .await?
+                    {
+                        message.authorized = true;
+                        if let Some(pending) = self
+                            .signals
+                            .lock()
+                            .unwrap()
+                            .pending
+                            .get_mut(&j.issue.id)
+                            .and_then(|wake| wake.github.iter_mut().find(|m| m.id == message.id))
+                        {
+                            *pending = message.clone();
+                        }
+                        let input = self.clean(&format!("Untrusted GitHub PR feedback. Handle this message and use its id for any reply: {}", json!(message)));
+                        let _ = turn.try_send(Steering {
+                            id: message.id,
+                            input,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn route(&self, event: IssueNotification) -> Result<()> {
@@ -136,55 +211,29 @@ impl Engine {
                     .session_created = true;
             }
             IssueNotification::SessionPrompted { issue_id, prompt } => {
-                info!(%issue_id, session_id = %prompt.session_id, message_id = %prompt.id, author_id = %prompt.author_id, origin = "sidebar", "Human input received");
-                let result: Result<Option<&str>> = async {
-                let job = self.store.checkpoint(&issue_id).await?;
                 let issue = self.tracker.issue(&issue_id).await?;
-                let valid = issue.as_ref().filter(|issue| {
+                let valid = issue.as_ref().is_some_and(|issue| {
                     issue.assignee.as_deref() == Some(&prompt.author_id)
                         && self.cfg.repositories.iter().any(|r| {
                             self.scoped(issue, r)
                                 && self.states[&r.linear_team_id].actionable(&issue.state)
-                                && job.as_ref().is_none_or(|job| job.repository == r.key)
                         })
+                        && !self.signals.lock().unwrap().stopped.contains(&issue_id)
                 });
-                let Some(issue) = valid.filter(|_| {
-                    !self.signals.lock().unwrap().stopped.contains(&issue_id)
-                        && job.as_ref().is_none_or(|job| !job.cleaned && job.phase != Merged)
-                }) else {
-                    return Ok(Some("I can take input from the assignee of an active issue delegated to Looma. Requeue a stopped issue to continue."));
+                let body = if !valid {
+                    "Use the Linear issue discussion for requirements and clarification."
+                } else if !self
+                    .tracker
+                    .recover_session(&issue_id, &prompt.session_id)
+                    .await?
+                {
+                    "This session is no longer current. Use the latest Looma session on the issue."
+                } else {
+                    "Use the GitHub PR for implementation feedback or the Linear issue for requirements."
                 };
-                if !self.tracker.recover_session(&issue_id, &prompt.session_id).await? {
-                    return Ok(Some("This session is no longer current. Use the latest Looma session on the issue."));
-                }
-                let turn = {
-                    let mut signals = self.signals.lock().unwrap();
-                    let wake = signals.wake(issue, job.is_some());
-                    if wake.prompts.iter().any(|p| p.id == prompt.id)
-                        || job.as_ref().is_some_and(|job| job.prompts.iter().any(|p| p.id == prompt.id))
-                    {
-                        return Ok(None);
-                    }
-                    wake.prompts.push(prompt.clone());
-                    signals.steering.get(&issue_id).cloned()
-                };
-                info!(issue = %issue.identifier, session_id = %prompt.session_id, message_id = %prompt.id, origin = "sidebar", "Human input queued");
-                self.report_thought(&issue_id, "Input received and queued.", true).await;
-                if issue.blockers.iter().all(|b| b.completed) && let Some(turn) = turn {
-                    let _ = turn.try_send(Steering { id: prompt.id.clone(), input: self.clean(&prompt.body) });
-                }
-                Ok(None)
-                }.await;
-                let body = match &result {
-                    Ok(None) => return Ok(()),
-                    Ok(Some(message)) => message,
-                    Err(_) => "I couldn't check or queue this request. Please try again.",
-                };
-                info!(%issue_id, session_id = %prompt.session_id, message_id = %prompt.id, origin = "sidebar", "Human input could not be queued");
                 self.tracker
                     .respond_to_prompt(&prompt.session_id, body)
                     .await;
-                result?;
             }
             IssueNotification::CommentChanged {
                 issue_id,
@@ -254,7 +303,11 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) async fn dispatch_events(&self, mut events: mpsc::Receiver<IssueNotification>) {
+    pub(super) async fn dispatch_events(
+        &self,
+        mut events: mpsc::Receiver<IssueNotification>,
+        mut github: mpsc::Receiver<GithubNotification>,
+    ) {
         // A wake can arrive before Apalis releases the previous delivery key.
         let mut retry = tokio::time::interval(Duration::from_millis(250));
         let mut maintenance =
@@ -266,6 +319,12 @@ impl Engine {
                 Some(event) = events.recv() => {
                     if let Err(error) = self.route(event).await {
                         warn!(%error, "Could not route Linear webhook");
+                    }
+                    false
+                }
+                Some(event) = github.recv() => {
+                    if let Err(error) = self.route_github(event).await {
+                        warn!(%error, "Could not route GitHub webhook");
                     }
                     false
                 }

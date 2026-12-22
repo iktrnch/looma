@@ -48,6 +48,8 @@ pub struct Config {
 pub struct GithubConfig {
     pub app_id: u64,
     pub private_key: PathBuf,
+    #[serde(default)]
+    pub webhook_secret: String,
 }
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
