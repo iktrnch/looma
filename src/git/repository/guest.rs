@@ -11,29 +11,20 @@ const MAX_PACK: usize = 512 * 1024 * 1024;
 pub(super) struct Guest {
     sandbox: Sandbox,
     credential: String,
-    pub(super) token: String,
 }
 
 impl Git {
-    pub fn for_sandbox(
-        root: PathBuf,
-        name: String,
-        email: String,
-        timeout: Duration,
-        sandbox: Sandbox,
-        credential: String,
-        token: String,
-    ) -> Result<Self> {
+    pub fn for_sandbox(cfg: &crate::config::Config, sandbox: Sandbox) -> Result<Self> {
+        let service = &cfg.service;
         Ok(Self {
-            root,
-            name,
-            email,
-            timeout,
-            forge: Arc::new(Github::new(token.clone())?),
+            root: service.workspace_root.clone(),
+            name: service.git_name.clone(),
+            email: service.git_email.clone(),
+            timeout: Duration::from_secs(service.command_timeout_seconds),
+            forge: Arc::new(Github::new(&cfg.github, &cfg.repositories)?),
             guest: Some(Guest {
                 sandbox,
-                credential,
-                token,
+                credential: cfg.sandbox.credential.clone(),
             }),
         })
     }
@@ -141,7 +132,8 @@ impl Git {
     async fn update_guest_base(&self, r: &Repo, w: &Work) -> Result<String> {
         self.trusted_git_dir(w).await?;
         let refspec = format!("+refs/heads/{}:{BASE_REF}", r.base_branch);
-        self.git(
+        self.git_remote(
+            r,
             &w.path,
             &[
                 "fetch",
@@ -345,7 +337,8 @@ impl Git {
                 .await?;
         }
         let branch = format!("refs/heads/{}", w.branch);
-        self.git(
+        self.git_remote(
+            r,
             &w.path,
             &[
                 "push",

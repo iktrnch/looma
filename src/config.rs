@@ -20,6 +20,7 @@ pub struct Repo {
     #[serde(default)]
     pub linear_project_id: String,
     pub github_repo: String,
+    pub installation_id: u64,
     #[serde(skip)]
     pub clone_url: String,
     pub base_branch: String,
@@ -33,7 +34,7 @@ pub struct Repo {
 pub struct Config {
     pub service: Service,
     pub linear: LinearConfig,
-    pub github: Key,
+    pub github: GithubConfig,
     #[serde(default)]
     pub codex: Agent,
     #[serde(default)]
@@ -44,8 +45,9 @@ pub struct Config {
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Key {
-    pub token: String,
+pub struct GithubConfig {
+    pub app_id: u64,
+    pub private_key: PathBuf,
 }
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -238,14 +240,14 @@ impl Config {
             "invalid Git identity, state mapping or Codex settings"
         );
         ensure!(
-            [
-                &cfg.linear.client_id,
-                &cfg.linear.client_secret,
-                &cfg.github.token
-            ]
-            .into_iter()
-            .all(|v| !v.trim().is_empty() && !v.chars().any(char::is_whitespace)), // test for non-empty and no whitespace
-            "Linear OAuth and/or GitHub credentials are not specified or malformed"
+            [&cfg.linear.client_id, &cfg.linear.client_secret]
+                .into_iter()
+                .all(|v| !v.trim().is_empty() && !v.chars().any(char::is_whitespace)), // test for non-empty and no whitespace
+            "Linear OAuth credentials are not specified or malformed"
+        );
+        ensure!(
+            cfg.github.app_id > 0 && absolute(&cfg.github.private_key),
+            "expected a GitHub App ID and an absolute private key path"
         );
         ensure!(!cfg.repositories.is_empty(), "no enabled repositories");
         let atom = |value: &str| {
@@ -269,10 +271,11 @@ impl Config {
                 "invalid or overlapping repository mapping"
             );
             ensure!(
-                r.github_repo
-                    .split_once('/')
-                    .is_some_and(|(owner, repo)| atom(owner) && atom(repo)),
-                "expected a GitHub owner/repository"
+                r.installation_id > 0
+                    && r.github_repo
+                        .split_once('/')
+                        .is_some_and(|(owner, repo)| atom(owner) && atom(repo)),
+                "expected a GitHub owner/repository and installation ID"
             );
             r.clone_url = format!("https://github.com/{}.git", r.github_repo);
             ensure!(

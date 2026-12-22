@@ -33,11 +33,22 @@ fn fixture() -> (TempDir, Git, Repo) {
         "Tester".into(),
         "test@example.com".into(),
         Duration::from_secs(5),
-        Arc::new(Github::new("test".into()).unwrap()),
+        Arc::new(
+            Github::new(
+                &crate::config::GithubConfig {
+                    app_id: 1,
+                    private_key: Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("tests/fixtures/github-app-test.pem"),
+                },
+                &[],
+            )
+            .unwrap(),
+        ),
     );
     let repo = Repo {
         key: "repo".into(),
         github_repo: "owner/project".into(),
+        installation_id: 42,
         base_branch: "main".into(),
         clone_url: remote.display().to_string(),
         required_checks: vec!["test".into()],
@@ -46,6 +57,18 @@ fn fixture() -> (TempDir, Git, Repo) {
         linear_project_id: "project".into(),
     };
     (tmp, manager, repo)
+}
+
+fn sandbox_git(fixture: Git, repo: &Repo, sandbox: crate::agent::sandbox::Sandbox) -> Git {
+    let mut cfg =
+        crate::config::Config::parse(include_str!("../../../looma.example.toml")).unwrap();
+    cfg.service.workspace_root = fixture.root;
+    cfg.service.git_name = fixture.name;
+    cfg.service.git_email = fixture.email;
+    cfg.github.private_key =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/github-app-test.pem");
+    cfg.repositories = vec![repo.clone()];
+    Git::for_sandbox(&cfg, sandbox).unwrap()
 }
 
 #[tokio::test]
@@ -221,16 +244,7 @@ async fn real_worker_transfers_and_publishes_only_git_objects() {
         .await
         .unwrap();
     let id = created["id"].as_str().unwrap().to_owned();
-    let controller = Git::for_sandbox(
-        git_fixture.root,
-        git_fixture.name,
-        git_fixture.email,
-        Duration::from_secs(30),
-        sandbox.clone(),
-        String::new(),
-        String::new(),
-    )
-    .unwrap();
+    let controller = sandbox_git(git_fixture, &repo, sandbox.clone());
     let worker = sandbox.clone();
     let worker_id = id.clone();
     let result = tokio::spawn(async move {
@@ -270,16 +284,11 @@ async fn real_worker_transfers_and_publishes_only_git_objects() {
 #[tokio::test]
 async fn trusted_publisher_uses_the_issue_branch_and_requires_the_recorded_remote_head() {
     let (temp, fixture, repo) = fixture();
-    let controller = Git::for_sandbox(
-        fixture.root,
-        fixture.name,
-        fixture.email,
-        Duration::from_secs(30),
+    let controller = sandbox_git(
+        fixture,
+        &repo,
         crate::agent::sandbox::Sandbox::new(&temp.path().join("unused.sock")).unwrap(),
-        String::new(),
-        String::new(),
-    )
-    .unwrap();
+    );
     let work = controller.work(&repo, "issue", "TEST-1");
     let upstream = Path::new(&repo.clone_url);
     let original_base = git(upstream, &["rev-parse", "main"]);
@@ -316,4 +325,67 @@ async fn trusted_publisher_uses_the_issue_branch_and_requires_the_recorded_remot
         .unwrap();
     assert_eq!(git(upstream, &["rev-parse", &work.branch]), head);
     assert_eq!(git(upstream, &["rev-parse", "main"]), original_base);
+}
+
+#[tokio::test]
+async fn authenticated_controller_provisions_guest_without_github_credentials() {
+    use axum::{Router, body::Bytes, http::HeaderMap, routing::get};
+    use serde_json::{Value, json};
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    let (dir, fixture, repo) = fixture();
+    let github = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/app/installations/42/access_tokens"))
+        .respond_with(
+            ResponseTemplate::new(201)
+                .set_body_json(json!({"token":"controller-only-token","permissions":{}})),
+        )
+        .expect(1)
+        .mount(&github)
+        .await;
+    let socket = dir.path().join("sandboxd.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let sandbox = crate::agent::sandbox::Sandbox::new(&socket).unwrap();
+    let mut git = sandbox_git(fixture, &repo, sandbox);
+    git.forge = Arc::new(
+        Github::app(
+            123,
+            include_bytes!("../../../tests/fixtures/github-app-test.pem"),
+            std::slice::from_ref(&repo),
+            &github.uri(),
+        )
+        .unwrap(),
+    );
+    git.forge.git_authorization(&repo).await.unwrap();
+
+    let daemon = tokio::spawn(async move {
+        axum::serve(listener, Router::new()
+            .route("/v0/sandboxes", get(|| async { json!({"sandboxes":[]}).to_string() })
+                .post(|headers: HeaderMap, bytes: Bytes| async move {
+                    assert!(!headers.contains_key("authorization"));
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    let name = body["display_name"].as_str().unwrap();
+                    assert_eq!(body, json!({
+                        "display_name":name,
+                        "kits":[{"ref":crate::agent::sandbox::KIT}],
+                        "bindings":{"credentials":[{"service":"openai","secret_id":"openai"}]}
+                    }));
+                    json!({"id":"saved","display_name":name,"status":"running"}).to_string()
+                }))
+            .route("/v0/sandboxes/saved", get(|| async { json!({"id":"saved","status":"running"}).to_string() }))
+        ).await.unwrap();
+    });
+    let mut work = git.work(&repo, "issue", "TEST-1");
+    git.provision(&repo, &mut work, "deployment").await.unwrap();
+    assert_eq!(work.sandbox.as_deref(), Some("saved"));
+    assert!(
+        !serde_json::to_string(&work)
+            .unwrap()
+            .contains("controller-only-token")
+    );
+    daemon.abort();
 }

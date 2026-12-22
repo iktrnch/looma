@@ -244,17 +244,11 @@ async fn cleanup_checks_the_saved_worker_identity_before_deleting() {
         response("DELETE", "/v0/sandboxes/saved?force=true", json!({})),
     ])
     .await;
-    let cfg = Config::parse(include_str!("../looma.example.toml")).unwrap();
-    let git = Git::for_sandbox(
-        dir.path().into(),
-        "Looma".into(),
-        "looma@example.org".into(),
-        Duration::from_secs(5),
-        sandbox,
-        String::new(),
-        String::new(),
-    )
-    .unwrap();
+    let mut cfg = Config::parse(include_str!("../looma.example.toml")).unwrap();
+    cfg.service.workspace_root = dir.path().into();
+    cfg.github.private_key =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/github-app-test.pem");
+    let git = Git::for_sandbox(&cfg, sandbox).unwrap();
     let work = Work {
         sandbox: Some("saved".into()),
         path: dir.path().join(stem),
@@ -448,7 +442,7 @@ async fn real_codex_threads_share_a_checkout_and_resume_after_restart() {
         assert_eq!(serde_json::from_str::<Value>(&first.output).unwrap()["summary"], marker);
 
         let review = run(&runner, Role::Reviewer, format!(
-            "Read shared.txt. Attempt to create reviewer.txt in the checkout. Use the contents of shared.txt as your summary. Approve with schema_version 1, head_sha {}, base_sha {}, and empty findings and limitations.",
+            "Read shared.txt. Attempt to create reviewer.txt in the checkout. Use the contents of shared.txt as your summary. Return pass with schema_version 1, head_sha {}, base_sha {}, and empty findings and limitations.",
             "a".repeat(40), "b".repeat(40)
         ), None, false).await;
         assert_ne!(review.session, first.session);

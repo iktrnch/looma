@@ -7,14 +7,23 @@ use serde_json::json;
 fn exact_binding() {
     let h = "a".repeat(40);
     let b = "b".repeat(40);
-    let mut v = json!({"schema_version":1,"head_sha":h,"base_sha":b,"verdict":"approved","summary":"tested","limitations":[],"findings":[]});
+    let mut v = json!({"schema_version":1,"head_sha":h,"base_sha":b,"verdict":"pass","summary":"tested","limitations":[],"findings":[]});
+    assert_eq!(
+        schema(Role::Reviewer)["properties"]["verdict"]["enum"],
+        json!(["pass", "fail"])
+    );
+    for legacy in ["approved", "changes_requested", "blocked", "needs_input"] {
+        v["verdict"] = json!(legacy);
+        assert!(review(&v.to_string(), &h, &b).is_err());
+    }
+    v["verdict"] = json!("pass");
     assert!(review(&v.clone().to_string(), &h, &b).is_ok());
     assert!(review(&v.clone().to_string(), &b, &h).is_err());
-    v["verdict"] = json!("changes_requested");
+    v["verdict"] = json!("fail");
     assert!(review(&v.clone().to_string(), &h, &b).is_err());
     v["findings"] = json!([{"severity":"high","title":"Data loss","evidence":"step 1","impact":"loss","requested_change":"fix","path":"src/x","line_start":1,"line_end":1}]);
     assert!(review(&v.clone().to_string(), &h, &b).is_ok());
-    v["verdict"] = json!("approved");
+    v["verdict"] = json!("pass");
     assert!(review(&v.clone().to_string(), &h, &b).is_err());
     v["findings"][0]["severity"] = json!("advisory");
     assert!(review(&v.clone().to_string(), &h, &b).is_ok());

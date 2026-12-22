@@ -1,6 +1,6 @@
 # Looma
 
-Looma works through Linear as an assignable software developer. Delegate a Todo issue to Looma and it implements the change, runs local tests, commissions an independent Codex review, and opens a GitHub PR and notifies the assignee once the configured checks pass. Looma reports progress, review findings and requests for clarification in Linear. A human decides whether to merge.
+Looma works through Linear as an assignable software developer. Delegate a Todo issue to Looma and it implements the change, runs local tests and opens a draft PR. It commissions an independent Codex review when required CI passes and marks the PR ready after approval. Review findings live on GitHub. Looma reports progress and requests clarification in Linear. A human decides whether to merge.
 
 ## Deploy
 
@@ -43,7 +43,19 @@ Client credentials create an app user for the workspace without an extra Linear 
 
 ### 3. Give the controller access to GitHub
 
-Create a fine-grained personal access token for only the configured repositories. Grant **Contents** and **Pull requests** read/write plus **Checks** and **Commit statuses** read. Put the token in `github.token`. Configure branch protection and required checks on GitHub, and list the corresponding check names in each repository entry. The controller fetches the base and pushes issue branches over HTTPS. [GitHub fine-grained token permissions](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens)
+Create a GitHub App and generate a private key. Set `github.app_id` to the numeric App ID and `github.private_key` to the absolute path of the PEM in the controller. Keep the App's webhook disabled for Looma. Install the App on every configured owner or organization, select the repositories Looma will use, and set each repository's `installation_id` to the numeric ID in that installation's settings URL. A single App can have multiple installations. Installations on other owners require an App that those owners can install. [GitHub App installation authentication](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)
+
+Grant these repository permissions.
+
+| Permission | Access |
+| --- | --- |
+| Contents | Read and write |
+| Pull requests | Read and write |
+| Checks | Read |
+| Commit statuses | Read |
+| Metadata | Read, granted automatically |
+
+Configure branch protection and list the required check names under each repository's `required_checks`. CI must publish those checks for the PR head while the PR is still in draft, including on branch updates. GitHub must support draft PRs for the configured repositories. Keep a human responsible for merging. [GitHub App permissions](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/choosing-permissions-for-a-github-app) · [GitHub Actions triggers](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
 
 ### 4. Start the controller
 
@@ -51,8 +63,10 @@ Put [`compose.yml`](compose.yml) and a private copy of [`looma.example.toml`](lo
 
 Compose mounts the dedicated directory containing the daemon socket at `/run/looma/sandboxes`. Use the parent directory of the `socket` path from `sbx daemon status --json`. Set `LOOMA_SANDBOX_SOCKET_DIR` in the shell or edit the bind source in `compose.yml` if it differs from the default. If the socket filename differs, update `sandbox.socket` to the corresponding container path. Compose also mounts the host `sbx` executable read-only. Set `LOOMA_SBX_BINARY` to its absolute path if it is installed outside `/usr/bin/sbx`. Native controller runs resolve `sbx` from `PATH`. The container runs with UID 1000 by default. For another daemon user, set `LOOMA_UID` to the daemon socket's numeric owner and ensure that UID can read `settings.toml`. Keep its permissions at `0600` and use a stable UID for an existing state volume.
 
+Save the PEM as `github-app.pem` beside `compose.yml`, or set `LOOMA_GITHUB_PRIVATE_KEY` to its host path. Compose mounts it as a read-only secret at `/run/secrets/looma-github-app.pem`. Ensure the container UID can read the host file. Keep the PEM and settings out of source control.
+
 ```sh
-chmod 600 settings.toml
+chmod 600 settings.toml github-app.pem
 docker compose up -d
 docker compose logs -f looma
 ```
@@ -81,7 +95,7 @@ Omit `mixins` to use the pinned Codex workload alone. Docker resolves the mixins
 
 ### Upgrade an existing controller
 
-Stop the controller and back up its Compose state volume before starting this version. The existing forward migration keeps the latest checkpoint per issue and removes the historical workflow audit and operator-control tables. Issues previously using `codex exec` start App Server threads on their next turn using the retained sandbox, checkout and workflow context. Old pending queue deliveries without a checkpoint are discovered again through Linear Todo. No database reset is required. Take issues out of delegation before upgrading if they were stopped only through the old operator CLI.
+Stop the controller and back up its Compose state volume before starting this version. Replace the old `github.token` setting with the App ID, key file path and per-repository installation IDs above. Saved PRs and branches are reused. The existing forward migration keeps the latest checkpoint per issue and removes the historical workflow audit and operator-control tables. Issues previously using `codex exec` start App Server threads on their next turn using the retained sandbox, checkout and workflow context. Old pending queue deliveries without a checkpoint are discovered again through Linear Todo. No database reset is required. Take issues out of delegation before upgrading if they were stopped only through the old operator CLI.
 
 Remove `service.min_free_mb`, `workflow.lease_seconds` and `workflow.max_retry_backoff_seconds` from older settings if present. Active work uses Linear delegation and statuses. Legacy native checkouts remain on disk and require manual recovery before their unpublished work can be moved into a sandbox.
 

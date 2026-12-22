@@ -1,4 +1,5 @@
 use super::{tracker::Comment, *};
+use crate::git::Pr;
 
 impl Engine {
     pub(super) async fn live(&self, j: &Job, r: &Repo) -> Result<Issue> {
@@ -42,10 +43,10 @@ impl Engine {
         &self,
         j: &mut Job,
         r: &Repo,
-        candidate: Option<&Candidate>,
+        review: Option<(&Candidate, &Pr)>,
         comments: Option<Vec<Comment>>,
     ) -> Result<Run> {
-        let role = if candidate.is_some() {
+        let role = if review.is_some() {
             Role::Reviewer
         } else {
             Role::Developer
@@ -80,6 +81,7 @@ impl Engine {
                 Some(json!({"question": answer.question, "answer": reply.body}))
             })
             .collect();
+        let candidate = review.map(|(candidate, _)| candidate);
         let mut input = json!({
             "issue": j.issue,
             "issue_comments": comments,
@@ -88,16 +90,29 @@ impl Engine {
             "handoff": j.feedback,
             "review_findings": j.findings,
             "developer_response": candidate.and(j.dev.as_ref()),
+            "pull_request": review.map(|(_, pr)| json!({
+                "number": pr.number,
+                "url": pr.url,
+                "required_checks": r.required_checks,
+                "checks_passed": true,
+            })),
             "head_sha": candidate.map(|c| &c.head),
             "base_sha": candidate.map(|c| &c.base),
             "merge_base": candidate.map(|c| &c.merge_base),
             "diff": candidate.map(|c| &c.diff)
         });
         redact_input(&mut input, &|value| self.clean(value));
-        let attempt = j.attempt.as_ref().filter(|(saved, _)| *saved == role);
-        let id = attempt
-            .map(|(_, id)| id.clone())
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        // Old reviewer attempts can recover output from the previous verdict contract.
+        let attempt = j.attempt.as_ref().filter(|(saved, id)| {
+            *saved == role && (role == Role::Developer || id.starts_with("review-"))
+        });
+        let id = attempt.map(|(_, id)| id.clone()).unwrap_or_else(|| {
+            let id = Uuid::new_v4();
+            match role {
+                Role::Developer => id.to_string(),
+                Role::Reviewer => format!("review-{id}"),
+            }
+        });
         let recover = j.app_server && attempt.is_some();
         let cancel = self.signals.lock().unwrap().active[&j.issue.id].clone();
         let (events, mut incoming) = tokio::sync::mpsc::channel(8);

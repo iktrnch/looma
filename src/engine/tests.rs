@@ -4,7 +4,7 @@ use super::{
     Engine,
     job::{Job, Phase},
     store::Store,
-    types::{Fault, Result},
+    types::{Fault, Result, Review},
 };
 use crate::{
     agent::{
@@ -68,8 +68,11 @@ struct Scenario {
     pr: Option<Pr>,
     branch: Option<String>,
     creates: u32,
+    publishes: u32,
+    parked: Vec<String>,
     developers: Vec<PathBuf>,
     reviews: Vec<(String, String)>,
+    posted_reviews: Vec<(String, Review)>,
     fail_ci: bool,
     pending_ci: bool,
     request_change: bool,
@@ -77,7 +80,7 @@ struct Scenario {
     invalid_review: bool,
     developer_has_questions: bool,
     developer_questions: usize,
-    reviewer_question: bool,
+    ambiguity: bool,
     replies: Vec<(String, String, Comment)>,
     post_review_outage: bool,
     deny_pr: bool,
@@ -253,6 +256,10 @@ fn remote(r: &Repo, branch: &str) -> String {
 
 #[async_trait]
 impl Forge for External {
+    async fn git_authorization(&self, _: &Repo) -> Result<String> {
+        unreachable!("native Git fixtures use local remotes")
+    }
+
     async fn doctor(&self, _: &Repo) -> Result<()> {
         Ok(())
     }
@@ -284,11 +291,25 @@ impl Forge for External {
         p.checks = checks;
         Ok(Some(p.clone()))
     }
-    async fn publish(&self, r: &Repo, branch: &str, title: &str, body: &str) -> Result<Pr> {
+    async fn publish(
+        &self,
+        r: &Repo,
+        branch: &str,
+        known: Option<u64>,
+        head: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<Pr> {
         assert!(title.contains("TEST-1") || body.contains("TEST-1"));
         {
             let mut s = self.0.lock().unwrap();
-            if s.pr.is_none() {
+            assert_eq!(remote(r, branch), head);
+            s.publishes += 1;
+            if let Some(pr) = &s.pr {
+                assert!(known.is_none_or(|number| number == pr.number));
+                assert!(pr.draft);
+            } else {
+                assert!(known.is_none());
                 s.creates += 1;
                 s.branch = Some(branch.into());
                 s.pr = Some(Pr {
@@ -298,15 +319,52 @@ impl Forge for External {
                     base: remote(r, &r.base_branch),
                     merged: false,
                     closed: false,
+                    draft: true,
                     merge_sha: None,
                     mergeable: Some(true),
                     checks: Checks::Pending,
                 });
             }
+            if s.lose_reply == Some("PR publication") {
+                s.lose_reply = None;
+                return Err(Fault::Retry("PR response lost".into(), None));
+            }
         }
         self.discover(r, branch, Some(7))
             .await?
             .ok_or(Fault::Changed)
+    }
+    async fn set_draft(&self, _: &Repo, _: &str, pr: &Pr, draft: bool) -> Result<()> {
+        let mut s = self.0.lock().unwrap();
+        let actual = s.pr.as_mut().unwrap();
+        assert_eq!(pr.number, actual.number);
+        assert_eq!(pr.head, actual.head);
+        assert_eq!(pr.base, actual.base);
+        actual.draft = draft;
+        Ok(())
+    }
+
+    async fn submit_review(
+        &self,
+        _: &Repo,
+        _: &str,
+        pr: &Pr,
+        marker: &str,
+        review: &Review,
+    ) -> Result<()> {
+        let mut s = self.0.lock().unwrap();
+        assert!(s.pr.as_ref().unwrap().draft);
+        assert_eq!(pr.head, review.head_sha);
+        assert_eq!(pr.base, review.base_sha);
+        if s.posted_reviews.iter().any(|(saved, _)| saved == marker) {
+            return Ok(());
+        }
+        s.posted_reviews.push((marker.into(), review.clone()));
+        if s.lose_reply == Some("review publication") {
+            s.lose_reply = None;
+            return Err(Fault::Retry("review response lost".into(), None));
+        }
+        Ok(())
     }
 }
 
@@ -314,6 +372,10 @@ const REVIEW_SESSION: &str = "4d2713c9-9749-4048-b445-ee2ad978e751";
 const SESSION: &str = "c9458ed5-a4bf-4922-9413-eae98c11866f";
 #[async_trait]
 impl Runner for External {
+    async fn close(&self, sandbox_id: &str) {
+        self.0.lock().unwrap().parked.push(sandbox_id.into());
+    }
+
     fn rate_limits(&self) -> Vec<RateLimitSnapshot> {
         self.0.lock().unwrap().rate_limits.clone()
     }
@@ -373,19 +435,19 @@ impl Runner for External {
 
         match request.role {
             Role::Developer => {
+                assert!(s.pr.as_ref().is_none_or(|pr| pr.draft));
                 let mut addressed = vec![];
                 if let Some(previous) = s.developers.first() {
                     assert_eq!(&request.workspace, previous);
                     assert_eq!(request.resume.as_deref(), Some(SESSION));
                     assert!(request.workspace.join("change").is_file());
-                    if s.replies
-                        .iter()
-                        .any(|(_, _, reply)| reply.body == "Confirmed review criterion")
-                    {
-                        assert!(request.prompt.contains("Confirmed review criterion"));
-                    }
                     if s.request_change && s.reviews.len() == 1 {
-                        assert!(request.prompt.contains("drops the second record"));
+                        let evidence = if s.ambiguity {
+                            "The issue does not specify the order"
+                        } else {
+                            "drops the second record"
+                        };
+                        assert!(request.prompt.contains(evidence));
                         assert!(request.prompt.contains("F1-1"));
                         addressed.push("F1-1");
                     }
@@ -424,7 +486,9 @@ impl Runner for External {
                 })
             }
             Role::Reviewer => {
-                s.reviewer_prompts.push(request.prompt.clone());
+                let pr = s.pr.as_ref().expect("draft PR before independent review");
+                assert!(pr.draft);
+                assert_eq!(pr.checks, Checks::Passed);
                 if !s.reviews.is_empty() {
                     assert_eq!(request.resume.as_deref(), Some(REVIEW_SESSION));
                 }
@@ -436,10 +500,6 @@ impl Runner for External {
                     assert!(request.prompt.contains("\"addressed\":[\"F1-1\"]"));
                 }
                 assert!(s.developers.contains(&request.workspace));
-                if s.reviewer_question {
-                    assert!(request.prompt.contains("First answer"));
-                    assert!(request.prompt.contains("Second answer"));
-                }
                 assert!(request.workspace.join("change").is_file());
                 assert!(request.workspace.join(".git").exists());
                 let input: serde_json::Value = serde_json::from_str(
@@ -453,16 +513,20 @@ impl Runner for External {
                 let head = input["head_sha"].as_str().unwrap().to_owned();
                 let base = input["base_sha"].as_str().unwrap().to_owned();
                 assert!(request.prompt.contains("+revision "));
-                if s.reviewer_question {
-                    s.reviewer_question = false;
-                    return Ok(Run {
-                        session: Some(REVIEW_SESSION.into()),
-                        output: json!({"schema_version":1,"head_sha":head,"base_sha":base,"verdict":"needs_input","findings":[],"summary":"Clarify review criterion?","limitations":[]}).to_string(),
-                    });
-                }
+                assert_eq!(input["pull_request"]["number"], pr.number);
+                assert_eq!(input["pull_request"]["url"], pr.url);
+                assert_eq!(input["pull_request"]["required_checks"], json!(["test"]));
+                assert_eq!(input["pull_request"]["checks_passed"], true);
+                assert_eq!(head, pr.head);
+                assert_eq!(base, pr.base);
+                s.reviewer_prompts.push(request.prompt.clone());
                 s.reviews.push((head.clone(), base.clone()));
                 let reject = s.request_change && s.reviews.len() == 1;
-                let findings = if reject {
+                let findings = if reject && s.ambiguity {
+                    vec![
+                        json!({"severity":"medium","path":"","line_start":0,"line_end":0,"title":"Clarify sort order","evidence":"The issue does not specify the order","impact":"Either ordering could be wrong","requested_change":"Confirm the required order with the assignee"}),
+                    ]
+                } else if reject {
                     vec![
                         json!({"severity":"high","path":"change","line_start":1,"line_end":1,"title":"index truncation","evidence":"drops the second record","impact":"data loss","requested_change":"keep both records"}),
                     ]
@@ -471,7 +535,7 @@ impl Runner for External {
                 };
                 Ok(Run {
                     session: Some(REVIEW_SESSION.into()),
-                    output: json!({"schema_version":1,"head_sha": if s.invalid_review {"bad".to_string()} else {head},"base_sha":base,"verdict":if reject{"changes_requested"}else{"approved"},"findings":findings,"summary":"checked all changes","limitations":[]}).to_string(),
+                    output: json!({"schema_version":1,"head_sha": if s.invalid_review {"bad".to_string()} else {head},"base_sha":base,"verdict":if reject{"fail"}else{"pass"},"findings":findings,"summary":"checked all changes","limitations":[]}).to_string(),
                 })
             }
         }
@@ -529,8 +593,11 @@ impl Fixture {
             pr: None,
             branch: None,
             creates: 0,
+            publishes: 0,
+            parked: vec![],
             developers: vec![],
             reviews: vec![],
+            posted_reviews: vec![],
             fail_ci: false,
             pending_ci: false,
             request_change: false,
@@ -538,7 +605,7 @@ impl Fixture {
             invalid_review: false,
             developer_has_questions: false,
             developer_questions: 0,
-            reviewer_question: false,
+            ambiguity: false,
             replies: vec![],
             post_review_outage: false,
             deny_pr: false,
@@ -605,6 +672,7 @@ impl Fixture {
         engine.route(self.issue_event()).await?;
         let issue = self.scenario().issue.id.clone();
         if let Some(job) = self.store.checkpoint(&issue).await?
+            && job.phase == Phase::WaitingForHuman
             && let Some(parent) = job
                 .clarification
                 .as_ref()
@@ -651,6 +719,30 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn pass_publishes_review_and_parks_the_retained_worker() {
+    let f = Fixture::new().await;
+    let engine = f.start().await;
+    let mut job = f.until(&engine, Phase::Reviewing).await;
+    job.work.sandbox = Some("retained-worker".into());
+    job.reviewer_thread = Some(REVIEW_SESSION.into());
+    job.attempt = Some((Role::Reviewer, "legacy-attempt".into()));
+    f.store.save(&job).await.unwrap();
+
+    let ready = f.until(&engine, Phase::ReadyForHuman).await;
+    f.tick(&engine).await.unwrap();
+    let s = f.scenario();
+    let pr = s.pr.as_ref().unwrap();
+    assert!(!pr.draft && !pr.merged && ready.approved(pr));
+    assert_eq!(s.posted_reviews[0].1.verdict, super::Verdict::Pass);
+    assert_eq!(s.issue.state, state("In Review"));
+    assert_eq!(s.parked, ["retained-worker"]);
+    assert_eq!(ready.work.sandbox, job.work.sandbox);
+    assert_eq!(ready.session, job.session);
+    assert_eq!(ready.reviewer_thread, job.reviewer_thread);
+    assert!(s.attempt_ids.last().unwrap().starts_with("review-"));
+}
+
+#[tokio::test]
 async fn exact_review_rework_restart_human_rework_and_human_merge() {
     let f = Fixture::new().await;
     f.scenario().request_change = true;
@@ -664,9 +756,17 @@ async fn exact_review_rework_restart_human_rework_and_human_merge() {
         assert_eq!(s.reviews.len(), 2);
         assert_ne!(s.reviews[0].0, s.reviews[1].0);
         assert!(ready.approved(s.pr.as_ref().unwrap()));
-        assert!(s.comments.iter().any(
-            |c| c.body.contains("drops the second record") && c.body.contains(&s.reviews[0].0)
-        ));
+        assert_eq!(s.posted_reviews.len(), 2);
+        let rejected = &s.posted_reviews[0].1;
+        assert_eq!(rejected.verdict, super::Verdict::Fail);
+        assert_eq!(rejected.head_sha, s.reviews[0].0);
+        assert_eq!(rejected.findings[0].evidence, "drops the second record");
+        assert!(
+            !s.comments
+                .iter()
+                .any(|c| c.body.contains("drops the second record"))
+        );
+        assert!(!s.pr.as_ref().unwrap().draft);
         s.comments.len()
     };
     drop(engine);
@@ -702,6 +802,83 @@ async fn exact_review_rework_restart_human_rework_and_human_merge() {
 }
 
 #[tokio::test]
+async fn clarification_resolves_review_finding_on_the_same_commit() {
+    let f = Fixture::new().await;
+    {
+        let mut s = f.scenario();
+        s.request_change = true;
+        s.ambiguity = true;
+    }
+    let engine = f.start().await;
+    let rework = f.until(&engine, Phase::Developing).await;
+    {
+        let mut s = f.scenario();
+        s.no_edit = true;
+        s.developer_questions = 1;
+    }
+    let waiting = f.until(&engine, Phase::WaitingForHuman).await;
+    let parent = waiting
+        .clarification
+        .as_ref()
+        .unwrap()
+        .comment_id
+        .as_deref()
+        .unwrap();
+    reply(&f, parent, "human", false, "The current order is correct.");
+    let ready = f.until(&engine, Phase::ReadyForHuman).await;
+    let s = f.scenario();
+    assert_eq!(ready.head, rework.head);
+    assert_eq!(ready.base, rework.base);
+    assert_eq!(ready.session, rework.session);
+    assert_eq!(ready.reviewer_thread, rework.reviewer_thread);
+    assert_eq!(s.publishes, 1);
+    assert_eq!(s.posted_reviews[0].1.verdict, super::Verdict::Fail);
+    assert_eq!(s.posted_reviews[1].1.verdict, super::Verdict::Pass);
+    assert_ne!(s.posted_reviews[0].0, s.posted_reviews[1].0);
+    assert!(s.developer_prompts[1].contains("Confirm the required order with the assignee"));
+    assert!(s.reviewer_prompts[1].contains("The current order is correct."));
+}
+
+#[tokio::test]
+async fn retry_resumes_a_legacy_no_commit_block_with_the_same_workspace_and_pr() {
+    let f = Fixture::new().await;
+    f.scenario().request_change = true;
+    let engine = f.start().await;
+    let mut blocked = f.until(&engine, Phase::Developing).await;
+    blocked.phase = Phase::Blocked;
+    blocked.reason = Some("rework produced no new commit".into());
+    blocked.issue.state = state("Blocked");
+    blocked.work.sandbox = Some("retained-worker".into());
+    f.store.save(&blocked).await.unwrap();
+    {
+        let mut s = f.scenario();
+        s.issue.state = state("Blocked");
+        s.no_edit = true;
+    }
+    drop(engine);
+
+    let engine = f.start().await;
+    engine
+        .route(IssueNotification::SessionCreated {
+            issue_id: blocked.issue.id.clone(),
+        })
+        .await
+        .unwrap();
+    let ready = f.until(&engine, Phase::ReadyForHuman).await;
+    assert_eq!(ready.head, blocked.head);
+    assert_eq!(ready.work.branch, blocked.work.branch);
+    assert_eq!(ready.work.path, blocked.work.path);
+    assert_eq!(ready.work.sandbox, blocked.work.sandbox);
+    assert_eq!(ready.session, blocked.session);
+    assert_eq!(ready.reviewer_thread, blocked.reviewer_thread);
+    assert_eq!(ready.pr.unwrap().number, blocked.pr.unwrap().number);
+    assert!(ready.reason.is_none());
+    let s = f.scenario();
+    assert_eq!(s.publishes, 1);
+    assert_eq!(s.posted_reviews.len(), 2);
+}
+
+#[tokio::test]
 async fn threaded_feedback_gets_a_fresh_review_budget_in_the_same_developer_thread() {
     let mut f = Fixture::new().await;
     f.cfg.workflow.max_review_rounds = 1;
@@ -713,7 +890,7 @@ async fn threaded_feedback_gets_a_fresh_review_budget_in_the_same_developer_thre
         let parent = s
             .comments
             .iter()
-            .find(|c| c.body.contains("Independent review"))
+            .find(|c| c.body.contains("PR ready for human review"))
             .unwrap()
             .id
             .clone();
@@ -744,7 +921,7 @@ async fn threaded_feedback_gets_a_fresh_review_budget_in_the_same_developer_thre
         thread[0]["body"]
             .as_str()
             .unwrap()
-            .contains("Independent review")
+            .contains("PR ready for human review")
     );
     assert_eq!(thread[1]["parent_id"], thread[0]["id"]);
     assert_eq!(thread[1]["author_id"], "human");
@@ -817,7 +994,8 @@ async fn session_completion_retries_without_reposting_the_issue_comment_or_react
     f.tick(&engine).await.unwrap();
     f.tick(&engine).await.unwrap();
     assert_eq!(ready.session, before.session);
-    assert_eq!(ready.reviewer_thread, before.reviewer_thread);
+    assert!(before.reviewer_thread.is_none());
+    assert_eq!(ready.reviewer_thread.as_deref(), Some(REVIEW_SESSION));
     assert_eq!(ready.work.path, before.work.path);
     assert!(ready.work.path.is_dir());
     let scenario = f.scenario();
@@ -877,6 +1055,12 @@ async fn after_restart_ci_completes_the_original_linear_session() {
         .unwrap();
     let engine = f.start().await;
     let awaiting = f.until(&engine, Phase::AwaitingCI).await;
+    for _ in 0..3 {
+        f.tick(&engine).await.unwrap();
+    }
+    assert!(awaiting.pr.as_ref().unwrap().draft);
+    assert!(f.scenario().reviewer_prompts.is_empty());
+    assert_eq!(f.job().await.phase, Phase::AwaitingCI);
     drop(engine);
     let server = MockServer::start().await;
     Mock::given(body_partial_json(json!({"variables":{"input":{
@@ -899,7 +1083,7 @@ async fn after_restart_ci_completes_the_original_linear_session() {
     let engine = f.start().await;
     let ready = f.until(&engine, Phase::ReadyForHuman).await;
     assert_eq!(ready.session, awaiting.session);
-    assert_eq!(ready.reviewer_thread, awaiting.reviewer_thread);
+    assert_eq!(ready.reviewer_thread.as_deref(), Some(REVIEW_SESSION));
 }
 
 #[tokio::test]
@@ -1104,14 +1288,16 @@ async fn quota_reset_releases_agent_dispatch_across_controller_restart() {
 }
 
 #[tokio::test]
-async fn failed_checks_trigger_a_second_review_before_updating_the_pr() {
+async fn failed_checks_return_to_development_before_independent_review() {
     let f = Fixture::new().await;
     f.scenario().fail_ci = true;
     let engine = f.start().await;
     let ready = f.until(&engine, Phase::ReadyForHuman).await;
     let s = f.scenario();
     assert_eq!(s.developers.len(), 2);
-    assert_eq!(s.reviews.len(), 2);
+    assert_eq!(s.reviews.len(), 1);
+    assert_eq!(s.reviews[0].0, ready.head.as_deref().unwrap());
+    assert!(s.developer_prompts[1].contains("regression-linux"));
     assert_eq!(s.creates, 1);
     assert!(
         s.comments
@@ -1133,7 +1319,7 @@ async fn ci_budget_requires_explicit_requeue() {
     {
         let mut s = f.scenario();
         assert_eq!(s.developers.len(), 1);
-        assert_eq!(s.reviews.len(), 1);
+        assert!(s.reviewer_prompts.is_empty());
         s.issue.state = state("Todo");
         s.fail_ci = false;
     }
@@ -1205,7 +1391,8 @@ async fn new_base_invalidates_approval_and_requires_current_checks() {
     {
         let mut s = f.scenario();
         assert!(!first.approved(s.pr.as_ref().unwrap()));
-        assert_eq!(s.reviews.len(), 2);
+        assert_eq!(s.reviews.len(), 1);
+        assert!(s.pr.as_ref().unwrap().draft);
         s.pending_ci = false;
     }
     let current = f.until(&engine, Phase::ReadyForHuman).await;
@@ -1243,9 +1430,52 @@ async fn scheduler_waits_for_scope_and_dependency_proof() {
 }
 
 #[tokio::test]
+async fn restart_recovers_the_draft_created_before_a_lost_response() {
+    let f = Fixture::new().await;
+    f.scenario().lose_reply = Some("PR publication");
+    let engine = f.start().await;
+    f.until(&engine, Phase::Publishing).await;
+    f.tick(&engine).await.unwrap();
+    let saved = f.job().await;
+    assert!(saved.published_attempt && saved.pr.is_none());
+    assert!(f.scenario().pr.as_ref().unwrap().draft);
+    assert!(f.scenario().reviews.is_empty());
+    drop(engine);
+    let engine = f.start().await;
+    let ready = f.until(&engine, Phase::ReadyForHuman).await;
+    let s = f.scenario();
+    assert_eq!(s.creates, 1);
+    assert_eq!(s.posted_reviews.len(), 1);
+    assert_eq!(ready.pr.unwrap().number, 7);
+}
+
+#[tokio::test]
+async fn stage_one_checkpoint_reuses_its_pr_and_matching_approval() {
+    let f = Fixture::new().await;
+    let engine = f.start().await;
+    let original = f.until(&engine, Phase::ReadyForHuman).await;
+    let mut checkpoint = serde_json::to_value(&original).unwrap();
+    checkpoint["phase"] = json!("AwaitingCI");
+    checkpoint.as_object_mut().unwrap().remove("pending_review");
+    checkpoint["pr"].as_object_mut().unwrap().remove("draft");
+    let saved: Job = serde_json::from_value(checkpoint).unwrap();
+    f.store.save(&saved).await.unwrap();
+    drop(engine);
+
+    let engine = f.start().await;
+    let ready = f.until(&engine, Phase::ReadyForHuman).await;
+    assert_eq!(ready.head, original.head);
+    assert_eq!(ready.pr.unwrap().number, original.pr.unwrap().number);
+    let scenario = f.scenario();
+    assert_eq!(scenario.creates, 1);
+    assert_eq!(scenario.reviews.len(), 1);
+    assert_eq!(scenario.posted_reviews.len(), 1);
+}
+
+#[tokio::test]
 async fn recover_approved_review_before_readiness_without_rerunning() {
     let f = Fixture::new().await;
-    f.scenario().lose_reply = Some("checked all changes");
+    f.scenario().lose_reply = Some("review publication");
     let engine = f.start().await;
     for _ in 0..6 {
         f.tick(&engine).await.unwrap();
@@ -1255,28 +1485,44 @@ async fn recover_approved_review_before_readiness_without_rerunning() {
     }
     drop(engine);
     let reviewed = f.job().await;
-    assert!(reviewed.pending.is_some());
-    assert_eq!(reviewed.phase, Phase::Publishing);
-    assert!(reviewed.approved_spec.is_some());
-    assert!(f.scenario().pr.is_none());
+    let marker = reviewed.pending_review.as_ref().unwrap().marker.clone();
+    assert_eq!(reviewed.phase, Phase::Reviewing);
+    assert!(reviewed.approved_spec.is_none());
+    assert!(f.scenario().pr.as_ref().unwrap().draft);
     assert!(
         !f.scenario()
             .comments
             .iter()
             .any(|c| c.body.contains("PR ready for human review"))
     );
-    f.store.save(&reviewed).await.unwrap();
+    let mut checkpoint = serde_json::to_value(&reviewed).unwrap();
+    for (legacy, expected) in [
+        ("approved", Some(super::Verdict::Pass)),
+        ("changes_requested", Some(super::Verdict::Fail)),
+        ("blocked", None),
+        ("needs_input", None),
+    ] {
+        checkpoint["pending_review"]["review"]["verdict"] = json!(legacy);
+        let loaded: Job = serde_json::from_value(checkpoint.clone()).unwrap();
+        assert_eq!(
+            loaded.pending_review.map(|pending| pending.review.verdict),
+            expected
+        );
+    }
+    checkpoint["pending_review"]["review"]["verdict"] = json!("approved");
+    sqlx::query("UPDATE checkpoints SET data=? WHERE issue=?")
+        .bind(checkpoint.to_string())
+        .bind(&reviewed.issue.id)
+        .execute(f.store.pool())
+        .await
+        .unwrap();
     let engine = f.start().await;
     f.until(&engine, Phase::ReadyForHuman).await;
     let s = f.scenario();
     assert_eq!(s.reviews.len(), 1);
-    assert_eq!(
-        s.comments
-            .iter()
-            .filter(|c| c.body.contains("checked all changes"))
-            .count(),
-        1
-    );
+    assert_eq!(s.creates, 1);
+    assert_eq!(s.posted_reviews.len(), 1);
+    assert_eq!(s.posted_reviews[0].0, marker);
 }
 
 #[tokio::test]
@@ -1316,11 +1562,11 @@ async fn exhausted_review_cap_does_not_run_the_developer_again() {
     assert_eq!(s.developers.len(), 1);
     assert_eq!(s.reviews.len(), 1);
     assert_eq!(blocked.round, 1);
-    assert!(
-        s.comments
-            .iter()
-            .any(|c| c.body.contains("drops the second record"))
+    assert_eq!(
+        s.posted_reviews[0].1.findings[0].evidence,
+        "drops the second record"
     );
+    assert!(s.pr.as_ref().unwrap().draft);
 }
 
 #[tokio::test]
@@ -1328,8 +1574,8 @@ async fn durable_review_replayed_after_post_review_pr_outage() {
     let f = Fixture::new().await;
     f.scenario().post_review_outage = true;
     let engine = f.start().await;
-    for _ in 0..6 {
-        f.tick(&engine).await.unwrap();
+    for _ in 0..8 {
+        let _ = f.tick(&engine).await;
         if !f.scenario().post_review_outage {
             break;
         }
@@ -1349,13 +1595,7 @@ async fn durable_review_replayed_after_post_review_pr_outage() {
     let s = f.scenario();
     assert!(ready.approved(s.pr.as_ref().unwrap()));
     assert_eq!(s.reviews.len(), 1);
-    assert_eq!(
-        s.comments
-            .iter()
-            .filter(|c| c.body.contains("checked all changes"))
-            .count(),
-        1
-    );
+    assert_eq!(s.posted_reviews.len(), 1);
 }
 
 #[tokio::test]
@@ -1375,7 +1615,7 @@ async fn persistent_pr_permission_failure_still_delivers_linear_intervention() {
             .count(),
         1
     );
-    assert_eq!(s.reviews.len(), 1);
+    assert!(s.reviews.is_empty());
 }
 
 #[tokio::test]
@@ -1395,7 +1635,7 @@ async fn fresh_claim_accepts_an_authoritative_move_between_actionable_states() {
         .task
         .clone();
     engine.advance(&task, false).await.unwrap();
-    assert_eq!(f.job().await.phase, Phase::Reviewing);
+    assert_eq!(f.job().await.phase, Phase::Publishing);
     assert_eq!(f.scenario().developers.len(), 1);
 }
 
@@ -1443,6 +1683,8 @@ async fn explicit_requeue_after_operator_sync_revalidates_the_same_pr() {
     let operator = git(path, &["rev-parse", "HEAD"]);
     f.until(&engine, Phase::Blocked).await;
     assert_eq!(f.scenario().issue.state, state("Blocked"));
+    assert!(f.scenario().pr.as_ref().unwrap().draft);
+    assert!(f.job().await.approved_spec.is_none());
     f.scenario().issue.state = state("In Progress");
     let ready = f.until(&engine, Phase::ReadyForHuman).await;
     let s = f.scenario();
@@ -1473,12 +1715,11 @@ async fn failed_rerun_after_readiness_triggers_reviewed_rework() {
 async fn changed_spec_during_dependency_wait_invalidates_saved_run() {
     let f = Fixture::new().await;
     let engine = f.start().await;
-    f.scenario().lose_reply = Some("checked all changes");
-    f.tick(&engine).await.unwrap();
+    f.scenario().lose_reply = Some("review publication");
+    f.until(&engine, Phase::Reviewing).await;
     f.tick(&engine).await.unwrap();
     let j = f.job().await;
-    assert!(j.approved_spec.is_some());
-    assert!(j.pending.is_some());
+    assert!(j.pending_review.is_some());
     f.store.save(&j).await.unwrap();
     {
         let mut s = f.scenario();
@@ -1620,10 +1861,9 @@ fn reply(f: &Fixture, parent: &str, user: &str, ours: bool, body: &str) {
 }
 
 #[tokio::test]
-async fn resumes_two_developer_questions_and_a_reviewer_question_across_restarts() {
+async fn resumes_developer_questions_across_restarts() {
     let f = Fixture::new().await;
     f.scenario().developer_questions = 2;
-    f.scenario().reviewer_question = true;
     let engine = f.start().await;
     let first = f
         .until(&engine, Phase::WaitingForHuman)
@@ -1657,28 +1897,14 @@ async fn resumes_two_developer_questions_and_a_reviewer_question_across_restarts
 
     reply(&f, &second_id, "human", false, "Second answer");
     f.tick(&engine).await.unwrap();
-    let review = f
-        .until(&engine, Phase::WaitingForHuman)
-        .await
-        .clarification
-        .unwrap();
-    assert_eq!(review.session, REVIEW_SESSION);
-    assert_eq!(review.role, Role::Reviewer);
-    assert!(f.scenario().pr.is_none());
-    reply(
-        &f,
-        &review.comment_id.unwrap(),
-        "human",
-        false,
-        "Confirmed review criterion",
-    );
-    let engine = f.start().await;
-    f.scenario().request_change = true;
     let ready = f.until(&engine, Phase::ReadyForHuman).await;
     assert!(ready.clarification.is_none());
-    assert_eq!(ready.round, 2);
+    assert_eq!(ready.round, 1);
     assert_eq!(ready.reviewer_thread.as_deref(), Some(REVIEW_SESSION));
-    assert_eq!(f.scenario().creates, 1);
+    let s = f.scenario();
+    assert_eq!(s.creates, 1);
+    assert!(s.reviewer_prompts[0].contains("First answer"));
+    assert!(s.reviewer_prompts[0].contains("Second answer"));
 }
 
 #[tokio::test]
@@ -1723,12 +1949,12 @@ async fn an_edited_clarification_supersedes_the_old_answer_for_both_threads() {
 }
 
 #[tokio::test]
-async fn todo_requeue_preserves_undelivered_review_findings() {
+async fn todo_requeue_preserves_pending_review_link_and_findings() {
     let f = Fixture::new().await;
     f.scenario().request_change = true;
-    f.scenario().lose_reply = Some("drops the second record");
+    f.scenario().lose_reply = Some("Independent review requested changes");
     let engine = f.start().await;
-    for _ in 0..5 {
+    for _ in 0..8 {
         f.tick(&engine).await.unwrap();
         if f.scenario().lose_reply.is_none() {
             break;
@@ -1748,10 +1974,16 @@ async fn todo_requeue_preserves_undelivered_review_findings() {
     assert_eq!(scenario.developers.len(), 2);
     assert_eq!(scenario.reviews.len(), 2);
     assert_eq!(
+        scenario.posted_reviews[0].1.findings[0].evidence,
+        "drops the second record"
+    );
+    assert_eq!(
         scenario
             .comments
             .iter()
-            .filter(|comment| comment.body.contains("drops the second record"))
+            .filter(|comment| comment
+                .body
+                .contains("Independent review requested changes"))
             .count(),
         1
     );
@@ -1946,7 +2178,7 @@ async fn restoring_delegation_resumes_the_retained_issue() {
     f.scenario().issue.delegate = None;
     f.until(&engine, Phase::Cancelled).await;
     assert!(f.scenario().reviews.is_empty());
-    assert!(f.scenario().pr.is_none());
+    assert!(f.scenario().pr.as_ref().unwrap().draft);
     f.scenario().issue.delegate = Some("looma-actor".into());
     let resumed = f.until(&engine, Phase::ReadyForHuman).await;
     assert_eq!(resumed.work.path, reviewing.work.path);

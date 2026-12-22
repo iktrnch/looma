@@ -15,6 +15,8 @@ services:
     security_opt: [no-new-privileges:true]
     tmpfs:
       - /tmp:mode=1777,nosuid,nodev
+    secrets:
+      - looma-github-app.pem
     volumes:
       - type: bind
         source: ./settings.toml
@@ -35,5 +37,8 @@ services:
         bind:
           create_host_path: false
       - looma-state:/var/lib/looma
+secrets:
+  looma-github-app.pem:
+    file: ${LOOMA_GITHUB_PRIVATE_KEY:-./github-app.pem}
 volumes:
   looma-state:

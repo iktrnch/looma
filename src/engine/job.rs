@@ -1,4 +1,4 @@
-use super::types::{Development, Finding};
+use super::types::{Development, Finding, Review};
 use crate::{
     agent::Role,
     config::{Repo, hash},
@@ -6,7 +6,7 @@ use crate::{
     git::{Checks, Pr, Work},
     linear::SessionPrompt,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {
@@ -42,6 +42,26 @@ pub struct Answer {
     pub reply_id: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingReview {
+    pub marker: String,
+    pub review: Review,
+}
+
+fn pending_review<'de, D: Deserializer<'de>>(data: D) -> Result<Option<PendingReview>, D::Error> {
+    let Some(mut saved) = Option::<serde_json::Value>::deserialize(data)? else {
+        return Ok(None);
+    };
+    match saved["review"]["verdict"].as_str() {
+        Some("approved") => saved["review"]["verdict"] = "pass".into(),
+        Some("changes_requested") => saved["review"]["verdict"] = "fail".into(),
+        Some("blocked" | "needs_input") => return Ok(None),
+        _ => {}
+    }
+    serde_json::from_value(saved)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
     #[serde(default)]
     pub app_server: bool,
@@ -54,11 +74,11 @@ pub struct Job {
     #[serde(default)]
     pub findings: Vec<Finding>,
     #[serde(default)]
-    pub external_rework: bool,
-    #[serde(default)]
     pub published_attempt: bool,
     #[serde(default)]
     pub last_ready: Option<(String, String)>,
+    #[serde(default, deserialize_with = "pending_review")]
+    pub pending_review: Option<PendingReview>,
     pub issue: Issue,
     pub repository: String,
     pub target: String,
@@ -101,9 +121,9 @@ impl Job {
             answers: Vec::new(),
             prompts: Vec::new(),
             findings: Vec::new(),
-            external_rework: false,
             published_attempt: false,
             last_ready: None,
+            pending_review: None,
             issue,
             repository: r.key.clone(),
             target: r.base_branch.clone(),
@@ -149,16 +169,24 @@ impl Job {
     }
     pub fn rework(&mut self) {
         self.attempt = None;
-        self.external_rework = false;
         self.clarification = None;
         self.approved_spec = None;
+        self.pending_review = None;
+        self.last_ready = None;
         self.phase = Phase::Developing;
+        self.reason = None;
         self.dev = None;
         self.since = 0;
     }
     pub fn approved(&self, p: &Pr) -> bool {
-        self.approved_spec.as_deref() == Some(&spec(&self.issue))
-            && self.head.as_ref() == Some(&p.head)
+        self.approved_spec.as_deref() == Some(&spec(&self.issue)) && self.ci_passed(p)
+    }
+    pub fn await_ci(&mut self) {
+        self.phase = Phase::AwaitingCI;
+        self.since = super::store::now();
+    }
+    pub fn ci_passed(&self, p: &Pr) -> bool {
+        self.head.as_ref() == Some(&p.head)
             && self.base.as_ref() == Some(&p.base)
             && p.mergeable == Some(true)
             && !p.closed

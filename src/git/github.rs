@@ -1,18 +1,23 @@
-//! GitHub.com REST. The only mutating routes create a pull request or
-//! update its title and body. Retries belong to the durable workflow.
+//! GitHub App authentication, pull requests, required checks and reviews.
 use super::repository::job_branch_parts;
 use crate::{
-    config::Repo,
-    engine::types::{Fault, Result},
+    config::{GithubConfig, Repo},
+    engine::types::{Fault, Result, Review, Verdict},
 };
 use async_trait::async_trait;
+use base64::Engine as _;
 use octocrab::{
     Octocrab,
-    models::{IssueState, Status, StatusState, pulls::PullRequest},
+    models::{
+        AppId, InstallationId, IssueState, Status, StatusState,
+        pulls::{PullRequest, ReviewAction},
+        repos::DiffEntry,
+    },
+    secrecy::ExposeSecret,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{collections::HashMap, future::Future, time::Duration};
+use std::{collections::HashMap, fmt::Write, future::Future, time::Duration};
 use tokio::time::timeout;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -30,19 +35,39 @@ pub struct Pr {
     pub base: String,
     pub merged: bool,
     pub closed: bool,
+    #[serde(default)]
+    pub draft: bool,
     pub merge_sha: Option<String>,
     pub mergeable: Option<bool>,
     pub checks: Checks,
 }
 #[async_trait]
 pub(crate) trait Forge: Send + Sync {
+    async fn git_authorization(&self, repo: &Repo) -> Result<String>;
     async fn doctor(&self, repo: &Repo) -> Result<()>;
     async fn discover(&self, repo: &Repo, branch: &str, number: Option<u64>) -> Result<Option<Pr>>;
-    async fn publish(&self, repo: &Repo, branch: &str, title: &str, body: &str) -> Result<Pr>;
+    async fn publish(
+        &self,
+        repo: &Repo,
+        branch: &str,
+        known: Option<u64>,
+        head: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<Pr>;
+    async fn set_draft(&self, repo: &Repo, branch: &str, pr: &Pr, draft: bool) -> Result<()>;
+    async fn submit_review(
+        &self,
+        repo: &Repo,
+        branch: &str,
+        pr: &Pr,
+        marker: &str,
+        review: &Review,
+    ) -> Result<()>;
 }
 
 pub(super) struct Github {
-    client: Octocrab,
+    clients: HashMap<u64, Octocrab>,
     deadline: Duration,
 }
 
@@ -101,20 +126,50 @@ fn validate_branch(repo: &Repo, branch: &str) -> Result<()> {
 }
 
 impl Github {
-    pub(super) fn new(token: String) -> Result<Self> {
-        Self::at(token, "https://api.github.com")
+    pub(super) fn new(config: &GithubConfig, repos: &[Repo]) -> Result<Self> {
+        let pem = std::fs::read(&config.private_key)
+            .map_err(|_| Fault::Block("could not read GitHub App private key".into()))?;
+        Self::app(config.app_id, &pem, repos, "https://api.github.com")
     }
 
-    fn at(token: String, uri: &str) -> Result<Self> {
-        let client = Octocrab::builder()
-            .personal_token(token)
+    pub(super) fn app(id: u64, pem: &[u8], repos: &[Repo], uri: &str) -> Result<Self> {
+        let setup = |_| Fault::Block("GitHub App authentication setup failed".into());
+        let app = Octocrab::builder()
             .base_uri(uri)
-            .and_then(|builder| builder.build())
-            .map_err(|_| Fault::Block("GitHub HTTP setup failed".into()))?;
+            .map_err(setup)?
+            .app_from_rsa_pem(AppId(id), pem)
+            .map_err(setup)?
+            .build()
+            .map_err(setup)?;
+        let mut names = HashMap::<u64, Vec<String>>::new();
+        for r in repos {
+            let (_, name) = r.github_repo.split_once('/').ok_or_else(malformed)?;
+            let group = names.entry(r.installation_id).or_default();
+            if !group
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+            {
+                group.push(name.to_owned());
+            }
+        }
+        let clients = names
+            .into_iter()
+            .map(|(id, names)| {
+                app.installation_builder(InstallationId(id))
+                    .repositories(names)
+                    .build()
+                    .map(|client| (id, client))
+                    .map_err(setup)
+            })
+            .collect::<Result<_>>()?;
         Ok(Self {
-            client,
+            clients,
             deadline: Duration::from_secs(30),
         })
+    }
+
+    fn client(&self, r: &Repo) -> &Octocrab {
+        &self.clients[&r.installation_id]
     }
 
     async fn response<T>(&self, request: impl Future<Output = octocrab::Result<T>>) -> Result<T> {
@@ -158,7 +213,7 @@ impl Github {
 
     async fn get<T: DeserializeOwned>(&self, r: &Repo, path: &str) -> Result<T> {
         self.response(
-            self.client
+            self.client(r)
                 .get(format!("/repos/{}/{path}", r.github_repo), None::<&()>),
         )
         .await
@@ -200,6 +255,23 @@ impl Github {
             return Err(Fault::Block("GitHub PR identity changed".into()));
         }
         Ok(data)
+    }
+
+    async fn change_draft(&self, r: &Repo, id: &str, draft: bool) -> Result<Value> {
+        let mutation = if draft {
+            "convertPullRequestToDraft"
+        } else {
+            "markPullRequestReadyForReview"
+        };
+        let data: Value = self.response(self.client(r).graphql(&json!({
+            "query": format!("mutation($id: ID!) {{ {mutation}(input: {{pullRequestId: $id}}) {{ pullRequest {{ isDraft headRefOid baseRefOid }} }} }}"),
+            "variables": {"id": id}
+        }))).await?;
+        let pr = &data[mutation]["pullRequest"];
+        if pr["isDraft"].as_bool().ok_or_else(malformed)? != draft {
+            return Err(Fault::Changed);
+        }
+        Ok(pr.clone())
     }
 
     async fn checks(&self, r: &Repo, base: &str, head: &str) -> Result<Checks> {
@@ -309,6 +381,13 @@ fn required(
 
 #[async_trait]
 impl Forge for Github {
+    async fn git_authorization(&self, r: &Repo) -> Result<String> {
+        let token = self.response(self.client(r).installation_token()).await?;
+        let auth = base64::engine::general_purpose::STANDARD
+            .encode(format!("x-access-token:{}", token.expose_secret()));
+        Ok(format!("Authorization: Basic {auth}"))
+    }
+
     async fn doctor(&self, repo: &Repo) -> Result<()> {
         let _: Vec<Number> = self.get(repo, "pulls?per_page=1").await?;
         Ok(())
@@ -351,6 +430,7 @@ impl Forge for Github {
                 || current.state != Some(IssueState::Open)
                 || current.merged != Some(false)
                 || current.mergeable != mergeable
+                || current.draft != data.draft
             {
                 return Err(Fault::Changed);
             }
@@ -362,23 +442,39 @@ impl Forge for Github {
             base: base.into(),
             merged,
             closed,
+            draft: data.draft.ok_or_else(malformed)?,
             mergeable,
             merge_sha,
             checks,
         }))
     }
 
-    async fn publish(&self, r: &Repo, branch: &str, title: &str, body: &str) -> Result<Pr> {
+    async fn publish(
+        &self,
+        r: &Repo,
+        branch: &str,
+        known: Option<u64>,
+        head: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<Pr> {
         validate_branch(r, branch)?;
-        let number = if let Some(number) = self.find(r, branch).await? {
+        let number = match known {
+            Some(number) => Some(number),
+            None => self.find(r, branch).await?,
+        };
+        let number = if let Some(number) = number {
             let existing = self.pull(r, branch, number).await?;
-            if existing.state == Some(IssueState::Open)
-                && existing.merged == Some(false)
-                && (existing.title.as_deref() != Some(title)
-                    || existing.body.as_deref() != Some(body))
+            if existing.state != Some(IssueState::Open)
+                || existing.merged != Some(false)
+                || existing.draft != Some(true)
+                || existing.head.sha != head
             {
+                return Err(Fault::Changed);
+            }
+            if existing.title.as_deref() != Some(title) || existing.body.as_deref() != Some(body) {
                 let _: Value = self
-                    .response(self.client.patch(
+                    .response(self.client(r).patch(
                         format!("/repos/{}/pulls/{number}", r.github_repo),
                         Some(&json!({"title":title,"body":body})),
                     ))
@@ -387,17 +483,191 @@ impl Forge for Github {
             number
         } else {
             let created: Number = self
-                .response(self.client.post(
+                .response(self.client(r).post(
                     format!("/repos/{}/pulls", r.github_repo),
-                    Some(&json!({"title":title,"body":body,"head":branch,"base":r.base_branch})),
+                    Some(&json!({"title":title,"body":body,"head":branch,"base":r.base_branch,"draft":true})),
                 ))
                 .await?;
             created.number
         };
-        self.discover(r, branch, Some(number))
+        let pr = self
+            .discover(r, branch, Some(number))
             .await?
-            .ok_or_else(malformed)
+            .ok_or_else(malformed)?;
+        if pr.head != head || !pr.draft || pr.closed {
+            return Err(Fault::Changed);
+        }
+        Ok(pr)
     }
+
+    async fn set_draft(&self, r: &Repo, branch: &str, pr: &Pr, draft: bool) -> Result<()> {
+        let current = self.pull(r, branch, pr.number).await?;
+        if current.state != Some(IssueState::Open)
+            || current.merged != Some(false)
+            || !draft
+                && (current.head.sha != pr.head
+                    || current.base.sha != pr.base
+                    || current.mergeable != Some(true))
+        {
+            return Err(Fault::Changed);
+        }
+        if current.draft == Some(draft) {
+            return Ok(());
+        }
+        let id = current.node_id.as_deref().ok_or_else(malformed)?;
+        let result = self.change_draft(r, id, draft).await?;
+        if !draft
+            && (result["headRefOid"].as_str() != Some(&pr.head)
+                || result["baseRefOid"].as_str() != Some(&pr.base))
+        {
+            self.change_draft(r, id, true).await?;
+            return Err(Fault::Changed);
+        }
+        Ok(())
+    }
+
+    async fn submit_review(
+        &self,
+        r: &Repo,
+        branch: &str,
+        pr: &Pr,
+        marker: &str,
+        review: &Review,
+    ) -> Result<()> {
+        let route = format!("pulls/{}/reviews", pr.number);
+        let marker = format!("<!-- looma-review:{marker} -->");
+        for page in 1.. {
+            let reviews: Vec<octocrab::models::pulls::Review> = self
+                .get(r, &format!("{route}?per_page=100&page={page}"))
+                .await?;
+            if reviews.iter().any(|posted| {
+                posted.commit_id.as_deref() == Some(&review.head_sha)
+                    && posted
+                        .body
+                        .as_deref()
+                        .is_some_and(|body| body.lines().last() == Some(&marker))
+            }) {
+                return Ok(());
+            }
+            if reviews.len() < 100 {
+                break;
+            }
+        }
+        let mut patches = HashMap::new();
+        if !review.findings.is_empty() {
+            for page in 1..=30 {
+                let files: Vec<DiffEntry> = self
+                    .get(
+                        r,
+                        &format!("pulls/{}/files?per_page=100&page={page}", pr.number),
+                    )
+                    .await?;
+                let count = files.len();
+                for file in files {
+                    if review
+                        .findings
+                        .iter()
+                        .any(|finding| finding.path == file.filename)
+                    {
+                        patches.insert(file.filename, file.patch);
+                    }
+                }
+                if count < 100
+                    || review
+                        .findings
+                        .iter()
+                        .all(|f| patches.contains_key(&f.path))
+                {
+                    break;
+                }
+            }
+        }
+        let mut body = format!(
+            "**Independent review · {:?}**\n\n{}\n\nBase: `{}`",
+            review.verdict, review.summary, review.base_sha
+        );
+        for limitation in &review.limitations {
+            let _ = write!(body, "\n\nLimitation: {limitation}");
+        }
+        let mut comments = Vec::new();
+        for f in &review.findings {
+            let detail = format!(
+                "**{} · {:?} · {}**\n\n{}\n\n{}\n\nRequested change: {}",
+                f.id.as_deref().unwrap_or_default(),
+                f.severity,
+                f.title,
+                f.evidence,
+                f.impact,
+                f.requested_change
+            );
+            if patches
+                .get(&f.path)
+                .and_then(Option::as_deref)
+                .is_some_and(|patch| includes_lines(patch, f.line_start, f.line_end))
+            {
+                let mut comment =
+                    json!({"path":f.path,"line":f.line_end,"side":"RIGHT","body":detail});
+                if f.line_start != f.line_end {
+                    comment["start_line"] = json!(f.line_start);
+                    comment["start_side"] = json!("RIGHT");
+                }
+                comments.push(comment);
+            } else {
+                let _ = write!(
+                    body,
+                    "\n\n`{}:{}–{}`\n\n{detail}",
+                    f.path, f.line_start, f.line_end
+                );
+            }
+        }
+        let _ = write!(body, "\n\n{marker}");
+        let current = self.pull(r, branch, pr.number).await?;
+        if current.head.sha != review.head_sha
+            || current.base.sha != review.base_sha
+            || current.state != Some(IssueState::Open)
+            || current.merged != Some(false)
+            || current.draft != Some(true)
+        {
+            return Err(Fault::Changed);
+        }
+        // The app publishes new PRs itself. Native verdicts are available on human-authored legacy PRs.
+        let event = match (&review.verdict, current.user.as_deref()) {
+            (Verdict::Pass, Some(user)) if !user.login.ends_with("[bot]") => ReviewAction::Approve,
+            (Verdict::Fail, Some(user)) if !user.login.ends_with("[bot]") => {
+                ReviewAction::RequestChanges
+            }
+            _ => ReviewAction::Comment,
+        };
+        let _: Value = self.response(self.client(r).post(
+            format!("/repos/{}/{route}", r.github_repo),
+            Some(&json!({"commit_id":review.head_sha,"event":event,"body":body,"comments":comments})),
+        )).await?;
+        Ok(())
+    }
+}
+
+fn includes_lines(patch: &str, start: u32, end: u32) -> bool {
+    let mut line = None;
+    let mut in_range = false;
+    for record in patch.lines() {
+        if record.starts_with("@@ ") {
+            line = record
+                .split_whitespace()
+                .nth(2)
+                .and_then(|range| range.strip_prefix('+'))
+                .and_then(|range| range.split(',').next()?.parse::<u32>().ok());
+            in_range = false;
+        } else if record.starts_with([' ', '+'])
+            && let Some(n) = line
+        {
+            in_range |= n == start;
+            if in_range && n == end {
+                return true;
+            }
+            line = n.checked_add(1);
+        }
+    }
+    false
 }
 
 #[cfg(test)]

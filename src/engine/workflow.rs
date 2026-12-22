@@ -28,12 +28,11 @@ impl Engine {
         }
         if j.phase == ReadyForHuman
             && j.pending.is_some()
-            && !j.pr.as_ref().is_some_and(|pr| j.approved(pr))
+            && !j.pr.as_ref().is_some_and(|pr| !pr.draft && j.approved(pr))
         {
             j.last_ready = None;
             j.pending = None;
-            j.phase = AwaitingCI;
-            j.since = now();
+            j.await_ci();
             return self.store.save(j).await;
         }
         if let Some(notice) = &j.pending
@@ -59,6 +58,9 @@ impl Engine {
             j.desired = None;
         }
         if j.pending.is_some() {
+            if j.phase == ReadyForHuman {
+                self.park(j).await?;
+            }
             self.report_session(j).await?;
             j.pending = None;
         }
@@ -115,7 +117,11 @@ impl Engine {
                 self.report_session(j).await?;
             }
         }
-        if j.phase == Blocked && !changed && (j.pending.is_some() || j.desired.is_some()) {
+        let retry = session_created
+            && j.phase == Blocked
+            && j.reason.as_deref() == Some("rework produced no new commit");
+        if j.phase == Blocked && !changed && !retry && (j.pending.is_some() || j.desired.is_some())
+        {
             return self.flush(j, r).await;
         }
         let observed = if j.phase == Merged || j.pr.is_none() && !j.published_attempt {
@@ -123,7 +129,7 @@ impl Engine {
         } else {
             let known = j.pr.as_ref().map(|pr| pr.number);
             match self.git.observe_pull_request(r, &j.work, known).await {
-                Err(error) if matches!(j.phase, Blocked | Cancelled) && !changed => {
+                Err(error) if matches!(j.phase, Blocked | Cancelled) && !changed && !retry => {
                     tracing::debug!(error = %error, "PR observation deferred");
                     None
                 }
@@ -176,7 +182,7 @@ impl Engine {
         if inactive || j.phase == Cancelled && wake.is_none() {
             return Ok(());
         }
-        if j.issue.state == s.blocked {
+        if j.issue.state == s.blocked && !retry {
             if j.phase != Blocked {
                 self.park(j).await?;
                 j.phase = Blocked;
@@ -190,10 +196,14 @@ impl Engine {
             }
             return Ok(());
         }
-        let requeue = (changed && j.issue.state == s.todo)
+        let requeue = retry
+            || (changed && j.issue.state == s.todo)
             || (changed
                 && j.issue.state == s.dev
-                && matches!(j.phase, ReadyForHuman | AwaitingCI | Reviewing | Blocked));
+                && matches!(
+                    j.phase,
+                    ReadyForHuman | AwaitingCI | Reviewing | Publishing | Blocked
+                ));
         if j.phase == Cancelled && !material && !requeue && j.clarification.is_some() {
             j.phase = WaitingForHuman;
         } else if j.phase == Cancelled || requeue || material {
@@ -211,7 +221,6 @@ impl Engine {
             j.rework();
             j.round = 0;
             j.ci_rounds = 0;
-            j.external_rework = requeue || material;
             if material {
                 j.feedback = None;
                 j.findings.clear();
@@ -251,7 +260,6 @@ impl Engine {
                 j.pending = None;
             }
             j.rework();
-            j.external_rework = true;
             j.round = 0;
             j.ci_rounds = 0;
             j.findings.clear();
@@ -263,6 +271,19 @@ impl Engine {
                     self.acknowledge_feedback(j, id).await;
                 }
             }
+        }
+        if !matches!(j.phase, Blocked | Cancelled)
+            && let Some(pr) = &j.pr
+            && !pr.draft
+            && !(matches!(j.phase, AwaitingCI | ReadyForHuman) && j.approved(pr))
+        {
+            if j.phase == ReadyForHuman && j.issue.state == s.review {
+                j.desired = Some(s.dev.clone());
+            }
+            self.store.save(j).await?;
+            self.live(j, r).await?;
+            self.git.set_draft(r, &j.work, pr, true).await?;
+            j.pr.as_mut().unwrap().draft = true;
         }
         if !self.eligible(&j.issue, r).await? {
             info!(issue = %j.issue.identifier, "Issue waiting for dependencies");
@@ -296,7 +317,7 @@ impl Engine {
             }
             Developing => self.develop(j, r, first_comments).await,
             Reviewing => self.review(j, r, s).await,
-            Publishing => self.publish(j, r, s).await,
+            Publishing => self.publish(j, r).await,
             AwaitingCI | ReadyForHuman => self.gate(j, r, s, late_session).await,
             _ => Ok(()),
         }
@@ -340,7 +361,6 @@ impl Engine {
         &self,
         j: &mut Job,
         r: &Repo,
-        role: Role,
         session: Option<String>,
         question: &str,
     ) -> Result<()> {
@@ -357,7 +377,7 @@ impl Engine {
             .ok_or_else(|| block("Codex did not return a resumable clarification session"))?;
         let marker = j.notice(format!("**Clarification required**\n\n{}\n\nPlease reply in this thread as the issue assignee.", question));
         j.clarification = Some(Clarification {
-            role,
+            role: Role::Developer,
             session,
             marker,
             question,
@@ -366,7 +386,7 @@ impl Engine {
         });
         j.attempt = None;
         j.phase = WaitingForHuman;
-        info!(issue = %j.issue.identifier, ?role, "Awaiting clarification on the issue");
+        info!(issue = %j.issue.identifier, "Awaiting clarification on the issue");
         self.flush(j, r).await
     }
 
@@ -394,10 +414,6 @@ impl Engine {
             if current.assignee.as_ref() != Some(author) {
                 return Err(Fault::Changed.into());
             }
-            let (phase, desired) = match question.role {
-                Role::Developer => (Developing, Some(s.dev.clone())),
-                Role::Reviewer => (Reviewing, None),
-            };
             let role = question.role;
             let reply_id = answer.id.clone();
             let thread = question.session.clone();
@@ -410,16 +426,17 @@ impl Engine {
                 ..question.clone()
             });
             *j.thread(role) = Some(thread);
-            j.phase = phase;
-            j.desired = desired;
+            j.phase = Developing;
+            j.desired = Some(s.dev.clone());
             self.store.save(j).await?;
             info!(issue = %j.issue.identifier, ?role, comment_id = %reply_id, "Clarification accepted");
             self.acknowledge_feedback(j, &reply_id).await;
-            let body = match role {
-                Role::Developer => "Clarification received. Resuming development.",
-                Role::Reviewer => "Clarification received. Resuming review.",
-            };
-            self.report_thought(&j.issue.id, body, false).await;
+            self.report_thought(
+                &j.issue.id,
+                "Clarification received. Resuming development.",
+                false,
+            )
+            .await;
             self.flush(j, r).await?;
         }
         Ok(())
@@ -433,7 +450,7 @@ impl Engine {
     }
 
     async fn develop(&self, j: &mut Job, r: &Repo, comments: Option<Vec<Comment>>) -> Result<()> {
-        if j.round >= self.cfg.workflow.max_review_rounds && !j.external_rework {
+        if j.round >= self.cfg.workflow.max_review_rounds {
             return Err(block("review limit reached"));
         }
         if let Some(pr) =
@@ -449,8 +466,8 @@ impl Engine {
             j.head = Some(pr.head);
             j.base = Some(pr.base);
             j.approved_spec = None;
-            j.phase = Reviewing;
-            info!(issue = %j.issue.identifier, pr = pr.number, reason = "operator updated the PR branch", "Review cycle started");
+            j.await_ci();
+            info!(issue = %j.issue.identifier, pr = pr.number, "Checking CI on operator-updated branch");
             return Ok(());
         }
         if self.codex_paused().await? {
@@ -466,167 +483,160 @@ impl Engine {
         dev.redact(|value| self.clean(value));
         match dev.status {
             Status::NeedsInput => {
-                return self
-                    .ask(j, r, Role::Developer, run.session, &dev.human_questions[0])
-                    .await;
+                return self.ask(j, r, run.session, &dev.human_questions[0]).await;
             }
             Status::Failed => return Err(block(self.clean(&dev.summary))),
             Status::Candidate => {}
         }
         let candidate = self.git.candidate(r, &j.work, true).await?;
-        if !j.external_rework && j.pr.as_ref().is_some_and(|pr| pr.head == candidate.head) {
-            return Err(block("rework produced no new commit"));
-        }
         j.approved_spec = None;
-        j.external_rework = false;
         j.dev = Some(dev);
         j.attempt = None;
         j.clarification = None;
         j.head = Some(candidate.head);
         j.base = Some(candidate.base);
-        j.phase = Reviewing;
-        info!(issue = %j.issue.identifier, reason = "developer candidate", "Review cycle started");
+        if j.pr
+            .as_ref()
+            .is_some_and(|pr| j.head.as_ref() == Some(&pr.head))
+        {
+            j.await_ci();
+        } else {
+            j.phase = Publishing;
+        }
         Ok(())
     }
 
     async fn review(&self, j: &mut Job, r: &Repo, s: &States) -> Result<()> {
-        if self.codex_paused().await? {
+        let Some(mut pr) = j.pr.clone() else {
+            j.phase = Publishing;
+            return Ok(());
+        };
+        // A saved review from the old workflow may still have an unpublished candidate.
+        if j.head.as_ref() != Some(&pr.head) && j.published_head.as_ref() == Some(&pr.head) {
+            j.phase = Publishing;
             return Ok(());
         }
-        if j.round >= self.cfg.workflow.max_review_rounds {
-            return Err(block("review limit reached"));
+        if !j.ci_passed(&pr) {
+            j.await_ci();
+            return Ok(());
         }
-        self.provision(j, r).await?;
-        let candidate = self.git.candidate(r, &j.work, false).await?;
-        if j.head.as_ref() != Some(&candidate.head) {
-            return Err(block("candidate changed before independent review"));
-        }
-        if j.base.as_ref() != Some(&candidate.base) {
-            if j.attempt.take().is_some() {
-                self.park(j).await?;
-                self.provision(j, r).await?;
+        if j.pending_review.is_none() {
+            if self.codex_paused().await? {
+                return Ok(());
             }
-            j.clarification = None;
-            j.base = Some(candidate.base.clone());
-        }
-        let run = self.execute(j, r, Some(&candidate), None).await?;
-        let mut review = types::review(&run.output, &candidate.head, &candidate.base)?;
-        review.redact(|value| self.clean(value));
-        let after = self.git.candidate(r, &j.work, false).await?;
-        if after.head != candidate.head {
-            return Err(block("candidate changed during independent review"));
-        }
-        if after.base != candidate.base {
+            if j.round >= self.cfg.workflow.max_review_rounds {
+                return Err(block("review limit reached"));
+            }
+            self.provision(j, r).await?;
+            let candidate = self.git.candidate(r, &j.work, false).await?;
+            if candidate.head != pr.head {
+                return Err(block("candidate changed before independent review"));
+            }
+            if candidate.base != pr.base
+                || !self
+                    .git
+                    .observe_pull_request(r, &j.work, Some(pr.number))
+                    .await?
+                    .is_some_and(|current| current.draft && j.ci_passed(&current))
+            {
+                j.await_ci();
+                return Ok(());
+            }
+            let run = self.execute(j, r, Some((&candidate, &pr)), None).await?;
+            let mut review = types::review(&run.output, &candidate.head, &candidate.base)?;
+            review.redact(|value| self.clean(value));
+            let after = self.git.candidate(r, &j.work, false).await?;
+            if after.head != candidate.head {
+                return Err(block("candidate changed during independent review"));
+            }
+            if after.base != candidate.base {
+                j.attempt = None;
+                j.clarification = None;
+                j.await_ci();
+                return Ok(());
+            }
+            review.findings.sort_by_key(|finding| finding.severity);
+            let mut seen = HashSet::new();
+            for (index, finding) in review.findings.iter_mut().enumerate() {
+                let id = finding
+                    .id
+                    .take()
+                    .filter(|id| j.findings.iter().any(|old| old.id.as_ref() == Some(id)))
+                    .filter(|id| !seen.contains(id))
+                    .unwrap_or_else(|| format!("F{}-{}", j.round + 1, index + 1));
+                seen.insert(id.clone());
+                finding.id = Some(id);
+            }
             j.attempt = None;
             j.clarification = None;
-            j.base = Some(after.base);
-            return Ok(());
+            j.pending_review = Some(job::PendingReview {
+                marker: Uuid::new_v4().to_string(),
+                review,
+            });
+            self.store.save(j).await?;
+            pr = self
+                .git
+                .observe_pull_request(r, &j.work, Some(pr.number))
+                .await?
+                .ok_or_else(|| block("recorded PR unavailable"))?;
+            j.pr = Some(pr.clone());
+            if !j.ci_passed(&pr) || !pr.draft {
+                j.await_ci();
+                return Ok(());
+            }
         }
-        if review.verdict == Verdict::NeedsInput {
-            return self
-                .ask(j, r, Role::Reviewer, run.session, &review.summary)
-                .await;
-        }
-        j.attempt = None;
-        j.clarification = None;
+        let pending = j.pending_review.as_ref().unwrap();
+        self.live(j, r).await?;
+        self.git
+            .submit_review(r, &j.work, &pr, &pending.marker, &pending.review)
+            .await?;
+        let review = j.pending_review.take().unwrap().review;
         j.round += 1;
-        let mut details = review.summary;
-        let mut seen = HashSet::new();
-        for (index, finding) in review.findings.iter_mut().enumerate() {
-            let id = finding
-                .id
-                .take()
-                .filter(|id| j.findings.iter().any(|old| old.id.as_ref() == Some(id)))
-                .filter(|id| !seen.contains(id))
-                .unwrap_or_else(|| format!("F{}-{}", j.round, index + 1));
-            seen.insert(id.clone());
-            finding.id = Some(id.clone());
-            use std::fmt::Write;
-            let _ = write!(
-                details,
-                "\n\n**{} · {:?} · {}**\n{}:{}–{}\n\n{}\n\n{}\n\nRequested change: {}",
-                id,
-                finding.severity,
-                finding.title,
-                finding.path,
-                finding.line_start,
-                finding.line_end,
-                finding.evidence,
-                finding.impact,
-                finding.requested_change
-            );
-        }
         j.findings = review.findings;
         let verdict = review.verdict;
-        info!(issue = %j.issue.identifier, round = j.round, ?verdict, "Independent review finished");
-        j.notice(format!(
-            "**Independent review {} · {verdict:?}**\n\nCandidate `{}`\n\n{details}",
-            j.round, candidate.head
-        ));
+        info!(issue = %j.issue.identifier, round = j.round, ?verdict, "Independent review published");
+        let link = format!("[PR #{}]({})", pr.number, pr.url);
         match verdict {
-            Verdict::Approved => {
+            Verdict::Pass => {
                 j.approved_spec = Some(spec(&j.issue));
                 j.last_ready = None;
-                if j.pr
-                    .as_ref()
-                    .is_some_and(|pr| pr.head == candidate.head && pr.base == candidate.base)
-                {
-                    j.phase = AwaitingCI;
-                    j.since = now();
-                    j.desired = Some(s.review.clone());
-                } else {
-                    j.phase = Publishing;
-                }
+                j.await_ci();
             }
-            Verdict::ChangesRequested if j.round < self.cfg.workflow.max_review_rounds => {
-                info!(issue = %j.issue.identifier, round = j.round, reason = "review requested changes", "Development cycle started");
-                j.feedback = j.pending.as_ref().map(|notice| notice.body.clone());
+            Verdict::Fail if j.round < self.cfg.workflow.max_review_rounds => {
                 j.rework();
                 j.desired = Some(s.dev.clone());
+                j.notice(format!("Independent review requested changes on {link}."));
+                j.feedback = j.pending.as_ref().map(|notice| notice.body.clone());
             }
-            Verdict::ChangesRequested | Verdict::Blocked => {
+            Verdict::Fail => {
                 j.phase = Blocked;
-                j.reason = Some("review blocked or review budget exhausted".into());
+                j.reason = Some("review budget exhausted".into());
                 j.desired = Some(s.blocked.clone());
+                j.notice(format!(
+                    "Independent review requires intervention. See {link}."
+                ));
+                self.park(j).await?;
             }
-            Verdict::NeedsInput => unreachable!(),
         }
-        if j.phase == Blocked {
-            self.park(j).await?;
-            return self.flush(j, r).await;
-        }
-        self.flush(j, r).await?;
-        let outcome = if verdict == Verdict::Approved {
-            "accepted the changes"
-        } else {
-            "requested changes"
-        };
-        let body = format!(
-            "Independent review round {} {outcome}. See the issue for details.",
-            j.round
-        );
-        self.report_thought(&j.issue.id, &body, false).await;
-        if j.phase == AwaitingCI {
-            self.progress_action(&j.issue.id, "Checking CI", &j.issue.identifier)
-                .await;
-        }
-        Ok(())
+        self.store.save(j).await?;
+        self.report_thought(
+            &j.issue.id,
+            &format!("Independent review published on {link}."),
+            false,
+        )
+        .await;
+        self.flush(j, r).await
     }
 
-    async fn publish(&self, j: &mut Job, r: &Repo, s: &States) -> Result<()> {
+    async fn publish(&self, j: &mut Job, r: &Repo) -> Result<()> {
         self.provision(j, r).await?;
         let candidate = self.git.candidate(r, &j.work, false).await?;
         if j.head.as_ref() != Some(&candidate.head) {
-            return Err(block("approved candidate changed before publication"));
+            return Err(block("candidate changed before publication"));
         }
         if j.base.as_ref() != Some(&candidate.base) {
             j.approved_spec = None;
-            j.phase = Reviewing;
-            info!(issue = %j.issue.identifier, reason = "base changed before publication", "Review cycle started");
-            return Ok(());
-        }
-        if j.approved_spec.as_deref() != Some(&spec(&j.issue)) {
-            return Err(block("approval does not match the current issue"));
+            j.base = Some(candidate.base);
         }
         if let Some(pr) = &j.pr
             && (pr.closed
@@ -663,10 +673,8 @@ impl Engine {
         let body = format!("Published [PR #{}]({}).", pr.number, pr.url);
         j.published_head = Some(pr.head.clone());
         j.pr = Some(pr);
-        j.phase = AwaitingCI;
-        j.since = now();
-        j.desired = Some(s.review.clone());
-        self.flush(j, r).await?;
+        j.await_ci();
+        self.store.save(j).await?;
         self.report_thought(&j.issue.id, &body, false).await;
         self.progress_action(&j.issue.id, "Checking CI", &j.issue.identifier)
             .await;
@@ -676,13 +684,19 @@ impl Engine {
     async fn gate(&self, j: &mut Job, r: &Repo, s: &States, late_session: bool) -> Result<()> {
         let pr = j.pr.clone().ok_or_else(|| block("PR unavailable"))?;
         if Some(&pr.head) != j.head.as_ref() {
+            j.approved_spec = None;
+            j.pending_review = None;
             return Err(block("PR head changed outside Looma"));
         }
         if Some(&pr.base) != j.base.as_ref() {
-            info!(issue = %j.issue.identifier, pr = pr.number, reason = "base changed", "Review cycle started");
-            j.phase = Reviewing;
+            if j.attempt.take().is_some() {
+                self.park(j).await?;
+            }
+            j.base = Some(pr.base.clone());
             j.approved_spec = None;
-            return Ok(());
+            j.pending_review = None;
+            j.clarification = None;
+            j.since = now();
         }
         if let Checks::Behind(reason) = &pr.checks {
             return Err(block(reason.clone()));
@@ -711,8 +725,7 @@ impl Engine {
         }
         if pr.checks != Checks::Passed || pr.mergeable != Some(true) {
             if j.phase == ReadyForHuman {
-                j.phase = AwaitingCI;
-                j.since = now();
+                j.await_ci();
             } else if now() - j.since >= self.cfg.workflow.ci_timeout_seconds as i64 {
                 return Err(block("required checks or mergeability unavailable"));
             }
@@ -723,17 +736,36 @@ impl Engine {
             return Ok(());
         }
         if !j.approved(&pr) {
-            return Err(block("current PR lacks matching independent approval"));
+            j.phase = Reviewing;
+            self.progress_action(
+                &j.issue.id,
+                "Starting independent review",
+                &j.issue.identifier,
+            )
+            .await;
+            return Ok(());
+        }
+        if pr.draft {
+            self.store.save(j).await?;
+            self.live(j, r).await?;
+            self.git.set_draft(r, &j.work, &pr, false).await?;
+            j.pr.as_mut().unwrap().draft = false;
         }
         let ready_key = (pr.head.clone(), pr.base.clone());
         j.phase = ReadyForHuman;
+        if j.issue.state != s.review {
+            j.desired = Some(s.review.clone());
+        }
         if j.last_ready.as_ref() != Some(&ready_key) {
             j.notice(format!("**PR ready for human review**\n\n{}\n\nReviewed `{}` against `{}`. Required checks passed: {}.", pr.url, pr.head, pr.base, r.required_checks.join(", ")));
             j.last_ready = Some(ready_key);
             self.flush(j, r).await?;
             info!(issue = %j.issue.identifier, pr = pr.number, "Pull request ready for human review");
-        } else if late_session {
-            self.report_session(j).await?;
+        } else {
+            self.flush(j, r).await?;
+            if late_session {
+                self.report_session(j).await?;
+            }
         }
         Ok(())
     }

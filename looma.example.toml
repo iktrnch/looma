@@ -13,7 +13,9 @@ blocked_state = "Blocked"
 terminal_states = ["Done", "Canceled"]
 
 [github]
-token = "REPLACE_WITH_GITHUB_TOKEN"
+app_id = 123456
+# Read-only Compose secret. For native runs use the absolute path to the PEM.
+private_key = "/run/secrets/looma-github-app.pem"
 
 [sandbox]
 # This is the container path. Configure the host source in compose.yml.
@@ -48,6 +50,7 @@ linear_team_id = "REPLACE_WITH_LINEAR_TEAM_ID"
 # Omit linear_project_id to match the entire team.
 linear_project_id = "REPLACE_WITH_LINEAR_PROJECT_ID"
 github_repo = "your-org/your-repository"
+installation_id = 12345678
 base_branch = "main"
 required_checks = ["test"]
 # Optional published Docker Sandbox v3 mixins for new issue sandboxes.

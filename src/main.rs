@@ -122,20 +122,10 @@ async fn setup_engine(
             );
         }
     }
-    let service = &cfg.service;
-    let git = Git::for_sandbox(
-        service.workspace_root.clone(),
-        service.git_name.clone(),
-        service.git_email.clone(),
-        std::time::Duration::from_secs(service.command_timeout_seconds),
-        sandbox.clone(),
-        cfg.sandbox.credential.clone(),
-        cfg.github.token.clone(),
-    )?;
+    let git = Git::for_sandbox(&cfg, sandbox.clone())?;
     let secrets = vec![
         cfg.linear.client_secret.clone(),
         cfg.linear.webhook_secret.clone(),
-        cfg.github.token.clone(),
     ];
     let codex = Arc::new(Codex::new(sandbox));
     let engine = Engine::with_git(cfg, store, linear.clone(), codex, secrets, git).await?;

@@ -151,12 +151,26 @@ impl Git {
         body: &str,
     ) -> Result<Pr> {
         let title: String = title.chars().take(240).collect();
-        let pr = self.forge.publish(r, &w.branch, &title, body).await?;
-        ensure(
-            known.is_none_or(|number| number == pr.number) && pr.head == head,
-            "PR does not match the approved candidate",
-        )?;
-        Ok(pr)
+        self.forge
+            .publish(r, &w.branch, known, head, &title, body)
+            .await
+    }
+
+    pub(crate) async fn set_draft(&self, r: &Repo, w: &Work, pr: &Pr, draft: bool) -> Result<()> {
+        self.forge.set_draft(r, &w.branch, pr, draft).await
+    }
+
+    pub(crate) async fn submit_review(
+        &self,
+        r: &Repo,
+        w: &Work,
+        pr: &Pr,
+        marker: &str,
+        review: &crate::engine::types::Review,
+    ) -> Result<()> {
+        self.forge
+            .submit_review(r, &w.branch, pr, marker, review)
+            .await
     }
 
     pub(crate) fn work(&self, repo: &Repo, id: &str, identifier: &str) -> Work {
@@ -298,24 +312,28 @@ impl Git {
 
     async fn git(&self, dir: &Path, args: &[&str]) -> Result<String> {
         let mut cmd = self.command();
-        if let Some(guest) = &self.guest
-            && matches!(args[0], "fetch" | "push" | "ls-remote")
-        {
-            use base64::Engine as _;
-            let auth = base64::engine::general_purpose::STANDARD
-                .encode(format!("x-access-token:{}", guest.token));
-            cmd.args([
-                "-c",
-                "protocol.https.allow=always",
-                "-c",
-                "http.followRedirects=false",
-                "-c",
-                "credential.helper=",
-            ])
-            .env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader")
-            .env("GIT_CONFIG_VALUE_0", format!("Authorization: Basic {auth}"));
+        cmd.args(args);
+        self.checked(cmd, dir, args[0], Stdio::null()).await
+    }
+
+    async fn git_remote(&self, r: &Repo, dir: &Path, args: &[&str]) -> Result<String> {
+        #[cfg(test)]
+        if !r.clone_url.starts_with("https://github.com/") {
+            return self.git(dir, args).await;
         }
+        let auth = self.forge.git_authorization(r).await?;
+        let mut cmd = self.command();
+        cmd.args([
+            "-c",
+            "protocol.https.allow=always",
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "credential.helper=",
+        ])
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader")
+        .env("GIT_CONFIG_VALUE_0", auth);
         cmd.args(args);
         self.checked(cmd, dir, args[0], Stdio::null()).await
     }
@@ -323,7 +341,8 @@ impl Git {
     async fn remote(&self, r: &Repo, branch: &str) -> Result<Option<String>> {
         let name = format!("refs/heads/{branch}");
         let out = self
-            .git(
+            .git_remote(
+                r,
                 &self.root,
                 &["ls-remote", "--refs", "--heads", "--", &r.clone_url, &name],
             )
@@ -367,7 +386,8 @@ impl Git {
         let tmp = tempfile::tempdir_in(&self.root).map_err(io_fault)?;
         self.git(tmp.path(), &["init", "--template="]).await?;
         let reference = format!("refs/heads/{}", r.base_branch);
-        self.git(
+        self.git_remote(
+            r,
             tmp.path(),
             &[
                 "fetch",

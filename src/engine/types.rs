@@ -47,12 +47,10 @@ pub struct Development {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
-    Approved,
-    ChangesRequested,
-    Blocked,
-    NeedsInput,
+    Pass,
+    Fail,
 }
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
     High,
@@ -126,7 +124,7 @@ pub fn development(v: &str) -> Result<Development> {
 }
 pub fn review(v: &str, head: &str, base: &str) -> Result<Review> {
     let r: Review = decode(v)?;
-    let blocked = r.findings.iter().any(|f| f.severity != Severity::Advisory);
+    let actionable = r.findings.iter().any(|f| f.severity != Severity::Advisory);
     if r.schema_version != 1
         || r.head_sha != head
         || r.base_sha != base
@@ -134,9 +132,7 @@ pub fn review(v: &str, head: &str, base: &str) -> Result<Review> {
         || [head, base]
             .iter()
             .any(|s| s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
-        || (r.verdict == Verdict::Approved && blocked)
-        || (r.verdict == Verdict::ChangesRequested && !blocked)
-        || (r.verdict == Verdict::NeedsInput && !r.findings.is_empty())
+        || (r.verdict == Verdict::Fail) != actionable
         || r.findings.iter().any(|f| {
             f.line_end < f.line_start
                 || [&f.title, &f.evidence, &f.impact, &f.requested_change]
@@ -214,7 +210,7 @@ pub fn schema(role: Role) -> Value {
                 json!({"id":{"type":["string","null"]},"severity":{"type":"string","enum":["high","medium","advisory"]},"title":string,"path":string,"line_start":{"type":"integer"},"line_end":{"type":"integer"},"evidence":string,"impact":string,"requested_change":string}),
             );
             object(
-                json!({"schema_version":{"type":"integer","enum":[1]},"head_sha":string,"base_sha":string,"verdict":{"type":"string","enum":["approved","changes_requested","blocked","needs_input"]},"summary":{"type":"string","description":"For needs_input, return exactly one question in summary and no findings."},"findings":{"type":"array","items":finding},"limitations":list}),
+                json!({"schema_version":{"type":"integer","enum":[1]},"head_sha":string,"base_sha":string,"verdict":{"type":"string","enum":["pass","fail"]},"summary":string,"findings":{"type":"array","items":finding},"limitations":list}),
             )
         }
     }

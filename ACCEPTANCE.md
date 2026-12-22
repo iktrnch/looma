@@ -15,7 +15,7 @@ cargo test --all-features
 cargo build --release
 ```
 
-The standard suite excludes the three opt-in live tests. The mock suite uses local TCP/Unix listeners, fake external services, temporary SQLite and Git repositories. It covers review before publication, exact candidate binding, CI rework on one PR, OAuth renewal, authenticated webhook routing, delegated Todo dispatch, threaded clarification, Linear feedback, session cancellation, restart recovery and shared quota resets. A scripted stdio peer exercises App Server turn recovery and dynamic tool calls. Run it in an environment that allows local listener binds.
+The standard suite excludes the three opt-in live tests. The mock suite uses local TCP/Unix listeners, fake external services, temporary SQLite and Git repositories. It covers draft publication before review, exact candidate binding, CI rework on one PR, GitHub App token caching and refresh, OAuth renewal, authenticated webhook routing, delegated Todo dispatch, threaded clarification, Linear feedback, session cancellation, restart recovery and shared quota resets. A scripted stdio peer exercises App Server turn recovery and dynamic tool calls. Run it in an environment that allows local listener binds.
 
 ## Opt-in live checks
 
@@ -34,6 +34,6 @@ export LOOMA_SANDBOX_TEST_OPENAI_ID=openai
 cargo test --test sandbox real_codex_threads_share_a_checkout_and_resume_after_restart -- --ignored
 ```
 
-To verify the full service, use a test Linear workspace/app and a disposable GitHub repository. Delegate a Todo issue, exercise one clarification, verify the review precedes branch/PR publication, and force one required check failure before a successful rerun. Restart the controller while waiting for the clarification and check that it retains the worker ID, resumes the requesting session and updates the existing PR. Manually merge, then verify Linear completion and worker deletion. A second canceled issue should retain its stopped worker.
+To verify the full service, use a test Linear workspace/app and a disposable GitHub repository. Delegate a Todo issue, exercise one clarification, verify the App creates a draft PR and that a required check failure returns to development without running the reviewer. Confirm new checks run on the updated draft, independent review appears on the matching commit, and Looma marks the PR ready after both gates pass. Restart the controller while waiting for the clarification and check that it retains the worker ID, resumes the requesting session and updates the existing PR. Manually merge, then verify Linear completion and worker deletion. A second canceled issue should retain its stopped worker.
 
 Live model turns, Linear app installation and GitHub delivery require service credentials and a test destination. The publish workflow must run on GitHub to produce a GHCR release.
