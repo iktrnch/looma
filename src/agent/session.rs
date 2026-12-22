@@ -31,7 +31,7 @@ impl Codex {
 
 #[async_trait]
 impl Runner for Codex {
-    async fn execute(&self, request: Request) -> Result<Run> {
+    async fn execute(&self, mut request: Request) -> Result<Run> {
         let slot = self
             .sessions
             .lock()
@@ -41,9 +41,10 @@ impl Runner for Codex {
             .clone();
         let mut session = slot.lock().await;
         let deadline = Instant::now() + request.timeout;
+        let cancel = request.cancel.clone();
         let result = tokio::select! {
             biased;
-            _ = request.cancel.cancelled() => Err(Fault::Cancelled),
+            _ = cancel.cancelled() => Err(Fault::Cancelled),
             _ = sleep_until(deadline) => Err(Fault::TurnRetry("Codex turn deadline".into(), None)),
             result = async {
                 if session.as_ref().is_none_or(|session| session.events.is_closed()) {
@@ -58,7 +59,7 @@ impl Runner for Codex {
                     let (server, messages) = CodexAppServer::spawn_at(&name, Some(self.sandbox.socket())).await.map_err(rpc)?;
                     *session = Some(Session::new(server, messages, self.quota.clone()));
                 }
-                session.as_mut().unwrap().execute(&request).await
+                session.as_mut().unwrap().execute(&mut request).await
             } => result
         };
         if result.is_err()
@@ -146,7 +147,7 @@ impl Session {
         }
     }
 
-    async fn execute(&mut self, request: &Request) -> Result<Run> {
+    async fn execute(&mut self, request: &mut Request) -> Result<Run> {
         let cwd = request.workspace.to_string_lossy().into_owned();
         let config = request
             .agent
@@ -204,6 +205,9 @@ impl Session {
                 .id
         };
         self.threads.insert(thread.clone());
+        if request.role == Role::Developer && request.resume.is_some() {
+            tracing::info!(issue = %request.issue, %thread, "Developer thread resumed");
+        }
 
         // Save the thread before any prompt can execute in it.
         if request.resume.is_none() {
@@ -257,7 +261,7 @@ impl Session {
 
     async fn turn(
         &mut self,
-        request: &Request,
+        request: &mut Request,
         thread: &str,
         marker: String,
         previous: Option<Turn>,
@@ -279,6 +283,7 @@ impl Session {
         });
         tokio::pin!(start);
         let mut starting = turn_id.is_none();
+        let mut steering = request.steering.take();
         let mut reported_edit = false;
         let started_at = Instant::now();
         loop {
@@ -288,6 +293,23 @@ impl Session {
                     let turn = response.map_err(rpc)?.turn;
                     turn_id = Some(turn.id);
                     starting = false;
+                }
+                Some(input) = async { steering.as_mut()?.recv().await }, if !starting && steering.is_some() && output.is_none() => {
+                    let expected_turn_id = turn_id.as_ref().unwrap();
+                    tracing::info!(issue = %request.issue, thread, turn_id = %expected_turn_id, message_id = %input.id, "Codex steering requested");
+                    let steer = self.server.steer_turn(TurnSteerParams {
+                        thread_id: thread.into(),
+                        expected_turn_id: expected_turn_id.clone(),
+                        input: vec![UserInput::text(input.input)],
+                    });
+                    if let Ok(Ok(response)) = tokio::time::timeout(std::time::Duration::from_secs(3), steer).await
+                        && response.turn_id == *expected_turn_id
+                    {
+                        tracing::info!(issue = %request.issue, thread, turn_id = %response.turn_id, message_id = %input.id, "Codex steering accepted");
+                        request.events.send(RunEvent::Steered(input.id)).await.map_err(|_| Fault::Cancelled)?;
+                    } else {
+                        tracing::info!(issue = %request.issue, thread, turn_id = %expected_turn_id, message_id = %input.id, "Steering unavailable; input queued for the next turn");
+                    }
                 }
                 _ = sleep_until(idle_at) => {
                     if (*self.activity.borrow()).max(started_at) + request.idle <= Instant::now() {
@@ -393,7 +415,9 @@ mod tests {
 
     async fn run(session: &mut Session, role: Role, resume: Option<String>, progress: bool) -> Run {
         let (events, mut incoming) = mpsc::channel(8);
-        let request = Request {
+        let mut request = Request {
+            issue: "TEST-1".into(),
+            steering: None,
             attempt_id: "attempt-1".into(),
             agent: super::super::AgentSettings {
                 model: None,
@@ -420,23 +444,38 @@ mod tests {
             idle: Duration::from_secs(5),
             cancel: CancellationToken::new(),
         };
+        if progress {
+            let (send, receive) = mpsc::channel(1);
+            send.try_send(super::super::Steering {
+                id: "input-1".into(),
+                input: "Use a stable sort.".into(),
+            })
+            .unwrap();
+            request.steering = Some(receive);
+        }
+        let mut steered = false;
         let mut called = false;
         let mut edits = 0;
-        let run = session.execute(&request);
+        let run = session.execute(&mut request);
         tokio::pin!(run);
         loop {
             tokio::select! {
                 result = &mut run => {
                     while let Ok(event) = incoming.try_recv() {
-                        assert!(matches!(event, RunEvent::FilesChanged));
-                        edits += 1;
+                        match event {
+                            RunEvent::FilesChanged => edits += 1,
+                            RunEvent::Steered(id) => { assert_eq!(id, "input-1"); steered = true; }
+                            _ => panic!("unexpected event"),
+                        }
                     }
                     assert_eq!(called, progress);
+                    assert_eq!(steered, progress);
                     assert_eq!(edits, usize::from(progress));
                     return result.unwrap();
                 }
                 Some(event) = incoming.recv() => match event {
                     RunEvent::FilesChanged => edits += 1,
+                    RunEvent::Steered(id) => { assert_eq!(id, "input-1"); steered = true; }
                     RunEvent::Thread(thread, ack) => {
                         assert_eq!(thread, if role == Role::Developer { "developer" } else { "reviewer" });
                         ack.send(()).unwrap();

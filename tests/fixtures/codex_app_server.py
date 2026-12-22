@@ -185,6 +185,12 @@ elif sys.argv[1].startswith("workflow-"):
         })
         assert receive()["result"]["success"] is True
         send(id=start["id"], result={"turn": turn})
+        steer = request("turn/steer")
+        assert steer["params"] == {
+            "threadId": "developer", "expectedTurnId": turn["id"],
+            "input": [{"type": "text", "text": "Use a stable sort."}],
+        }
+        send(id=steer["id"], result={"turnId": turn["id"]})
         for edit in ["edit-1", "edit-2"]:
             send(method="item/completed", params={**ids, "item": {
                 "type": "fileChange", "id": edit, "changes": [], "status": "completed",

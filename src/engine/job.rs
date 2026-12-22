@@ -7,6 +7,7 @@ use crate::{
         Work,
         github::{Checks, Pr},
     },
+    linear::SessionPrompt,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -51,6 +52,8 @@ pub struct Job {
     pub reviewer_thread: Option<String>,
     #[serde(default)]
     pub answers: Vec<Answer>,
+    #[serde(default)]
+    pub prompts: Vec<SessionPrompt>,
     #[serde(default)]
     pub findings: Vec<Finding>,
     #[serde(default)]
@@ -99,6 +102,7 @@ impl Job {
             app_server: false,
             reviewer_thread: None,
             answers: Vec::new(),
+            prompts: Vec::new(),
             findings: Vec::new(),
             external_rework: false,
             published_attempt: false,

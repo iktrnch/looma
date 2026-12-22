@@ -56,9 +56,17 @@ pub enum RunEvent {
     Thread(String, oneshot::Sender<()>),
     Tool(DynamicToolCall),
     FilesChanged,
+    Steered(String),
+}
+
+pub struct Steering {
+    pub id: String,
+    pub input: String,
 }
 
 pub struct Request {
+    pub issue: String,
+    pub steering: Option<mpsc::Receiver<Steering>>,
     pub attempt_id: String,
     pub agent: AgentSettings,
     pub role: Role,

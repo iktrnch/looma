@@ -221,7 +221,9 @@ impl Engine {
             .active
             .insert(task.issue.clone(), CancellationToken::new());
         let result = self.advance_job(task, continuous).await;
-        self.signals.lock().unwrap().active.remove(&task.issue);
+        let mut signals = self.signals.lock().unwrap();
+        signals.active.remove(&task.issue);
+        signals.steering.remove(&task.issue);
         result
     }
 
@@ -283,7 +285,12 @@ impl Engine {
                     self.report_thought(&issue.id, "Issue accepted and queued.", false)
                         .await;
                 }
-                next_wake = None;
+                if next_wake
+                    .as_ref()
+                    .is_none_or(|wake| wake.prompts.is_empty())
+                {
+                    next_wake = None;
+                }
                 let work = self.git.work(repo, &issue.id, &issue.identifier);
                 let job = Job::new(issue, repo, work);
                 self.store.save(&job).await?;

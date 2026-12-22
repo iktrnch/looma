@@ -1,19 +1,22 @@
 use super::*;
+use crate::{agent::Steering, linear::SessionPrompt};
 
 #[derive(Default)]
 pub(super) struct Signals {
     pub pending: HashMap<String, Wake>,
     pub active: HashMap<String, CancellationToken>,
+    pub steering: HashMap<String, mpsc::Sender<Steering>>,
     pub stopped: HashSet<String>,
 }
 
 // Coalesce changes while Apalis owns the issue's delivery. Comment bodies
-// come from Linear at the turn boundary, so only reply routing is kept here.
+// come from Linear at the turn boundary.
 pub(super) struct Wake {
     pub task: Dispatch,
     order: (u32, bool, String, String),
     pub session_created: bool,
-    pub comments: HashSet<(Option<String>, String)>,
+    pub comments: HashSet<(Option<String>, String, String)>,
+    pub prompts: Vec<SessionPrompt>,
 }
 
 impl Signals {
@@ -27,6 +30,7 @@ impl Signals {
                 order: order(issue, known),
                 session_created: false,
                 comments: HashSet::new(),
+                prompts: Vec::new(),
             }
         })
     }
@@ -40,6 +44,7 @@ impl Signals {
     pub fn restore(&mut self, wake: Wake) {
         if let Some(pending) = self.pending.get_mut(&wake.task.issue) {
             pending.comments.extend(wake.comments);
+            pending.prompts.splice(..0, wake.prompts);
             pending.session_created |= wake.session_created;
         } else {
             self.pending.insert(wake.task.issue.clone(), wake);
@@ -130,23 +135,80 @@ impl Engine {
                     .wake(issue, job.is_some())
                     .session_created = true;
             }
+            IssueNotification::SessionPrompted { issue_id, prompt } => {
+                info!(%issue_id, session_id = %prompt.session_id, message_id = %prompt.id, author_id = %prompt.author_id, origin = "sidebar", "Human input received");
+                let result: Result<Option<&str>> = async {
+                let job = self.store.checkpoint(&issue_id).await?;
+                let issue = self.tracker.issue(&issue_id).await?;
+                let valid = issue.as_ref().filter(|issue| {
+                    issue.assignee.as_deref() == Some(&prompt.author_id)
+                        && self.cfg.repositories.iter().any(|r| {
+                            self.scoped(issue, r)
+                                && self.states[&r.linear_team_id].actionable(&issue.state)
+                                && job.as_ref().is_none_or(|job| job.repository == r.key)
+                        })
+                });
+                let Some(issue) = valid.filter(|_| {
+                    !self.signals.lock().unwrap().stopped.contains(&issue_id)
+                        && job.as_ref().is_none_or(|job| !job.cleaned && job.phase != Merged)
+                }) else {
+                    return Ok(Some("I can take input from the assignee of an active issue delegated to Looma. Requeue a stopped issue to continue."));
+                };
+                if !self.tracker.recover_session(&issue_id, &prompt.session_id).await? {
+                    return Ok(Some("This session is no longer current. Use the latest Looma session on the issue."));
+                }
+                let turn = {
+                    let mut signals = self.signals.lock().unwrap();
+                    let wake = signals.wake(issue, job.is_some());
+                    if wake.prompts.iter().any(|p| p.id == prompt.id)
+                        || job.as_ref().is_some_and(|job| job.prompts.iter().any(|p| p.id == prompt.id))
+                    {
+                        return Ok(None);
+                    }
+                    wake.prompts.push(prompt.clone());
+                    signals.steering.get(&issue_id).cloned()
+                };
+                info!(issue = %issue.identifier, session_id = %prompt.session_id, message_id = %prompt.id, origin = "sidebar", "Human input queued");
+                self.report_thought(&issue_id, "Input received and queued.", true).await;
+                if issue.blockers.iter().all(|b| b.completed) && let Some(turn) = turn {
+                    let _ = turn.try_send(Steering { id: prompt.id.clone(), input: self.clean(&prompt.body) });
+                }
+                Ok(None)
+                }.await;
+                let body = match &result {
+                    Ok(None) => return Ok(()),
+                    Ok(Some(message)) => message,
+                    Err(_) => "I couldn't check or queue this request. Please try again.",
+                };
+                info!(%issue_id, session_id = %prompt.session_id, message_id = %prompt.id, origin = "sidebar", "Human input could not be queued");
+                self.tracker
+                    .respond_to_prompt(&prompt.session_id, body)
+                    .await;
+                result?;
+            }
             IssueNotification::CommentChanged {
                 issue_id,
                 author_id,
                 parent_id,
+                comment_id,
             } => {
+                info!(%issue_id, message_id = %comment_id, %author_id, origin = "issue_comment", "Human input received");
                 if let Some(job) = self.store.checkpoint(&issue_id).await?
                     && !job.cleaned
                     && job.phase != Merged
                 {
                     let mut signals = self.signals.lock().unwrap();
                     if !signals.stopped.contains(&issue_id) {
-                        signals
-                            .wake(&job.issue, true)
-                            .comments
-                            .insert((parent_id, author_id));
+                        signals.wake(&job.issue, true).comments.insert((
+                            parent_id,
+                            author_id,
+                            comment_id.clone(),
+                        ));
+                        info!(%issue_id, message_id = %comment_id, origin = "issue_comment", "Human input queued");
+                        return Ok(());
                     }
                 }
+                info!(%issue_id, message_id = %comment_id, origin = "issue_comment", "Human input rejected for inactive issue");
             }
             IssueNotification::StopRequested { issue_id } => {
                 let job = self.store.checkpoint(&issue_id).await?;

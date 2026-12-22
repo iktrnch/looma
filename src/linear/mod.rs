@@ -3,7 +3,7 @@
 mod endpoint;
 mod graphql;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod types;
 mod webhook;
 
@@ -41,6 +41,7 @@ pub struct LinearClient {
     identity: AppIdentity,
     webhook_secret: Option<String>,
     sessions: Mutex<HashMap<String, String>>,
+    session_store: Option<sqlx::SqlitePool>,
 }
 
 struct OAuth {
@@ -130,6 +131,21 @@ impl LinearClient {
         self
     }
 
+    pub async fn with_session_store(mut self, pool: sqlx::SqlitePool) -> anyhow::Result<Self> {
+        *self.sessions.get_mut() = sqlx::query_as::<_, (String, String)>(
+            "SELECT issue_id, session_id FROM linear_sessions",
+        )
+        .fetch_all(&pool)
+        .await?
+        .into_iter()
+        .inspect(|(issue_id, session_id)| {
+            tracing::info!(issue_id, session_id, "Linear session restored");
+        })
+        .collect();
+        self.session_store = Some(pool);
+        Ok(self)
+    }
+
     pub fn identity(&self) -> &AppIdentity {
         &self.identity
     }
@@ -155,6 +171,7 @@ impl LinearClient {
             identity,
             webhook_secret: None,
             sessions: Mutex::default(),
+            session_store: None,
         })
     }
 

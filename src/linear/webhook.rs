@@ -1,6 +1,6 @@
 use super::{ActivityContent, BotActor, LinearClient, LinearError};
 use hmac::{Hmac, KeyInit, Mac};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use time::OffsetDateTime;
 
@@ -40,6 +40,11 @@ pub enum IssueNotification {
         issue_id: String,
         author_id: String,
         parent_id: Option<String>,
+        comment_id: String,
+    },
+    SessionPrompted {
+        issue_id: String,
+        prompt: SessionPrompt,
     },
     SessionCreated {
         issue_id: String,
@@ -47,6 +52,24 @@ pub enum IssueNotification {
     StopRequested {
         issue_id: String,
     },
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct SessionPrompt {
+    pub id: String,
+    pub session_id: String,
+    pub author_id: String,
+    pub body: String,
+}
+
+impl std::fmt::Debug for SessionPrompt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionPrompt")
+            .field("id", &self.id)
+            .field("session_id", &self.session_id)
+            .field("author_id", &self.author_id)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -309,6 +332,29 @@ impl LinearClient {
 }
 
 impl LinearClient {
+    async fn save_session(&self, issue: &str, session: &str) -> super::Result<()> {
+        let pool = self
+            .session_store
+            .as_ref()
+            .ok_or_else(|| LinearError::Block("Linear session store is unavailable".into()))?;
+        sqlx::query("INSERT INTO linear_sessions(issue_id,session_id) VALUES(?,?) ON CONFLICT(issue_id) DO UPDATE SET session_id=excluded.session_id")
+            .bind(issue).bind(session).execute(pool).await.map_err(|error| {
+                tracing::warn!(issue_id = issue, session_id = session, %error, "Could not persist Linear session");
+                LinearError::Retry("Could not persist Linear session".into(), None)
+            })?;
+        Ok(())
+    }
+
+    pub(crate) async fn recover_session(&self, issue: &str, session: &str) -> super::Result<bool> {
+        let mut sessions = self.sessions.lock().await;
+        if let Some(current) = sessions.get(issue) {
+            return Ok(current == session);
+        }
+        self.save_session(issue, session).await?;
+        sessions.insert(issue.into(), session.into());
+        Ok(true)
+    }
+
     pub(super) async fn notification(
         &self,
         verified: VerifiedLinearEvent,
@@ -356,6 +402,7 @@ impl LinearClient {
                     issue_id,
                     author_id,
                     parent_id: event.data.parent_id,
+                    comment_id: event.data.id,
                 })
             }
             LinearEvent::Session(event) if event.app_user_id == app => {
@@ -365,15 +412,15 @@ impl LinearClient {
                     agent_activity,
                     ..
                 } = *event;
-                let Some(issue_id) = agent_session
+                let issue_id = agent_session
                     .issue_id
-                    .or_else(|| agent_session.issue.map(|issue| issue.id))
-                else {
-                    return Ok(None);
-                };
+                    .or_else(|| agent_session.issue.map(|issue| issue.id));
                 let session_id = agent_session.id;
                 match action {
                     SessionAction::Created => {
+                        let Some(issue_id) = issue_id else {
+                            return Ok(None);
+                        };
                         let mut sessions = self.sessions.try_lock().map_err(|_| {
                             LinearError::Retry("Linear session acknowledgement busy".into(), None)
                         })?;
@@ -394,20 +441,44 @@ impl LinearClient {
                                     None,
                                 ));
                             }
+                            self.save_session(&issue_id, &session_id).await?;
                             sessions.insert(issue_id.clone(), session_id);
                         }
                         Some(SessionCreated { issue_id })
                     }
-                    SessionAction::Prompted
-                        if agent_activity
-                            .is_some_and(|a| a.signal == Some(ActivitySignal::Stop)) =>
-                    {
-                        let mut sessions = self.sessions.lock().await;
-                        if sessions.get(&issue_id).is_some_and(|id| id != &session_id) {
+                    SessionAction::Prompted => {
+                        let Some(activity) = agent_activity
+                            .filter(|a| a.agent_session_id == session_id && a.user_id != app)
+                        else {
                             return Ok(None);
+                        };
+                        if activity.signal == Some(ActivitySignal::Stop) {
+                            if let Some(issue_id) = issue_id
+                                && self.recover_session(&issue_id, &session_id).await?
+                            {
+                                return Ok(Some(StopRequested { issue_id }));
+                            }
+                        } else if activity.signal.is_none()
+                            && let PromptContent::Prompt { body } = activity.content
+                        {
+                            if let Some(issue_id) = issue_id
+                                && !body.trim().is_empty()
+                            {
+                                return Ok(Some(SessionPrompted {
+                                    issue_id,
+                                    prompt: SessionPrompt {
+                                        id: activity.id,
+                                        session_id,
+                                        author_id: activity.user_id,
+                                        body,
+                                    },
+                                }));
+                            }
+                            self.post_activity(&session_id, ActivityContent::Response {
+                                body: "Send a message from the sidebar of a Linear issue to continue.",
+                            }, false).await;
                         }
-                        sessions.insert(issue_id.clone(), session_id);
-                        Some(StopRequested { issue_id })
+                        None
                     }
                     _ => None,
                 }

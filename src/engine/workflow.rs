@@ -210,6 +210,14 @@ impl Engine {
         if j.phase == Cancelled && !material && !requeue && j.clarification.is_some() {
             j.phase = WaitingForHuman;
         } else if j.phase == Cancelled || requeue || material {
+            let reason = if material {
+                "issue specification changed"
+            } else if requeue {
+                "issue requeued"
+            } else {
+                "delegation restored"
+            };
+            info!(issue = %j.issue.identifier, reason, "Development cycle started");
             if j.attempt.is_some() {
                 self.park(j).await?;
             }
@@ -230,27 +238,20 @@ impl Engine {
             j.desired = Some(s.dev.clone());
             self.store.save(j).await?;
         }
-        if !self.eligible(&j.issue, r).await? {
-            info!(issue = %j.issue.identifier, "Issue waiting for dependencies");
-            self.park(j).await?;
-            j.attempt = None;
-            self.progress_action(&j.issue.id, "Waiting for dependencies", &j.issue.identifier)
-                .await;
-            return Ok(());
+        let mut new_sidebar = false;
+        if let Some(wake) = wake {
+            for prompt in &wake.prompts {
+                if j.issue.assignee.as_ref() != Some(&prompt.author_id) {
+                    info!(issue = %j.issue.identifier, session_id = %prompt.session_id, message_id = %prompt.id, origin = "sidebar", "Human input rejected after assignee change");
+                } else if !j.prompts.iter().any(|p| p.id == prompt.id) {
+                    info!(issue = %j.issue.identifier, session_id = %prompt.session_id, message_id = %prompt.id, origin = "sidebar", "Human input accepted");
+                    j.prompts.push(prompt.clone());
+                    new_sidebar = true;
+                }
+            }
         }
-        if j.phase == Blocked {
-            return Ok(());
-        }
-
-        let first_comments = if j.phase == Claimed {
-            let comments = self.conversation(&j.issue.id).await?;
-            j.phase = Developing;
-            j.desired = Some(s.dev.clone());
-            Some(comments)
-        } else {
-            None
-        };
-        if wake.is_some_and(|wake| !wake.comments.is_empty())
+        let feedback = wake.filter(|wake| !wake.comments.is_empty());
+        if (new_sidebar || feedback.is_some())
             && matches!(
                 j.phase,
                 Developing | Reviewing | Publishing | AwaitingCI | ReadyForHuman
@@ -265,15 +266,43 @@ impl Engine {
             j.rework();
             j.external_rework = true;
             j.round = 0;
+            j.ci_rounds = 0;
             j.findings.clear();
             j.desired = Some(s.dev.clone());
+            info!(issue = %j.issue.identifier, reason = "human feedback", "Development cycle started");
+            self.store.save(j).await?;
+            if let Some(wake) = feedback {
+                for (_, _, id) in &wake.comments {
+                    self.acknowledge_feedback(j, id).await;
+                }
+            }
         }
+        if !self.eligible(&j.issue, r).await? {
+            info!(issue = %j.issue.identifier, "Issue waiting for dependencies");
+            self.park(j).await?;
+            j.attempt = None;
+            self.progress_action(&j.issue.id, "Waiting for dependencies", &j.issue.identifier)
+                .await;
+            return Ok(());
+        }
+        if j.phase == Blocked {
+            return Ok(());
+        }
+        let first_comments = if j.phase == Claimed {
+            let comments = self.conversation(&j.issue.id).await?;
+            j.phase = Developing;
+            j.desired = Some(s.dev.clone());
+            info!(issue = %j.issue.identifier, reason = "delegation", "Development cycle started");
+            Some(comments)
+        } else {
+            None
+        };
         let late_session = session_created && j.pending.is_none();
         self.flush(j, r).await?;
         match j.phase {
             WaitingForHuman => {
                 self.resume_reply(j, r, s, wake).await?;
-                if late_session && j.phase == WaitingForHuman {
+                if (late_session || new_sidebar) && j.phase == WaitingForHuman {
                     self.report_session(j).await?;
                 }
                 Ok(())
@@ -370,7 +399,8 @@ impl Engine {
         };
         if wake.is_some_and(|wake| {
             wake.comments
-                .contains(&(Some(parent.clone()), author.clone()))
+                .iter()
+                .any(|(thread, user, _)| thread.as_ref() == Some(parent) && user == author)
         }) && let Some(answer) = self.tracker.reply(&j.issue.id, parent, author).await?
         {
             let current = self.live(j, r).await?;
@@ -397,9 +427,7 @@ impl Engine {
             j.desired = desired;
             self.store.save(j).await?;
             info!(issue = %j.issue.identifier, ?role, comment_id = %reply_id, "Clarification accepted");
-            if let Err(error) = self.tracker.acknowledge_comment(&reply_id).await {
-                warn!(issue = %j.issue.identifier, comment_id = %reply_id, error = %self.clean(&error.to_string()), "Could not acknowledge clarification");
-            }
+            self.acknowledge_feedback(j, &reply_id).await;
             let body = match role {
                 Role::Developer => "Clarification received. Resuming development.",
                 Role::Reviewer => "Clarification received. Resuming review.",
@@ -408,6 +436,13 @@ impl Engine {
             self.flush(j, r).await?;
         }
         Ok(())
+    }
+
+    async fn acknowledge_feedback(&self, j: &Job, comment_id: &str) {
+        info!(issue = %j.issue.identifier, message_id = comment_id, origin = "issue_comment", "Human input accepted");
+        if let Err(error) = self.tracker.acknowledge_comment(comment_id).await {
+            warn!(issue = %j.issue.identifier, comment_id, error = %self.clean(&error.to_string()), "Could not acknowledge human input");
+        }
     }
 
     async fn develop(&self, j: &mut Job, r: &Repo, comments: Option<Vec<Comment>>) -> Result<()> {
@@ -434,6 +469,7 @@ impl Engine {
             j.base = Some(current.base);
             j.approved_spec = None;
             j.phase = Reviewing;
+            info!(issue = %j.issue.identifier, pr = pr.number, reason = "operator updated the PR branch", "Review cycle started");
             return Ok(());
         }
         if self.codex_paused().await? {
@@ -468,6 +504,7 @@ impl Engine {
         j.head = Some(candidate.head);
         j.base = Some(candidate.base);
         j.phase = Reviewing;
+        info!(issue = %j.issue.identifier, reason = "developer candidate", "Review cycle started");
         Ok(())
     }
 
@@ -561,6 +598,7 @@ impl Engine {
                 }
             }
             Verdict::ChangesRequested if j.round < self.cfg.workflow.max_review_rounds => {
+                info!(issue = %j.issue.identifier, round = j.round, reason = "review requested changes", "Development cycle started");
                 j.feedback = j.pending.as_ref().map(|notice| notice.body.clone());
                 j.rework();
                 j.desired = Some(s.dev.clone());
@@ -603,6 +641,7 @@ impl Engine {
         if j.base.as_ref() != Some(&candidate.base) {
             j.approved_spec = None;
             j.phase = Reviewing;
+            info!(issue = %j.issue.identifier, reason = "base changed before publication", "Review cycle started");
             return Ok(());
         }
         if j.approved_spec.as_deref() != Some(&spec(&j.issue)) {
@@ -663,6 +702,7 @@ impl Engine {
             return Err(block("PR head changed outside Looma"));
         }
         if Some(&pr.base) != j.base.as_ref() {
+            info!(issue = %j.issue.identifier, pr = pr.number, reason = "base changed", "Review cycle started");
             j.phase = Reviewing;
             j.approved_spec = None;
             return Ok(());

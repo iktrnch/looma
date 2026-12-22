@@ -49,6 +49,10 @@ impl Store {
         Ok(Self { pool })
     }
 
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
     pub(super) async fn deployment(&self) -> Result<String> {
         query("INSERT OR IGNORE INTO controller (id,deployment) VALUES(1,?)")
             .bind(uuid::Uuid::new_v4().to_string())

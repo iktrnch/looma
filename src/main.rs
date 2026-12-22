@@ -100,7 +100,9 @@ async fn setup_engine(
             cfg.linear.client_secret.clone(),
         )
         .await?
-        .with_webhook_secret(cfg.linear.webhook_secret.clone()),
+        .with_webhook_secret(cfg.linear.webhook_secret.clone())
+        .with_session_store(store.pool().clone())
+        .await?,
     );
     for r in &cfg.repositories {
         if !r.linear_project_id.is_empty() {

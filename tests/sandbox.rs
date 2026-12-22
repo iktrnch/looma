@@ -397,6 +397,8 @@ async fn real_codex_threads_share_a_checkout_and_resume_after_restart() {
         let run = async |runner: &Codex, role, prompt: String, resume, expect_tool| {
             let (events, mut incoming) = tokio::sync::mpsc::channel(8);
             let request = Request {
+                issue: "TEST-1".into(),
+                steering: None,
                 attempt_id: uuid::Uuid::new_v4().to_string(),
                 agent: AgentSettings::default(),
                 role,
@@ -424,6 +426,7 @@ async fn real_codex_threads_share_a_checkout_and_resume_after_restart() {
                     }
                     Some(event) = incoming.recv() => match event {
                         RunEvent::Thread(_, ack) => ack.send(()).unwrap(),
+                        RunEvent::Steered(_) => unreachable!("fixture has no steering input"),
                         RunEvent::FilesChanged => {},
                         RunEvent::Tool(call) => {
                             assert_eq!(call.params.tool, "report_progress");

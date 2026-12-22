@@ -213,11 +213,24 @@ impl LinearClient {
         content: ActivityContent<'_>,
         ephemeral: bool,
     ) -> Option<bool> {
-        let session = self.sessions.lock().await.get(issue).cloned()?;
-        Some(self.post_activity(&session, content, ephemeral).await)
+        let session = self.sessions.lock().await.get(issue).cloned();
+        let Some(session) = session else {
+            if !ephemeral {
+                tracing::info!(
+                    issue_id = issue,
+                    "Linear activity unavailable without a session association"
+                );
+            }
+            return None;
+        };
+        let delivered = self.post_activity(&session, content, ephemeral).await;
+        if !delivered {
+            tracing::warn!(issue_id = issue, session_id = %session, "Linear session activity delivery failed");
+        }
+        Some(delivered)
     }
 
-    pub(super) async fn post_activity(
+    pub(crate) async fn post_activity(
         &self,
         session: &str,
         content: ActivityContent<'_>,

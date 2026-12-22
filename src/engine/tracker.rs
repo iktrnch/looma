@@ -45,6 +45,8 @@ pub trait Tracker: Send + Sync {
         content: linear::ActivityContent<'_>,
         ephemeral: bool,
     ) -> Option<bool>;
+    async fn recover_session(&self, issue: &str, session: &str) -> Result<bool>;
+    async fn respond_to_prompt(&self, session: &str, body: &str);
     async fn acknowledge_comment(&self, comment: &str) -> Result<()>;
     async fn issue(&self, id: &str) -> Result<Option<Issue>>;
     async fn comment(&self, id: &str, marker: &str, body: &str) -> Result<String>; // dedupe own, marker included in body
@@ -119,6 +121,15 @@ impl Tracker for LinearClient {
         ephemeral: bool,
     ) -> Option<bool> {
         self.issue_activity(issue, content, ephemeral).await
+    }
+
+    async fn recover_session(&self, issue: &str, session: &str) -> Result<bool> {
+        Ok(LinearClient::recover_session(self, issue, session).await?)
+    }
+
+    async fn respond_to_prompt(&self, session: &str, body: &str) {
+        self.post_activity(session, linear::ActivityContent::Response { body }, false)
+            .await;
     }
 
     async fn acknowledge_comment(&self, comment: &str) -> Result<()> {

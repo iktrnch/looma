@@ -83,6 +83,7 @@ impl Engine {
         let mut input = json!({
             "issue": j.issue,
             "issue_comments": comments,
+            "sidebar_prompts": j.prompts,
             "clarifications": clarifications,
             "handoff": j.feedback,
             "review_findings": j.findings,
@@ -100,7 +101,9 @@ impl Engine {
         let recover = j.app_server && attempt.is_some();
         let cancel = self.signals.lock().unwrap().active[&j.issue.id].clone();
         let (events, mut incoming) = tokio::sync::mpsc::channel(8);
-        let request = Request {
+        let mut request = Request {
+            issue: j.issue.identifier.clone(),
+            steering: None,
             attempt_id: id.clone(),
             agent: self.cfg.codex.settings(role),
             role,
@@ -133,6 +136,16 @@ impl Engine {
         j.attempt = Some((role, id));
         self.store.save(j).await?;
         info!(issue = %j.issue.identifier, sandbox = %request.sandbox_id, ?role, round, "Codex turn started");
+        if role == Role::Developer {
+            let (send, receive) = mpsc::channel(8);
+            self.signals
+                .lock()
+                .unwrap()
+                .steering
+                .insert(j.issue.id.clone(), send);
+            request.steering = Some(receive);
+        }
+        let mut steered = HashSet::new();
         let run = self.runner.execute(request);
         tokio::pin!(run);
         let mut listening = true;
@@ -155,6 +168,10 @@ impl Engine {
                         }
                         let _ = saved.send(());
                     }
+                    Some(RunEvent::Steered(id)) => {
+                        steered.insert(id);
+                        self.report_thought(&j.issue.id, "Input sent to the developer turn.", true).await;
+                    }
                     Some(RunEvent::FilesChanged) => self.report_edit(&j.issue.id, &cancel).await,
                     Some(RunEvent::Tool(call)) => {
                         tokio::select! {
@@ -165,19 +182,35 @@ impl Engine {
                     None => listening = false,
                 },
                 result = &mut run => {
-                    // The final poll of the runner can send the milestone and complete together.
-                    if matches!(incoming.try_recv(), Ok(RunEvent::FilesChanged)) {
-                        self.report_edit(&j.issue.id, &cancel).await;
+                    // The final poll can emit a steering receipt and complete together.
+                    while let Ok(event) = incoming.try_recv() {
+                        match event {
+                            RunEvent::Steered(id) => {
+                                steered.insert(id);
+                                self.report_thought(&j.issue.id, "Input sent to the developer turn.", true).await;
+                            }
+                            RunEvent::FilesChanged => self.report_edit(&j.issue.id, &cancel).await,
+                            _ => {}
+                        }
                     }
                     break result;
                 },
             }
         };
+        self.signals.lock().unwrap().steering.remove(&j.issue.id);
         let paused = self.codex_paused().await?;
         match result {
             Ok(run) => {
                 info!(issue = %j.issue.identifier, sandbox = ?j.work.sandbox, ?role, round, "Codex turn finished");
                 self.live(j, r).await?;
+                if let Some(wake) = self.signals.lock().unwrap().pending.get(&j.issue.id) {
+                    j.prompts.extend(
+                        wake.prompts
+                            .iter()
+                            .filter(|p| steered.contains(&p.id))
+                            .cloned(),
+                    );
+                }
                 Ok(run)
             }
             Err(Fault::ThreadMissing) => {

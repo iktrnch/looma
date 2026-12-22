@@ -6,7 +6,7 @@ use wiremock::{
     matchers::{body_partial_json, body_string, body_string_contains, header, method, path},
 };
 
-fn client(s: &MockServer) -> LinearClient {
+pub(crate) fn client(s: &MockServer) -> LinearClient {
     client_at(&s.uri())
 }
 
@@ -29,6 +29,7 @@ fn client_at(url: &str) -> LinearClient {
         },
         webhook_secret: None,
         sessions: Default::default(),
+        session_store: None,
     }
 }
 
@@ -814,7 +815,17 @@ async fn webhook_route_forwards_only_workflow_notifications_and_keeps_session_pr
             .mount(&server)
             .await;
     }
-    let api = Arc::new(client(&server).with_webhook_secret(WEBHOOK_SECRET.into()));
+    let db = tempfile::tempdir().unwrap();
+    let store = crate::engine::store::Store::open(&db.path().join("looma.db"))
+        .await
+        .unwrap();
+    let api = Arc::new(
+        client(&server)
+            .with_webhook_secret(WEBHOOK_SECRET.into())
+            .with_session_store(store.pool().clone())
+            .await
+            .unwrap(),
+    );
     let (events, mut received) = tokio::sync::mpsc::channel(8);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/webhooks/linear", listener.local_addr().unwrap());
@@ -869,6 +880,13 @@ async fn webhook_route_forwards_only_workflow_notifications_and_keeps_session_pr
         matches!(received.try_recv().unwrap(), IssueNotification::CommentChanged { author_id, .. } if author_id == "human")
     );
 
+    let mut legacy = current_webhook("AgentSessionEvent", "prompted");
+    legacy["agentActivity"]["signal"] = Value::Null;
+    send(legacy, true, 200).await;
+    assert!(
+        matches!(received.try_recv().unwrap(), IssueNotification::SessionPrompted { issue_id, .. } if issue_id == "issue")
+    );
+    assert!(api.sessions.lock().await.is_empty());
     send(current_webhook("AgentSessionEvent", "created"), true, 503).await;
     assert!(received.try_recv().is_err());
     assert!(api.sessions.lock().await.is_empty());
@@ -896,6 +914,32 @@ async fn webhook_route_forwards_only_workflow_notifications_and_keeps_session_pr
         )
         .await,
         Some(true)
+    );
+    let mut prompt = current_webhook("AgentSessionEvent", "prompted");
+    prompt["agentActivity"]["signal"] = Value::Null;
+    prompt["agentActivity"]["content"]["body"] = json!("Keep the existing response shape.");
+    let mut foreign = prompt.clone();
+    foreign["agentActivity"]["agentSessionId"] = json!("another-session");
+    send(foreign, true, 200).await;
+    assert!(received.try_recv().is_err());
+    send(prompt, true, 200).await;
+    assert!(matches!(received.try_recv().unwrap(),
+        IssueNotification::SessionPrompted { issue_id, prompt }
+        if issue_id == "issue" && prompt.session_id == "session" && prompt.id == "activity"
+            && prompt.author_id == "human" && prompt.body == "Keep the existing response shape."
+    ));
+    let restored = client(&server)
+        .with_session_store(store.pool().clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        restored
+            .sessions
+            .lock()
+            .await
+            .get("issue")
+            .map(String::as_str),
+        Some("session")
     );
     let mut stale_stop = current_webhook("AgentSessionEvent", "prompted");
     stale_stop["agentSession"]["id"] = json!("older-session");

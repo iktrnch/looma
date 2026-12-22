@@ -53,6 +53,9 @@ struct Scenario {
     issue: Issue,
     comments: Vec<Comment>,
     activities: Vec<String>,
+    linear: Option<Arc<crate::linear::LinearClient>>,
+    prompt_turn: Option<(Role, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    steered: Vec<String>,
     fail_activity: Option<&'static str>,
     reactions: Vec<String>,
     fail_reaction: bool,
@@ -111,10 +114,14 @@ impl Tracker for External {
     }
     async fn activity(
         &self,
-        _: &str,
+        issue: &str,
         content: ActivityContent<'_>,
         ephemeral: bool,
     ) -> Option<bool> {
+        let linear = self.0.lock().unwrap().linear.clone();
+        if let Some(linear) = linear {
+            return linear.issue_activity(issue, content, ephemeral).await;
+        }
         let mut s = self.0.lock().unwrap();
         let activity = serde_json::json!({"content":content,"ephemeral":ephemeral}).to_string();
         if s.fail_activity.is_some_and(|body| activity.contains(body)) {
@@ -124,6 +131,26 @@ impl Tracker for External {
         s.activities.push(activity);
         Some(true)
     }
+    async fn recover_session(&self, issue: &str, session: &str) -> Result<bool> {
+        let linear = self.0.lock().unwrap().linear.clone();
+        match linear {
+            Some(linear) => Ok(linear.recover_session(issue, session).await?),
+            None => Ok(true),
+        }
+    }
+
+    async fn respond_to_prompt(&self, session: &str, body: &str) {
+        let linear = self.0.lock().unwrap().linear.clone();
+        if let Some(linear) = linear {
+            linear
+                .post_activity(session, ActivityContent::Response { body }, false)
+                .await;
+        } else {
+            self.activity(session, ActivityContent::Response { body }, false)
+                .await;
+        }
+    }
+
     async fn acknowledge_comment(&self, comment: &str) -> Result<()> {
         let mut s = self.0.lock().unwrap();
         s.reactions.push(comment.into());
@@ -291,7 +318,7 @@ impl Runner for External {
         self.0.lock().unwrap().rate_limits.clone()
     }
 
-    async fn execute(&self, request: Request) -> Result<Run> {
+    async fn execute(&self, mut request: Request) -> Result<Run> {
         if request.resume.is_none() {
             let (ack, saved) = tokio::sync::oneshot::channel();
             let session = match request.role {
@@ -315,6 +342,27 @@ impl Runner for External {
             entered.notify_one();
             request.cancel.cancelled().await;
             return Err(Fault::Cancelled);
+        }
+        let prompt_turn = {
+            let mut s = self.0.lock().unwrap();
+            s.prompt_turn.take_if(|(role, _, _)| *role == request.role)
+        };
+        if let Some((role, entered, release)) = prompt_turn {
+            assert_eq!(request.steering.is_some(), role == Role::Developer);
+            entered.notify_one();
+            release.notified().await;
+            if let Some(input) = request
+                .steering
+                .as_mut()
+                .and_then(|steering| steering.try_recv().ok())
+            {
+                self.0.lock().unwrap().steered.push(input.input);
+                request
+                    .events
+                    .send(RunEvent::Steered(input.id))
+                    .await
+                    .unwrap();
+            }
         }
         let mut s = self.0.lock().unwrap();
         assert!(request.prompt.contains(&s.issue.description));
@@ -466,6 +514,9 @@ impl Fixture {
             issue,
             comments: vec![],
             activities: vec![],
+            linear: None,
+            prompt_turn: None,
+            steered: Vec::new(),
             fail_activity: None,
             reactions: vec![],
             fail_reaction: false,
@@ -523,6 +574,18 @@ impl Fixture {
     fn scenario(&self) -> std::sync::MutexGuard<'_, Scenario> {
         self.external.0.lock().unwrap()
     }
+    fn sidebar(&self, id: &str, author: &str) -> IssueNotification {
+        IssueNotification::SessionPrompted {
+            issue_id: self.scenario().issue.id.clone(),
+            prompt: crate::linear::SessionPrompt {
+                id: id.into(),
+                session_id: "session".into(),
+                author_id: author.into(),
+                body: format!("Sidebar feedback {id}"),
+            },
+        }
+    }
+
     async fn job(&self) -> Job {
         self.store.jobs().await.unwrap().pop().expect("no job")
     }
@@ -637,25 +700,26 @@ async fn threaded_feedback_gets_a_fresh_review_budget_in_the_same_developer_thre
     let engine = f.start().await;
     let first = f.until(&engine, Phase::ReadyForHuman).await;
     let issue = first.issue.id.clone();
-    {
+    let parent = {
         let mut s = f.scenario();
-        s.comments.push(Comment {
-            id: "root".into(),
-            body: "Which record order?".into(),
-            ours: true,
-            author_id: Some("looma-actor".into()),
-            ..Default::default()
-        });
+        let parent = s
+            .comments
+            .iter()
+            .find(|c| c.body.contains("Independent review"))
+            .unwrap()
+            .id
+            .clone();
         s.comments.push(Comment {
             id: "issue-discussion".into(),
             body: "The index must preserve the original record order.".into(),
-            parent_id: Some("root".into()),
+            parent_id: Some(parent.clone()),
             author_id: Some("human".into()),
             ..Default::default()
         });
-    }
+        parent
+    };
     engine
-        .route(comment_event(&issue, Some("root"), "human"))
+        .route(comment_event(&issue, Some(&parent), "human"))
         .await
         .unwrap();
     let second = f.until(&engine, Phase::ReadyForHuman).await;
@@ -667,10 +731,16 @@ async fn threaded_feedback_gets_a_fresh_review_budget_in_the_same_developer_thre
     let context: serde_json::Value =
         serde_json::from_str(s.developer_prompts[1].split_once('\n').unwrap().1).unwrap();
     let thread = context["issue_comments"].as_array().unwrap();
-    assert_eq!(thread[0]["id"], "root");
-    assert_eq!(thread[0]["body"], "Which record order?");
+    assert_eq!(thread[0]["id"], parent);
+    assert!(
+        thread[0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Independent review")
+    );
     assert_eq!(thread[1]["parent_id"], thread[0]["id"]);
     assert_eq!(thread[1]["author_id"], "human");
+    assert!(s.reactions.iter().any(|id| id == "issue-discussion"));
     assert!(
         thread[1]["body"]
             .as_str()
@@ -783,6 +853,215 @@ async fn late_session_creation_gets_the_existing_result() {
     assert!(scenario.activities[0].contains("ready for human review"));
     assert_eq!(scenario.developers.len(), 1);
     assert_eq!(scenario.reviews.len(), 1);
+}
+
+#[tokio::test]
+async fn after_restart_ci_completes_the_original_linear_session() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::body_partial_json};
+    let f = Fixture::new().await;
+    f.scenario().pending_ci = true;
+    let issue_id = f.scenario().issue.id.clone();
+    sqlx::query("INSERT INTO linear_sessions VALUES(?, ?)")
+        .bind(&issue_id)
+        .bind("original-session")
+        .execute(f.store.pool())
+        .await
+        .unwrap();
+    let engine = f.start().await;
+    let awaiting = f.until(&engine, Phase::AwaitingCI).await;
+    drop(engine);
+    let server = MockServer::start().await;
+    Mock::given(body_partial_json(json!({"variables":{"input":{
+        "agentSessionId": "original-session", "content": {"type":"response"}
+    }}})))
+    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        "data":{"result":{"success":true,"node":{"id":"completed"}}}
+    })))
+    .expect(1)
+    .mount(&server)
+    .await;
+    let restarted_store = Store::open(&f.cfg.service.database).await.unwrap();
+    f.scenario().linear = Some(Arc::new(
+        crate::linear::tests::client(&server)
+            .with_session_store(restarted_store.pool().clone())
+            .await
+            .unwrap(),
+    ));
+    f.scenario().pending_ci = false;
+    let engine = f.start().await;
+    let ready = f.until(&engine, Phase::ReadyForHuman).await;
+    assert_eq!(ready.session, awaiting.session);
+    assert_eq!(ready.reviewer_thread, awaiting.reviewer_thread);
+}
+
+#[tokio::test]
+async fn sidebar_recovers_only_an_authorised_missing_association() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::body_partial_json};
+    let f = Fixture::new().await;
+    let engine = f.start().await;
+    let ready = f.until(&engine, Phase::ReadyForHuman).await;
+    let server = MockServer::start().await;
+    for (id, kind, body) in [
+        (
+            "session",
+            "response",
+            "I can take input from the assignee of an active issue delegated to Looma. Requeue a stopped issue to continue.",
+        ),
+        ("session", "thought", "Input received and queued."),
+        (
+            "stale",
+            "response",
+            "This session is no longer current. Use the latest Looma session on the issue.",
+        ),
+    ] {
+        Mock::given(body_partial_json(json!({"variables":{"input":{
+            "agentSessionId":id,"content":{"type":kind,"body":body}
+        }}})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data":{"result":{"success":true,"node":{"id":"activity"}}}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    }
+    f.scenario().linear = Some(Arc::new(
+        crate::linear::tests::client(&server)
+            .with_session_store(f.store.pool().clone())
+            .await
+            .unwrap(),
+    ));
+    let session = || {
+        sqlx::query_scalar::<_, String>("SELECT session_id FROM linear_sessions WHERE issue_id=?")
+            .bind(&ready.issue.id)
+            .fetch_optional(f.store.pool())
+    };
+
+    engine
+        .route(f.sidebar("unauthorised", "teammate"))
+        .await
+        .unwrap();
+    assert_eq!(session().await.unwrap(), None);
+    engine.route(f.sidebar("legacy", "human")).await.unwrap();
+    assert_eq!(session().await.unwrap().as_deref(), Some("session"));
+    let IssueNotification::SessionPrompted {
+        issue_id,
+        mut prompt,
+    } = f.sidebar("old", "human")
+    else {
+        unreachable!()
+    };
+    prompt.session_id = "stale".into();
+    engine
+        .route(IssueNotification::SessionPrompted { issue_id, prompt })
+        .await
+        .unwrap();
+    assert_eq!(session().await.unwrap().as_deref(), Some("session"));
+}
+
+#[tokio::test]
+async fn sidebar_steers_only_the_developer_and_retains_unsteered_input() {
+    for (role, late) in [
+        (Role::Developer, false),
+        (Role::Developer, true),
+        (Role::Reviewer, false),
+    ] {
+        let mut f = Fixture::new().await;
+        f.cfg.service.poll_interval_seconds = 1;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        f.scenario().prompt_turn = Some((role, entered.clone(), release.clone()));
+        let engine = f.start().await;
+        let events = engine.event_sender();
+        events.send(f.issue_event()).await.unwrap();
+        let stop = CancellationToken::new();
+        let shutdown = stop.clone();
+        let worker = engine.clone();
+        let daemon = tokio::spawn(async move { worker.run(shutdown).await });
+        timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        engine
+            .route(f.sidebar("unauthorised", "teammate"))
+            .await
+            .unwrap();
+        engine.route(f.sidebar("active", "human")).await.unwrap();
+        if late {
+            engine.route(f.sidebar("late", "human")).await.unwrap();
+        }
+        release.notify_one();
+        wait_for(&f, |s| {
+            s.activities
+                .iter()
+                .any(|a| a.contains("ready for human review"))
+        })
+        .await;
+        stop.cancel();
+        daemon.await.unwrap().unwrap();
+        let active = f.job().await;
+        let expected = if late {
+            ["active", "late"].as_slice()
+        } else {
+            ["active"].as_slice()
+        };
+        assert_eq!(
+            active
+                .prompts
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let s = f.scenario();
+        let thought = |body| {
+            s.activities.iter().any(|a| {
+                serde_json::from_str::<serde_json::Value>(a).unwrap()
+                    == json!({
+                        "content": {"type": "thought", "body": body},
+                        "ephemeral": true,
+                    })
+            })
+        };
+        assert!(thought("Input received and queued."));
+        assert_eq!(
+            thought("Input sent to the developer turn."),
+            role == Role::Developer
+        );
+        assert_eq!(s.steered.len(), usize::from(role == Role::Developer));
+        if late || role == Role::Reviewer {
+            assert_eq!(s.developers.len(), 2);
+            assert!(s.developer_prompts[1].contains("Sidebar feedback active"));
+        } else {
+            assert_eq!(s.developers.len(), 1);
+        }
+        assert!(
+            s.reviewer_prompts
+                .last()
+                .unwrap()
+                .contains("Sidebar feedback active")
+        );
+    }
+}
+
+#[tokio::test]
+async fn sidebar_feedback_after_readiness_reuses_the_thread_and_requires_fresh_review() {
+    let f = Fixture::new().await;
+    let engine = f.start().await;
+    let first = f.until(&engine, Phase::ReadyForHuman).await;
+    f.scenario().no_edit = true;
+    engine.route(f.sidebar("followup", "human")).await.unwrap();
+    let revised = f.until(&engine, Phase::ReadyForHuman).await;
+    assert_eq!(revised.session, first.session);
+    assert_eq!(revised.head, first.head);
+    assert_eq!(f.scenario().reviews.len(), 2);
+    assert!(f.scenario().developer_prompts[1].contains("Sidebar feedback followup"));
+    f.scenario().pr.as_mut().unwrap().merged = true;
+    f.until(&engine, Phase::Merged).await;
+    engine
+        .route(f.sidebar("after-merge", "human"))
+        .await
+        .unwrap();
+    f.tick(&engine).await.unwrap();
+    assert_eq!(f.scenario().developers.len(), 2);
 }
 
 #[tokio::test]
@@ -1401,6 +1680,12 @@ async fn an_edited_clarification_supersedes_the_old_answer_for_both_threads() {
     let engine = f.start().await;
     let waiting = f.until(&engine, Phase::WaitingForHuman).await;
     let parent = waiting.clarification.unwrap().comment_id.unwrap();
+    engine
+        .route(f.sidebar("clarification-followup", "human"))
+        .await
+        .unwrap();
+    f.tick(&engine).await.unwrap();
+    assert_eq!(f.job().await.phase, Phase::WaitingForHuman);
     reply(&f, &parent, "human", false, "Use ascending order.");
     let initial = f.until(&engine, Phase::ReadyForHuman).await;
 
@@ -1847,6 +2132,7 @@ fn comment_event(issue: &str, parent: Option<&str>, author: &str) -> IssueNotifi
         issue_id: issue.into(),
         author_id: author.into(),
         parent_id: parent.map(str::to_owned),
+        comment_id: "issue-discussion".into(),
     }
 }
 
