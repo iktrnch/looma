@@ -80,7 +80,7 @@ async fn app_oauth_renews_after_unauthorized_and_reuses_verified_actor() {
         .and(path("/oauth/token"))
         .and(header("authorization", "Basic Y2xpZW50OnNlY3JldA=="))
         .and(body_string(
-            "grant_type=client_credentials&scope=read%2Cissues%3Acreate%2Ccomments%3Acreate%2Capp%3Aassignable%2Capp%3Amentionable",
+            "grant_type=client_credentials&scope=read%2Cwrite%2Capp%3Aassignable%2Capp%3Amentionable",
         ))
         .respond_with(grant("initial", APP_SCOPES))
         .with_priority(1)
@@ -133,10 +133,7 @@ async fn app_oauth_renews_after_unauthorized_and_reuses_verified_actor() {
 async fn app_oauth_rejects_a_grant_without_delegation_scope_or_an_app_viewer() {
     let server = MockServer::start().await;
     Mock::given(path("/oauth/token"))
-        .respond_with(grant(
-            "token",
-            &["read", "issues:create", "comments:create"],
-        ))
+        .respond_with(grant("token", &["read", "write", "app:mentionable"]))
         .expect(1)
         .mount(&server)
         .await;
@@ -306,16 +303,25 @@ async fn rate_limits_and_partial_graphql_errors_are_not_empty_success() {
         c.issue("i").await,
         Err(LinearError::RateLimited(Some(90)))
     ));
-    s.reset().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(
-            json!({"data":{"result":page(json!([]))},"errors":[{"message":"private-key"}]}),
-        ))
-        .mount(&s)
-        .await;
-    let err = c.issue("i").await.unwrap_err();
-    assert!(matches!(err, LinearError::Retry(..)));
-    assert!(!err.to_string().contains("private-key"));
+    for code in [None, Some("FORBIDDEN")] {
+        s.reset().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data":{"result":page(json!([]))},
+                "errors":[{"message":"private-key","extensions":{"code":code}}]
+            })))
+            .mount(&s)
+            .await;
+        let err = c.issue("i").await.unwrap_err();
+        match code {
+            Some(_) => assert!(
+                matches!(err, LinearError::Block(message) if message == "Linear GraphQL FORBIDDEN")
+            ),
+            None => assert!(
+                matches!(err, LinearError::Retry(message, _) if message == "Linear GraphQL error")
+            ),
+        }
+    }
 }
 
 #[tokio::test]

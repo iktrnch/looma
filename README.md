@@ -35,7 +35,7 @@ sbx secret set openai --oauth
 
 1. As a workspace admin, create an OAuth application named Looma in the workspace that will use it and enable **Client credentials tokens**.
 2. Set `linear.client_id` and `linear.client_secret` in `settings.toml`. On startup, Looma exchanges these credentials for an app-actor token and renews it automatically.
-3. Looma requests `read`, `issues:create`, `comments:create`, `app:assignable` and `app:mentionable`. The app can initially access public teams. Configure any additional team access on the application's details page and verify that Looma appears in the assignment menu.
+3. Looma requests `read`, `write`, `app:assignable` and `app:mentionable`. The `write` scope enables session activity publishing. The app can initially access public teams. Configure any additional team access on the application's details page and verify that Looma appears in the assignment menu.
 4. Set `linear.webhook_secret` to the Linear signing secret. Configure the app to send issue, issue comment and agent session events to `https://<your-host>/webhooks/linear`. Point an HTTPS reverse proxy at the Compose port, which defaults to `127.0.0.1:8080` on the host. `service.listen` sets the controller address and port inside the container. If you change the port, set `LOOMA_WEBHOOK_CONTAINER_PORT` to the same value. `LOOMA_WEBHOOK_HOST` and `LOOMA_WEBHOOK_PORT` set the host bind address and port. [Linear webhook setup](https://linear.app/developers/webhooks)
 5. Set the workflow status names in `settings.toml` to the exact names in each configured team. Mark the completion and cancellation statuses in `terminal_states` in that order.
 

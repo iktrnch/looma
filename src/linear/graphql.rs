@@ -365,15 +365,11 @@ pub(super) async fn decode<T: DeserializeOwned>(response: Response) -> Result<T>
         match error.extensions.as_ref().and_then(|e| e.code.as_deref()) {
             Some("RATELIMITED") => return Err(LinearError::RateLimited(after)),
             Some(
-                "AUTHENTICATION_ERROR"
+                code @ ("AUTHENTICATION_ERROR"
                 | "FORBIDDEN"
                 | "GRAPHQL_VALIDATION_FAILED"
-                | "BAD_USER_INPUT",
-            ) => {
-                return Err(LinearError::Block(
-                    "Linear rejected request or credentials".into(),
-                ));
-            }
+                | "BAD_USER_INPUT"),
+            ) => return Err(LinearError::Block(format!("Linear GraphQL {code}"))),
             _ => {}
         }
     }

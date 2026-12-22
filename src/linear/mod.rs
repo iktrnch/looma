@@ -63,13 +63,7 @@ struct TokenGrant {
     scope: String,
 }
 
-const APP_SCOPES: &[&str] = &[
-    "read",
-    "issues:create",
-    "comments:create",
-    "app:assignable",
-    "app:mentionable",
-];
+const APP_SCOPES: &[&str] = &["read", "write", "app:assignable", "app:mentionable"];
 const VIEWER: &str = "query Viewer { viewer { id app active } organization { id } }";
 
 impl OAuth {
