@@ -40,6 +40,7 @@ fn fixture() -> (TempDir, Git, Repo) {
         base_branch: "main".into(),
         clone_url: remote.display().to_string(),
         required_checks: vec!["test".into()],
+        mixins: vec![],
         linear_team_id: "team".into(),
         linear_project_id: "project".into(),
     };

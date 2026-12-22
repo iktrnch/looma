@@ -1,4 +1,4 @@
-use looma::agent::sandbox::Sandbox;
+use looma::agent::sandbox::{KIT, Sandbox};
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
 use tempfile::TempDir;
@@ -112,7 +112,11 @@ async fn adopts_named_sandbox_across_pages_without_creating_another() {
     .await;
     assert_eq!(
         client
-            .find_or_create("issue-a", "sbx/codex", "openai")
+            .find_or_create(
+                "issue-a",
+                &["docker.io/iktrnch/rust-mixin:1.0.0".into()],
+                "openai"
+            )
             .await
             .unwrap(),
         "id-a"
@@ -124,7 +128,7 @@ async fn adopts_named_sandbox_across_pages_without_creating_another() {
 async fn polls_only_operation_locations_on_the_management_socket() {
     let request = json!({
         "display_name": "issue-a",
-        "kits": [{"ref":"sbx/codex"}],
+        "kits": [{"ref": KIT}],
         "bindings": {"credentials":[{"service":"openai","secret_id":"openai"}]}
     });
     let created = json!({"id":"id-a", "display_name":"issue-a", "status":"creating"});
@@ -156,12 +160,44 @@ async fn polls_only_operation_locations_on_the_management_socket() {
             )]);
         }
         let (_directory, client, mock) = unix_mock(exchanges).await;
-        let result = client
-            .find_or_create("issue-a", "sbx/codex", "openai")
-            .await;
+        let result = client.find_or_create("issue-a", &[], "openai").await;
         assert_eq!(result.is_ok(), valid);
         mock.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn appends_repository_mixins_to_the_pinned_codex_kit() {
+    let rust = "docker.io/iktrnch/rust-mixin:1.0.0";
+    let tools = "oci://docker.io/sbx/kit-skills:latest";
+    let (_directory, client, mock) = unix_mock(vec![
+        response(
+            "GET",
+            "/v0/sandboxes?limit=100&filter=display_name%3Dissue-a",
+            json!({"sandboxes": []}),
+        ),
+        Exchange {
+            request: Some(json!({
+                "display_name": "issue-a",
+                "kits": [{"ref": KIT}, {"ref": rust}, {"ref": tools}],
+                "bindings": {"credentials": [{"service": "openai", "secret_id": "my-openai"}]}
+            })),
+            ..response(
+                "POST",
+                "/v0/sandboxes",
+                json!({"id": "id-a", "display_name": "issue-a", "status": "stopped"}),
+            )
+        },
+    ])
+    .await;
+    assert_eq!(
+        client
+            .find_or_create("issue-a", &[rust.into(), tools.into()], "my-openai")
+            .await
+            .unwrap(),
+        "id-a"
+    );
+    mock.await.unwrap();
 }
 
 #[tokio::test]
@@ -336,7 +372,7 @@ async fn real_local_microvm_lifecycle() {
 #[tokio::test]
 #[ignore = "requires local Docker Sandboxes, a configured OpenAI credential and live model calls"]
 async fn real_codex_threads_share_a_checkout_and_resume_after_restart() {
-    use looma::agent::sandbox::{CHECKOUT, KIT};
+    use looma::agent::sandbox::CHECKOUT;
     use looma::agent::{AgentSettings, Codex, Request, Role, RunEvent, Runner, codex::*};
 
     let socket = live_socket();
@@ -347,7 +383,7 @@ async fn real_codex_threads_share_a_checkout_and_resume_after_restart() {
     client.check_credential(&credential).await.unwrap();
     let name = format!("looma-app-server-test-{}", uuid::Uuid::new_v4());
     let id = client
-        .find_or_create(&name, KIT, &credential)
+        .find_or_create(&name, &[], &credential)
         .await
         .unwrap();
     let test_client = client.clone();

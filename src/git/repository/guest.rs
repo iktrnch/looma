@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent::sandbox::{CHECKOUT, KIT, Sandbox};
+use crate::agent::sandbox::{CHECKOUT, Sandbox};
 use std::io::Write;
 
 const BUNDLE: &str = "/home/agent/workspace/.looma-base.bundle";
@@ -50,7 +50,12 @@ impl Git {
         ))
     }
 
-    pub(crate) async fn provision(&self, w: &mut Work, deployment: &str) -> Result<()> {
+    pub(crate) async fn provision(
+        &self,
+        repo: &Repo,
+        w: &mut Work,
+        deployment: &str,
+    ) -> Result<()> {
         let Some(guest) = &self.guest else {
             return Ok(());
         };
@@ -60,7 +65,7 @@ impl Git {
             w.sandbox = Some(
                 guest
                     .sandbox
-                    .find_or_create(&name, KIT, &guest.credential)
+                    .find_or_create(&name, &repo.mixins, &guest.credential)
                     .await?,
             );
         }

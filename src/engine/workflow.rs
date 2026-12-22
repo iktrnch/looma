@@ -247,7 +247,7 @@ impl Engine {
         }
     }
 
-    async fn provision(&self, j: &mut Job) -> Result<()> {
+    async fn provision(&self, j: &mut Job, r: &Repo) -> Result<()> {
         if !j.app_server && (j.attempt.is_some() || j.session.is_some()) {
             self.park(j).await?;
             j.attempt = None;
@@ -267,7 +267,7 @@ impl Engine {
             self.store.save(j).await?;
         }
         let new = j.work.sandbox.is_none();
-        self.git.provision(&mut j.work, &self.deployment).await?;
+        self.git.provision(r, &mut j.work, &self.deployment).await?;
         if new {
             self.store.save(j).await?;
         }
@@ -372,7 +372,7 @@ impl Engine {
             if j.published_head.is_none() {
                 return Err(block("unexpected edit to the published branch"));
             }
-            self.provision(j).await?;
+            self.provision(j, r).await?;
             let current = self.git.candidate(r, &j.work, false).await?;
             if current.head != pr.head || current.base != pr.base {
                 return Err(block(
@@ -390,7 +390,7 @@ impl Engine {
         if self.codex_paused().await? {
             return Ok(());
         }
-        self.provision(j).await?;
+        self.provision(j, r).await?;
         self.git.prepare(r, &j.work).await?;
         let run = self.execute(j, r, None, comments).await?;
         let mut dev = types::development(&run.output)?;
@@ -426,7 +426,7 @@ impl Engine {
         if j.round >= self.cfg.workflow.max_review_rounds {
             return Err(block("review limit reached"));
         }
-        self.provision(j).await?;
+        self.provision(j, r).await?;
         let candidate = self.git.candidate(r, &j.work, false).await?;
         if j.head.as_ref() != Some(&candidate.head) {
             return Err(block("candidate changed before independent review"));
@@ -434,7 +434,7 @@ impl Engine {
         if j.base.as_ref() != Some(&candidate.base) {
             if j.attempt.take().is_some() {
                 self.park(j).await?;
-                self.provision(j).await?;
+                self.provision(j, r).await?;
             }
             j.clarification = None;
             j.base = Some(candidate.base.clone());
@@ -530,7 +530,7 @@ impl Engine {
     }
 
     async fn publish(&self, j: &mut Job, r: &Repo, s: &States) -> Result<()> {
-        self.provision(j).await?;
+        self.provision(j, r).await?;
         let candidate = self.git.candidate(r, &j.work, false).await?;
         if j.head.as_ref() != Some(&candidate.head) {
             return Err(block("approved candidate changed before publication"));

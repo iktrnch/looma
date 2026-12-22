@@ -50,3 +50,5 @@ linear_project_id = "REPLACE_WITH_LINEAR_PROJECT_ID"
 github_repo = "your-org/your-repository"
 base_branch = "main"
 required_checks = ["test"]
+# Optional published Docker Sandbox v3 mixins for new issue sandboxes.
+# mixins = ["docker.io/your-namespace/rust-mixin:1.0.0"]

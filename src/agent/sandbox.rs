@@ -152,16 +152,23 @@ impl Sandbox {
         }
     }
 
-    pub async fn find_or_create(&self, name: &str, kit: &str, credential: &str) -> Result<String> {
+    pub async fn find_or_create(
+        &self,
+        name: &str,
+        mixins: &[String],
+        credential: &str,
+    ) -> Result<String> {
         if let Some(existing) = self.named(name).await? {
             return Ok(existing.id);
         }
+        let mut kits = vec![json!({"ref": KIT})];
+        kits.extend(mixins.iter().map(|reference| json!({"ref": reference})));
         let response = send(
             self.request(Method::POST, "/v0/sandboxes")
                 .header("Idempotency-Key", format!("looma-create-{name}"))
                 .json(&json!({
                     "display_name": name,
-                    "kits": [{"ref": kit}],
+                    "kits": kits,
                     "bindings": {"credentials": [{"service": "openai", "secret_id": credential}]}
                 })),
         )

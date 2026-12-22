@@ -61,6 +61,24 @@ Startup validates settings and checks Linear, GitHub and the local Sandboxes API
 
 Linear webhooks start eligible Todo issues and wake issue changes and clarification replies. Apalis runs issue steps from its SQLite queue, coalesces active deliveries by issue ID and enforces the configured concurrency. The controller continues to check GitHub CI and merge status. Keep the webhook reachable while Looma runs. For already delegated issues missing a delivery, move them into Todo to send a fresh event. Review and CI budgets are tracked per issue. Codex usage limits pause new turns until the saved cooldown expires.
 
+### Add repository mixins
+
+To add tools to a repository's issue sandboxes, publish a Docker Sandbox v3 mixin to a registry the daemon can pull from. For example, run this from the Looma checkout with a Docker Hub namespace you can push to. [Docker mixin publishing guide](https://docs.docker.com/sandboxes/kits/author/tool-mixins/)
+
+```sh
+docker login
+docker buildx build ./kits/rust -f ./kits/rust/rust.yaml \
+  -t docker.io/your-namespace/rust-mixin:1.0.0 --push
+```
+
+Add the published tag or digest under the matching `[[repositories]]` entry in `settings.toml`.
+
+```toml
+mixins = ["docker.io/your-namespace/rust-mixin:1.0.0"]
+```
+
+Omit `mixins` to use the pinned Codex workload alone. Docker resolves the mixins and runs their lifecycle hooks. Use published references for Looma because the `v0.57.0` REST API could not resolve locally cached `sbx-kit-src:` tags. Restart Looma after editing settings. The new list applies only when a sandbox is created, and existing issue sandboxes keep their original mixins. [Docker sandbox kit usage](https://docs.docker.com/sandboxes-cli/use-kits/)
+
 ### Upgrade an existing controller
 
 Stop the controller and back up its Compose state volume before starting this version. The existing forward migration keeps the latest checkpoint per issue and removes the historical workflow audit and operator-control tables. Issues previously using `codex exec` start App Server threads on their next turn using the retained sandbox, checkout and workflow context. Old pending queue deliveries without a checkpoint are discovered again through Linear Todo. No database reset is required. Take issues out of delegation before upgrading if they were stopped only through the old operator CLI.

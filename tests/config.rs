@@ -5,6 +5,7 @@ const SAMPLE: &str = include_str!("../looma.example.toml");
 fn validates_scope_and_execution_settings() {
     let cfg = Config::parse(SAMPLE).unwrap();
     assert_eq!(cfg.workflow.max_review_rounds, 5);
+    assert!(cfg.repositories[0].mixins.is_empty());
     assert!(
         cfg.repositories[0]
             .clone_url
@@ -27,6 +28,18 @@ fn validates_scope_and_execution_settings() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(Config::parse(&format!("{SAMPLE}\n[[repositories]]\n{team_wide}")).is_err());
+}
+
+#[test]
+fn reads_repository_mixins() {
+    let cfg = Config::parse(&format!(
+        "{SAMPLE}\nmixins = [\"docker.io/iktrnch/rust-mixin:1.0.0\"]"
+    ))
+    .unwrap();
+    assert_eq!(
+        cfg.repositories[0].mixins,
+        ["docker.io/iktrnch/rust-mixin:1.0.0"]
+    );
 }
 
 #[test]

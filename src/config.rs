@@ -24,6 +24,8 @@ pub struct Repo {
     pub clone_url: String,
     pub base_branch: String,
     pub required_checks: Vec<String>,
+    #[serde(default)]
+    pub mixins: Vec<String>,
 }
 
 #[derive(Clone, Deserialize)]

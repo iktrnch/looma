@@ -20,7 +20,9 @@ The Axum server defaults to `0.0.0.0:8080` and accepts `POST /webhooks/linear`. 
 
 The controller uses the typed binding in `looma::agent::codex`. Each issue gets a dedicated sandbox with a persistent checkout and one App Server stdio connection. The developer and reviewer share the checkout and process, with separate saved threads and a read-only reviewer policy. The controller owns all routing, review decisions and recovery. Structured output schemas constrain the developer and reviewer responses, and completion events supply the terminal turn status.
 
-Use Docker's official Codex kit to create a mountless sandbox and launch App Server over piped standard input and output. Standard error goes to the controller's standard error. Provisioning and starting a connection are separate operations so a later controller can reuse the recorded sandbox ID.
+Use Docker's pinned official Codex kit to create a mountless sandbox and launch App Server over piped standard input and output. Standard error goes to the controller's standard error. Provisioning and starting a connection are separate operations so a later controller can reuse the recorded sandbox ID.
+
+Each repository can list published OCI mixin references in `mixins`, which defaults to an empty list. On creation Looma appends them as `{ "ref": "…" }` entries in `POST /v0/sandboxes` alongside the pinned Codex kit and its existing OpenAI credential binding. Docker resolves and composes the kits and runs their lifecycle hooks. Mixins are applied only at creation. Looma reuses existing issue sandboxes regardless of changes to the list. [Sandbox creation schema](https://docs.docker.com/reference/api/sandboxes/latest/schemas/SandboxCreateRequest/)
 
 ```sh
 sbx secret set openai --oauth
