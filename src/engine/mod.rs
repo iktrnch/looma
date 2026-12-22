@@ -4,10 +4,7 @@ use crate::{
         codex::{DynamicToolCall, DynamicToolCallResponse, DynamicToolOutput},
     },
     config::{Config, Repo, States},
-    git::{
-        Candidate, Git,
-        github::{Checks, Forge, Pr},
-    },
+    git::{Candidate, Checks, Git},
     linear::{ActivityContent, IssueNotification},
 };
 use anyhow::{Context, Result};
@@ -56,7 +53,6 @@ pub struct Engine {
     cfg: Arc<Config>,
     store: Store,
     tracker: Arc<dyn Tracker>,
-    forge: Arc<dyn Forge>,
     runner: Arc<dyn Runner>,
     secrets: Arc<Vec<String>>,
     git: Git,
@@ -67,30 +63,10 @@ pub struct Engine {
     deliveries: Arc<Mutex<Option<mpsc::Receiver<IssueNotification>>>>,
 }
 impl Engine {
-    #[cfg(test)]
-    async fn new(
-        cfg: Config,
-        store: Store,
-        tracker: Arc<dyn Tracker>,
-        forge: Arc<dyn Forge>,
-        runner: Arc<dyn Runner>,
-        secrets: Vec<String>,
-    ) -> Result<Self> {
-        let service = &cfg.service;
-        let git = Git::new(
-            service.workspace_root.clone(),
-            service.git_name.clone(),
-            service.git_email.clone(),
-            Duration::from_secs(service.command_timeout_seconds),
-        );
-        Self::with_git(cfg, store, tracker, forge, runner, secrets, git).await
-    }
-
     pub async fn with_git(
         cfg: Config,
         store: Store,
         tracker: Arc<dyn Tracker>,
-        forge: Arc<dyn Forge>,
         runner: Arc<dyn Runner>,
         secrets: Vec<String>,
         git: Git,
@@ -98,10 +74,7 @@ impl Engine {
         let deployment = store.deployment().await?;
         let mut states = HashMap::new();
         for r in &cfg.repositories {
-            git.doctor(r)
-                .await
-                .with_context(|| format!("checking Git remote for {}", r.key))?;
-            forge.doctor(r).await?;
+            git.doctor(r).await?;
             if !states.contains_key(&r.linear_team_id) {
                 let pairs = tracker.states(&r.linear_team_id).await?;
                 states.insert(
@@ -117,7 +90,6 @@ impl Engine {
             cfg: Arc::new(cfg),
             store,
             tracker,
-            forge,
             runner,
             git,
             deployment,
@@ -149,7 +121,7 @@ impl Engine {
                 else {
                     return Ok(false);
                 };
-                if j.remote == r.github_repo && !self.git.contains(r, sha).await? {
+                if j.remote == r.github_repo && !self.git.base_contains(r, sha).await? {
                     return Ok(false);
                 }
             }

@@ -3,10 +3,7 @@ use crate::{
     agent::Role,
     config::{Repo, hash},
     engine::tracker::{Comment, Issue},
-    git::{
-        Work,
-        github::{Checks, Pr},
-    },
+    git::{Checks, Pr, Work},
     linear::SessionPrompt,
 };
 use serde::{Deserialize, Serialize};

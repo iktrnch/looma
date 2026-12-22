@@ -1,4 +1,8 @@
 //! Trusted Git publication and isolated worker workspaces.
+use super::{
+    Pr,
+    github::{Forge, Github},
+};
 use crate::{
     config::Repo,
     engine::{
@@ -6,6 +10,7 @@ use crate::{
         types::{Fault, Result},
     },
 };
+use anyhow::Context;
 use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
@@ -15,6 +20,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 #[cfg(test)]
@@ -57,6 +63,7 @@ pub struct Git {
     email: String,
     timeout: Duration,
     guest: Option<guest::Guest>,
+    forge: Arc<dyn Forge>,
 }
 
 fn block(message: &str) -> Fault {
@@ -94,14 +101,62 @@ impl Drop for Group {
 
 impl Git {
     #[cfg(test)]
-    pub(crate) fn new(root: PathBuf, name: String, email: String, timeout: Duration) -> Self {
+    pub(crate) fn new(
+        root: PathBuf,
+        name: String,
+        email: String,
+        timeout: Duration,
+        forge: Arc<dyn Forge>,
+    ) -> Self {
         Self {
             root,
             name,
             email,
             timeout,
             guest: None,
+            forge,
         }
+    }
+
+    pub(crate) async fn doctor(&self, r: &Repo) -> anyhow::Result<()> {
+        self.check_remote(r)
+            .await
+            .with_context(|| format!("checking Git remote for {}", r.key))?;
+        Ok(self.forge.doctor(r).await?)
+    }
+
+    pub(crate) async fn observe_pull_request(
+        &self,
+        r: &Repo,
+        w: &Work,
+        known: Option<u64>,
+    ) -> Result<Option<Pr>> {
+        let current = self.forge.discover(r, &w.branch, known).await?;
+        if let Some(known) = known {
+            ensure(
+                current.as_ref().is_some_and(|pr| pr.number == known),
+                "recorded PR unavailable",
+            )?;
+        }
+        Ok(current)
+    }
+
+    pub(crate) async fn publish_pull_request(
+        &self,
+        r: &Repo,
+        w: &Work,
+        head: &str,
+        known: Option<u64>,
+        title: &str,
+        body: &str,
+    ) -> Result<Pr> {
+        let title: String = title.chars().take(240).collect();
+        let pr = self.forge.publish(r, &w.branch, &title, body).await?;
+        ensure(
+            known.is_none_or(|number| number == pr.number) && pr.head == head,
+            "PR does not match the approved candidate",
+        )?;
+        Ok(pr)
     }
 
     pub(crate) fn work(&self, repo: &Repo, id: &str, identifier: &str) -> Work {
@@ -287,7 +342,7 @@ impl Git {
         Ok(Some(sha.to_owned()))
     }
 
-    pub(crate) async fn doctor(&self, r: &Repo) -> Result<()> {
+    async fn check_remote(&self, r: &Repo) -> Result<()> {
         canonical_dir(&self.root)?;
         ensure(
             !self.root.join(".git").exists(),
@@ -307,7 +362,7 @@ impl Git {
         Ok(s.trim().to_owned())
     }
 
-    pub(crate) async fn contains(&self, r: &Repo, sha: &str) -> Result<bool> {
+    pub(crate) async fn base_contains(&self, r: &Repo, sha: &str) -> Result<bool> {
         ensure(valid_sha(sha), "invalid merge commit")?;
         let tmp = tempfile::tempdir_in(&self.root).map_err(io_fault)?;
         self.git(tmp.path(), &["init", "--template="]).await?;

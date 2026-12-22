@@ -23,18 +23,19 @@ impl Git {
         sandbox: Sandbox,
         credential: String,
         token: String,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        Ok(Self {
             root,
             name,
             email,
             timeout,
+            forge: Arc::new(Github::new(token.clone())?),
             guest: Some(Guest {
                 sandbox,
                 credential,
                 token,
             }),
-        }
+        })
     }
 
     #[cfg(test)]
@@ -299,18 +300,23 @@ impl Git {
         })
     }
 
-    pub(crate) async fn accept_remote(&self, r: &Repo, w: &Work, head: &str) -> Result<()> {
+    pub(crate) async fn synchronize_candidate(&self, r: &Repo, w: &Work, pr: &Pr) -> Result<()> {
+        let current = self.candidate(r, w, false).await?;
+        ensure(
+            current.head == pr.head && current.base == pr.base,
+            "synchronize the worker branch with the recorded PR before requeue",
+        )?;
         #[cfg(test)]
         if !self.isolated() {
-            return self.accept_remote_fixture(r, w, head).await;
+            return self.accept_remote_fixture(r, w, &pr.head).await;
         }
         ensure(
-            self.remote(r, &w.branch).await?.as_deref() == Some(head),
+            self.remote(r, &w.branch).await?.as_deref() == Some(pr.head.as_str()),
             "unexpected remote candidate",
         )
     }
 
-    pub(crate) async fn push(
+    pub(crate) async fn publish_branch(
         &self,
         r: &Repo,
         w: &Work,

@@ -33,6 +33,7 @@ fn fixture() -> (TempDir, Git, Repo) {
         "Tester".into(),
         "test@example.com".into(),
         Duration::from_secs(5),
+        Arc::new(Github::new("test".into()).unwrap()),
     );
     let repo = Repo {
         key: "repo".into(),
@@ -50,7 +51,7 @@ fn fixture() -> (TempDir, Git, Repo) {
 #[tokio::test]
 async fn separate_issues_retain_edits_and_publish_exact_head() {
     let (_tmp, g, r) = fixture();
-    g.doctor(&r).await.unwrap();
+    g.check_remote(&r).await.unwrap();
     let remote = Path::new(&r.clone_url);
     let initial = git(remote, &["rev-parse", "main"]);
     let a = g.work(&r, "1", "../../test");
@@ -70,14 +71,14 @@ async fn separate_issues_retain_edits_and_publish_exact_head() {
     assert_eq!(c.merge_base, initial);
     assert!(c.diff.contains("+work"));
     for _ in 0..2 {
-        g.push(&r, &a, &c.head, None).await.unwrap();
+        g.publish_branch(&r, &a, &c.head, None).await.unwrap();
     }
     assert_eq!(git(remote, &["rev-parse", &a.branch]), c.head);
     assert_eq!(git(remote, &["rev-parse", "main"]), initial);
-    assert!(g.contains(&r, &initial).await.unwrap());
-    assert!(!g.contains(&r, &c.head).await.unwrap());
+    assert!(g.base_contains(&r, &initial).await.unwrap());
+    assert!(!g.base_contains(&r, &c.head).await.unwrap());
     git(remote, &["merge", "--ff-only", &a.branch]);
-    assert!(g.contains(&r, &c.head).await.unwrap());
+    assert!(g.base_contains(&r, &c.head).await.unwrap());
     g.cleanup(&r, &a, "test").await.unwrap();
     assert!(!a.path.exists());
 }
@@ -121,18 +122,18 @@ async fn reject_branch_and_head_changes_and_protected_push() {
     g.prepare(&r, &w).await.unwrap();
     fs::write(w.path.join("foo"), "1").unwrap();
     let c = g.candidate(&r, &w, true).await.unwrap();
-    assert!(g.push(&r, &w, &c.base, None).await.is_err());
+    assert!(g.publish_branch(&r, &w, &c.base, None).await.is_err());
     let mut forged = w.clone();
     forged.branch = "main".into();
-    assert!(g.push(&r, &forged, &c.head, None).await.is_err());
+    assert!(g.publish_branch(&r, &forged, &c.head, None).await.is_err());
     git(&w.path, &["switch", "-c", "wrong"]);
-    assert!(g.push(&r, &w, &c.head, None).await.is_err());
+    assert!(g.publish_branch(&r, &w, &c.head, None).await.is_err());
     assert!(g.prepare(&r, &w).await.is_err());
     assert_eq!(git(Path::new(&r.clone_url), &["rev-parse", "main"]), c.base);
     r.base_branch = w.branch.clone();
-    assert!(g.push(&r, &w, &c.head, None).await.is_err());
+    assert!(g.publish_branch(&r, &w, &c.head, None).await.is_err());
     r.base_branch = "missing".into();
-    assert!(g.doctor(&r).await.is_err());
+    assert!(g.check_remote(&r).await.is_err());
 }
 
 #[tokio::test]
@@ -171,12 +172,12 @@ async fn deleted_job_branch_is_not_recreated_by_rework() {
     g.prepare(&r, &w).await.unwrap();
     fs::write(w.path.join("work"), "first").unwrap();
     let c = g.candidate(&r, &w, true).await.unwrap();
-    g.push(&r, &w, &c.head, None).await.unwrap();
+    g.publish_branch(&r, &w, &c.head, None).await.unwrap();
     let remote = Path::new(&r.clone_url);
     git(remote, &["branch", "-D", &w.branch]);
     fs::write(w.path.join("work"), "second").unwrap();
     let next = g.candidate(&r, &w, true).await.unwrap();
-    assert!(g.push(&r, &w, &next.head, None).await.is_err());
+    assert!(g.publish_branch(&r, &w, &next.head, None).await.is_err());
     assert!(git(remote, &["branch", "--list", &w.branch]).is_empty());
 }
 
@@ -228,7 +229,8 @@ async fn real_worker_transfers_and_publishes_only_git_objects() {
         sandbox.clone(),
         String::new(),
         String::new(),
-    );
+    )
+    .unwrap();
     let worker = sandbox.clone();
     let worker_id = id.clone();
     let result = tokio::spawn(async move {
@@ -255,7 +257,7 @@ async fn real_worker_transfers_and_publishes_only_git_objects() {
         worker.start(&worker_id).await.unwrap();
         let resumed = controller.candidate(&repo, &work, false).await.unwrap();
         assert_eq!(resumed.head, candidate.head);
-        controller.push(&repo, &work, &candidate.head, None).await.unwrap();
+        controller.publish_branch(&repo, &work, &candidate.head, None).await.unwrap();
         assert_eq!(git(Path::new(&repo.clone_url), &["rev-parse", &work.branch]), candidate.head);
         assert!(!work.path.join("hooks/pre-commit").exists());
         assert!(!work.path.join("change").exists());
@@ -276,7 +278,8 @@ async fn trusted_publisher_uses_the_issue_branch_and_requires_the_recorded_remot
         crate::agent::sandbox::Sandbox::new(&temp.path().join("unused.sock")).unwrap(),
         String::new(),
         String::new(),
-    );
+    )
+    .unwrap();
     let work = controller.work(&repo, "issue", "TEST-1");
     let upstream = Path::new(&repo.clone_url);
     let original_base = git(upstream, &["rev-parse", "main"]);
@@ -291,14 +294,24 @@ async fn trusted_publisher_uses_the_issue_branch_and_requires_the_recorded_remot
 
     let mut target = repo.clone();
     target.base_branch = work.branch.clone();
-    assert!(controller.push(&target, &work, &head, None).await.is_err());
+    assert!(
+        controller
+            .publish_branch(&target, &work, &head, None)
+            .await
+            .is_err()
+    );
     assert!(git(upstream, &["branch", "--list", &work.branch]).is_empty());
 
     git(upstream, &["branch", &work.branch, &original_base]);
-    assert!(controller.push(&repo, &work, &head, None).await.is_err());
+    assert!(
+        controller
+            .publish_branch(&repo, &work, &head, None)
+            .await
+            .is_err()
+    );
     assert_eq!(git(upstream, &["rev-parse", &work.branch]), original_base);
     controller
-        .push(&repo, &work, &head, Some(&original_base))
+        .publish_branch(&repo, &work, &head, Some(&original_base))
         .await
         .unwrap();
     assert_eq!(git(upstream, &["rev-parse", &work.branch]), head);

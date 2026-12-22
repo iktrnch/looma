@@ -17,20 +17,6 @@ impl Engine {
         Ok(self.git.stop(&j.work).await?)
     }
 
-    async fn observe(&self, j: &Job, r: &Repo) -> Result<Option<Pr>> {
-        if j.pr.is_none() && !j.published_attempt {
-            return Ok(None);
-        }
-        let known = j.pr.as_ref().map(|p| p.number);
-        let current = self.forge.discover(r, &j.work.branch, known).await?;
-        if let Some(known) = known
-            && current.as_ref().is_none_or(|p| p.number != known)
-        {
-            return Err(block("recorded PR unavailable"));
-        }
-        Ok(current)
-    }
-
     pub(super) async fn flush(&self, j: &mut Job, r: &Repo) -> Result<()> {
         if j.pending.is_none() && j.desired.is_none() {
             return Ok(());
@@ -132,10 +118,11 @@ impl Engine {
         if j.phase == Blocked && !changed && (j.pending.is_some() || j.desired.is_some()) {
             return self.flush(j, r).await;
         }
-        let observed = if j.phase == Merged {
+        let observed = if j.phase == Merged || j.pr.is_none() && !j.published_attempt {
             None
         } else {
-            match self.observe(j, r).await {
+            let known = j.pr.as_ref().map(|pr| pr.number);
+            match self.git.observe_pull_request(r, &j.work, known).await {
                 Err(error) if matches!(j.phase, Blocked | Cancelled) && !changed => {
                     tracing::debug!(error = %error, "PR observation deferred");
                     None
@@ -457,16 +444,10 @@ impl Engine {
                 return Err(block("unexpected edit to the published branch"));
             }
             self.provision(j, r).await?;
-            let current = self.git.candidate(r, &j.work, false).await?;
-            if current.head != pr.head || current.base != pr.base {
-                return Err(block(
-                    "synchronize the worker branch with the recorded PR before requeue",
-                ));
-            }
-            self.git.accept_remote(r, &j.work, &current.head).await?;
-            j.published_head = Some(current.head.clone());
-            j.head = Some(current.head);
-            j.base = Some(current.base);
+            self.git.synchronize_candidate(r, &j.work, &pr).await?;
+            j.published_head = Some(pr.head.clone());
+            j.head = Some(pr.head);
+            j.base = Some(pr.base);
             j.approved_spec = None;
             j.phase = Reviewing;
             info!(issue = %j.issue.identifier, pr = pr.number, reason = "operator updated the PR branch", "Review cycle started");
@@ -661,14 +642,10 @@ impl Engine {
         j.published_attempt = true;
         self.store.save(j).await?;
         self.git
-            .push(r, &j.work, &candidate.head, j.published_head.as_deref())
+            .publish_branch(r, &j.work, &candidate.head, j.published_head.as_deref())
             .await?;
         self.live(j, r).await?;
-        let title: String = self
-            .clean(&format!("{} {}", j.issue.identifier, j.issue.title))
-            .chars()
-            .take(240)
-            .collect();
+        let title = self.clean(&format!("{} {}", j.issue.identifier, j.issue.title));
         let dev = j
             .dev
             .as_ref()
@@ -677,11 +654,11 @@ impl Engine {
             "{}\n\n{}\n\nVerification\n{}",
             j.issue.identifier, dev.summary, dev.tests
         ));
-        let pr = self.forge.publish(r, &j.work.branch, &title, &body).await?;
-        if j.pr.as_ref().is_some_and(|known| known.number != pr.number) || pr.head != candidate.head
-        {
-            return Err(block("PR does not match the approved candidate"));
-        }
+        let known = j.pr.as_ref().map(|pr| pr.number);
+        let pr = self
+            .git
+            .publish_pull_request(r, &j.work, &candidate.head, known, &title, &body)
+            .await?;
         info!(issue = %j.issue.identifier, pr = pr.number, "Pull request published");
         let body = format!("Published [PR #{}]({}).", pr.number, pr.url);
         j.published_head = Some(pr.head.clone());

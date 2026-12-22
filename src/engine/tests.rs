@@ -13,7 +13,7 @@ use crate::{
     },
     config::{Config, Repo},
     engine::tracker::{Blocker, Comment, Issue, Tracker},
-    git::github::{Checks, Forge, Pr},
+    git::{Checks, Forge, Git, Pr},
     linear::{ActivityContent, IssueNotification},
 };
 use async_trait::async_trait;
@@ -559,14 +559,22 @@ impl Fixture {
         }
     }
     async fn start(&self) -> Engine {
-        let store = Store::open(&self.cfg.service.database).await.unwrap();
-        Engine::new(
+        let service = &self.cfg.service;
+        let store = Store::open(&service.database).await.unwrap();
+        let git = Git::new(
+            service.workspace_root.clone(),
+            service.git_name.clone(),
+            service.git_email.clone(),
+            Duration::from_secs(service.command_timeout_seconds),
+            self.external.clone(),
+        );
+        Engine::with_git(
             self.cfg.clone(),
             store,
             self.external.clone(),
             self.external.clone(),
-            self.external.clone(),
             vec!["PRIVATE_KEY_FOR_TEST".into()],
+            git,
         )
         .await
         .unwrap()

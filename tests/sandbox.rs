@@ -253,7 +253,8 @@ async fn cleanup_checks_the_saved_worker_identity_before_deleting() {
         sandbox,
         String::new(),
         String::new(),
-    );
+    )
+    .unwrap();
     let work = Work {
         sandbox: Some("saved".into()),
         path: dir.path().join(stem),

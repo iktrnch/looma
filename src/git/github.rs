@@ -3,10 +3,7 @@
 use super::repository::job_branch_parts;
 use crate::{
     config::Repo,
-    engine::{
-        store::now,
-        types::{Fault, Result},
-    },
+    engine::types::{Fault, Result},
 };
 use async_trait::async_trait;
 use octocrab::{
@@ -38,13 +35,13 @@ pub struct Pr {
     pub checks: Checks,
 }
 #[async_trait]
-pub trait Forge: Send + Sync {
+pub(crate) trait Forge: Send + Sync {
     async fn doctor(&self, repo: &Repo) -> Result<()>;
     async fn discover(&self, repo: &Repo, branch: &str, number: Option<u64>) -> Result<Option<Pr>>;
     async fn publish(&self, repo: &Repo, branch: &str, title: &str, body: &str) -> Result<Pr>;
 }
 
-pub struct Github {
+pub(super) struct Github {
     client: Octocrab,
     deadline: Duration,
 }
@@ -104,7 +101,7 @@ fn validate_branch(repo: &Repo, branch: &str) -> Result<()> {
 }
 
 impl Github {
-    pub fn new(token: String) -> Result<Self> {
+    pub(super) fn new(token: String) -> Result<Self> {
         Self::at(token, "https://api.github.com")
     }
 
@@ -147,9 +144,10 @@ impl Github {
                             || number("x-ratelimit-remaining") == Some(0) =>
                     {
                         Fault::RateLimited(after.or_else(|| {
-                            source
-                                .rate_limit_reset
-                                .map(|t| t.saturating_sub(now() as u64))
+                            source.rate_limit_reset.map(|t| {
+                                let now = time::OffsetDateTime::now_utc().unix_timestamp().max(0);
+                                t.saturating_sub(now as u64)
+                            })
                         }))
                     }
                     408 | 409 | 422 | 500.. => Fault::Retry(format!("GitHub HTTP {status}"), after),
