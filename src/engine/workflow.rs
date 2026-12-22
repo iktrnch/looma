@@ -11,6 +11,7 @@ fn block(reason: impl Into<String>) -> anyhow::Error {
 impl Engine {
     pub(super) async fn park(&self, j: &Job) -> Result<()> {
         if let Some(id) = &j.work.sandbox {
+            info!(issue = %j.issue.identifier, sandbox = %id, "Parking sandbox");
             self.runner.close(id).await;
         }
         Ok(self.git.stop(&j.work).await?)
@@ -35,7 +36,10 @@ impl Engine {
             return Ok(());
         }
         self.store.save(j).await?;
-        self.live(j, r).await?;
+        // Cancellation can be reported even after Looma loses delegation.
+        if j.phase != Cancelled {
+            self.live(j, r).await?;
+        }
         if j.phase == ReadyForHuman
             && j.pending.is_some()
             && !j.pr.as_ref().is_some_and(|pr| j.approved(pr))
@@ -46,7 +50,9 @@ impl Engine {
             j.since = now();
             return self.store.save(j).await;
         }
-        if let Some(notice) = &j.pending {
+        if let Some(notice) = &j.pending
+            && j.phase != Cancelled
+        {
             let id = self
                 .tracker
                 .comment(&j.issue.id, &notice.marker, &self.clean(&notice.body))
@@ -56,7 +62,6 @@ impl Engine {
             {
                 question.comment_id = Some(id);
             }
-            j.pending = None;
         }
         if let Some(target) = j.desired.clone() {
             if target != j.issue.state {
@@ -66,6 +71,10 @@ impl Engine {
                 j.issue.state = target;
             }
             j.desired = None;
+        }
+        if j.pending.is_some() {
+            self.report_session(j).await?;
+            j.pending = None;
         }
         self.store.save(j).await
     }
@@ -77,8 +86,9 @@ impl Engine {
         s: &States,
         wake: Option<&Wake>,
     ) -> Result<()> {
+        let session_created = wake.is_some_and(|wake| wake.session_created);
         let stopped = self.signals.lock().unwrap().stopped.contains(&j.issue.id);
-        let issue = if wake.is_some() && !stopped {
+        let issue = if wake.is_some() && (!stopped || j.phase == Merged) {
             self.tracker.issue(&j.issue.id).await?
         } else {
             Some(j.issue.clone())
@@ -91,17 +101,32 @@ impl Engine {
         let changed = issue.state != j.issue.state && j.desired.as_ref() != Some(&issue.state);
         let material = spec(&j.issue) != spec(&issue);
         let delegated = !missing && self.scoped(&issue, r);
-        let inactive = stopped || !delegated || s.terminal.contains(&issue.state);
+        let inactive =
+            stopped || !delegated || !s.actionable(&issue.state) && issue.state != s.blocked;
         j.issue = issue;
         if inactive && !matches!(j.phase, Merged | Cancelled) {
             self.park(j).await?;
             j.phase = Cancelled;
             j.attempt = None;
-            j.pending = None;
             j.desired = None;
-            if stopped {
-                self.store.save(j).await?;
-                self.tracker.activity(&j.issue.id, STOPPED).await;
+            let reason = if stopped {
+                STOPPED
+            } else if !delegated {
+                "Work stopped because delegation was removed or the issue left the repository scope."
+            } else {
+                "Work stopped because the issue left Looma’s active workflow."
+            };
+            j.reason = Some(reason.into());
+            j.notice(reason.into());
+            info!(issue = %j.issue.identifier, reason, "Issue cancelled");
+        }
+        if j.phase == Cancelled {
+            if !inactive && wake.is_some() {
+                j.pending = None;
+            } else if j.pending.is_some() {
+                self.flush(j, r).await?;
+            } else if inactive && session_created {
+                self.report_session(j).await?;
             }
         }
         if j.phase == Blocked && !changed && (j.pending.is_some() || j.desired.is_some()) {
@@ -128,6 +153,7 @@ impl Engine {
                 if j.phase != ReadyForHuman || material {
                     j.reason = Some("merged before automated gates were confirmed".into());
                 }
+                info!(issue = %j.issue.identifier, pr = j.pr.as_ref().map(|pr| pr.number), "Pull request merged");
                 j.phase = Merged;
                 j.merged_at = Some(now());
                 j.pending = None;
@@ -149,10 +175,14 @@ impl Engine {
                     self.runner.close(id).await;
                 }
                 self.git.cleanup(r, &j.work, &self.deployment).await?;
+                info!(issue = %j.issue.identifier, sandbox = ?j.work.sandbox, "Merged issue workspace removed");
                 j.cleaned = true;
             } else if delegated && j.issue.state != s.terminal[1] {
                 j.desired = Some(s.terminal[0].clone());
                 self.flush(j, r).await?;
+            }
+            if session_created {
+                self.report_session(j).await?;
             }
             return Ok(());
         }
@@ -163,9 +193,13 @@ impl Engine {
             if j.phase != Blocked {
                 self.park(j).await?;
                 j.phase = Blocked;
+                j.reason = None;
                 j.attempt = None;
                 j.pending = None;
                 j.desired = None;
+                self.report_session(j).await?;
+            } else if session_created {
+                self.report_session(j).await?;
             }
             return Ok(());
         }
@@ -196,11 +230,12 @@ impl Engine {
             j.desired = Some(s.dev.clone());
             self.store.save(j).await?;
         }
-        if ![&s.todo, &s.dev, &s.review].contains(&&j.issue.state)
-            || !self.eligible(&j.issue, r).await?
-        {
+        if !self.eligible(&j.issue, r).await? {
+            info!(issue = %j.issue.identifier, "Issue waiting for dependencies");
             self.park(j).await?;
             j.attempt = None;
+            self.progress_action(&j.issue.id, "Waiting for dependencies", &j.issue.identifier)
+                .await;
             return Ok(());
         }
         if j.phase == Blocked {
@@ -208,9 +243,6 @@ impl Engine {
         }
 
         let first_comments = if j.phase == Claimed {
-            if j.issue.state != s.todo {
-                return Err(Fault::Changed.into());
-            }
             let comments = self.conversation(&j.issue.id).await?;
             j.phase = Developing;
             j.desired = Some(s.dev.clone());
@@ -236,13 +268,20 @@ impl Engine {
             j.findings.clear();
             j.desired = Some(s.dev.clone());
         }
+        let late_session = session_created && j.pending.is_none();
         self.flush(j, r).await?;
         match j.phase {
-            WaitingForHuman => self.resume_reply(j, r, s, wake).await,
+            WaitingForHuman => {
+                self.resume_reply(j, r, s, wake).await?;
+                if late_session && j.phase == WaitingForHuman {
+                    self.report_session(j).await?;
+                }
+                Ok(())
+            }
             Developing => self.develop(j, r, first_comments).await,
             Reviewing => self.review(j, r, s).await,
             Publishing => self.publish(j, r, s).await,
-            AwaitingCI | ReadyForHuman => self.gate(j, r, s).await,
+            AwaitingCI | ReadyForHuman => self.gate(j, r, s, late_session).await,
             _ => Ok(()),
         }
     }
@@ -267,9 +306,16 @@ impl Engine {
             self.store.save(j).await?;
         }
         let new = j.work.sandbox.is_none();
+        if new {
+            self.progress_action(&j.issue.id, "Launching sandbox", &j.issue.identifier)
+                .await;
+        }
         self.git.provision(r, &mut j.work, &self.deployment).await?;
         if new {
             self.store.save(j).await?;
+            info!(issue = %j.issue.identifier, sandbox = ?j.work.sandbox, "Sandbox ready");
+            self.report_thought(&j.issue.id, "Sandbox ready.", true)
+                .await;
         }
         Ok(())
     }
@@ -304,16 +350,8 @@ impl Engine {
         });
         j.attempt = None;
         j.phase = WaitingForHuman;
-        self.flush(j, r).await?;
-        self.tracker
-            .activity(
-                &j.issue.id,
-                ActivityContent::Thought {
-                    body: "Waiting for a reply to the clarification comment on this issue.",
-                },
-            )
-            .await;
-        Ok(())
+        info!(issue = %j.issue.identifier, ?role, "Awaiting clarification on the issue");
+        self.flush(j, r).await
     }
 
     async fn resume_reply(
@@ -344,6 +382,7 @@ impl Engine {
                 Role::Reviewer => (Reviewing, None),
             };
             let role = question.role;
+            let reply_id = answer.id.clone();
             let thread = question.session.clone();
             j.answers.push(job::Answer {
                 question: question.question.clone(),
@@ -356,6 +395,16 @@ impl Engine {
             *j.thread(role) = Some(thread);
             j.phase = phase;
             j.desired = desired;
+            self.store.save(j).await?;
+            info!(issue = %j.issue.identifier, ?role, comment_id = %reply_id, "Clarification accepted");
+            if let Err(error) = self.tracker.acknowledge_comment(&reply_id).await {
+                warn!(issue = %j.issue.identifier, comment_id = %reply_id, error = %self.clean(&error.to_string()), "Could not acknowledge clarification");
+            }
+            let body = match role {
+                Role::Developer => "Clarification received. Resuming development.",
+                Role::Reviewer => "Clarification received. Resuming review.",
+            };
+            self.report_thought(&j.issue.id, body, false).await;
             self.flush(j, r).await?;
         }
         Ok(())
@@ -391,6 +440,9 @@ impl Engine {
             return Ok(());
         }
         self.provision(j, r).await?;
+        info!(issue = %j.issue.identifier, sandbox = ?j.work.sandbox, "Preparing repository");
+        self.progress_action(&j.issue.id, "Preparing repository", &r.key)
+            .await;
         self.git.prepare(r, &j.work).await?;
         let run = self.execute(j, r, None, comments).await?;
         let mut dev = types::development(&run.output)?;
@@ -488,6 +540,7 @@ impl Engine {
         }
         j.findings = review.findings;
         let verdict = review.verdict;
+        info!(issue = %j.issue.identifier, round = j.round, ?verdict, "Independent review finished");
         j.notice(format!(
             "**Independent review {} · {verdict:?}**\n\nCandidate `{}`\n\n{details}",
             j.round, candidate.head
@@ -519,12 +572,24 @@ impl Engine {
             }
             Verdict::NeedsInput => unreachable!(),
         }
-        self.flush(j, r).await?;
         if j.phase == Blocked {
-            self.tracker.activity(&j.issue.id, ActivityContent::Error {
-                body: "Independent review blocked the change. See the issue comment for details.",
-            }).await;
             self.park(j).await?;
+            return self.flush(j, r).await;
+        }
+        self.flush(j, r).await?;
+        let outcome = if verdict == Verdict::Approved {
+            "accepted the changes"
+        } else {
+            "requested changes"
+        };
+        let body = format!(
+            "Independent review round {} {outcome}. See the issue for details.",
+            j.round
+        );
+        self.report_thought(&j.issue.id, &body, false).await;
+        if j.phase == AwaitingCI {
+            self.progress_action(&j.issue.id, "Checking CI", &j.issue.identifier)
+                .await;
         }
         Ok(())
     }
@@ -543,7 +608,6 @@ impl Engine {
         if j.approved_spec.as_deref() != Some(&spec(&j.issue)) {
             return Err(block("approval does not match the current issue"));
         }
-        self.live(j, r).await?;
         if let Some(pr) = &j.pr
             && (pr.closed
                 || pr.merged
@@ -551,6 +615,10 @@ impl Engine {
         {
             return Err(block("recorded PR changed before publication"));
         }
+        info!(issue = %j.issue.identifier, sandbox = ?j.work.sandbox, "Publishing pull request");
+        self.progress_action(&j.issue.id, "Publishing pull request", &j.issue.identifier)
+            .await;
+        self.live(j, r).await?;
         j.published_attempt = true;
         self.store.save(j).await?;
         self.git
@@ -575,16 +643,21 @@ impl Engine {
         {
             return Err(block("PR does not match the approved candidate"));
         }
+        info!(issue = %j.issue.identifier, pr = pr.number, "Pull request published");
+        let body = format!("Published [PR #{}]({}).", pr.number, pr.url);
         j.published_head = Some(pr.head.clone());
         j.pr = Some(pr);
         j.phase = AwaitingCI;
         j.since = now();
         j.desired = Some(s.review.clone());
         self.flush(j, r).await?;
+        self.report_thought(&j.issue.id, &body, false).await;
+        self.progress_action(&j.issue.id, "Checking CI", &j.issue.identifier)
+            .await;
         Ok(())
     }
 
-    async fn gate(&self, j: &mut Job, r: &Repo, s: &States) -> Result<()> {
+    async fn gate(&self, j: &mut Job, r: &Repo, s: &States, late_session: bool) -> Result<()> {
         let pr = j.pr.clone().ok_or_else(|| block("PR unavailable"))?;
         if Some(&pr.head) != j.head.as_ref() {
             return Err(block("PR head changed outside Looma"));
@@ -605,6 +678,9 @@ impl Engine {
                 return Err(block("CI rework limit reached"));
             }
             j.ci_rounds += 1;
+            info!(issue = %j.issue.identifier, pr = pr.number, round = j.ci_rounds, "CI failed; requesting rework");
+            let body = format!("CI failed on PR #{}. Starting rework.", pr.number);
+            self.report_thought(&j.issue.id, &body, false).await;
             j.rework();
             j.notice(format!(
                 "**CI failure**\n\n{} failed on `{}`. [Check details]({}/checks).",
@@ -623,23 +699,60 @@ impl Engine {
             } else if now() - j.since >= self.cfg.workflow.ci_timeout_seconds as i64 {
                 return Err(block("required checks or mergeability unavailable"));
             }
+            if late_session {
+                self.progress_action(&j.issue.id, "Checking CI", &j.issue.identifier)
+                    .await;
+            }
             return Ok(());
         }
         if !j.approved(&pr) {
             return Err(block("current PR lacks matching independent approval"));
         }
         let ready_key = (pr.head.clone(), pr.base.clone());
-        let newly_ready = j.last_ready.as_ref() != Some(&ready_key);
-        if newly_ready {
+        j.phase = ReadyForHuman;
+        if j.last_ready.as_ref() != Some(&ready_key) {
             j.notice(format!("**PR ready for human review**\n\n{}\n\nReviewed `{}` against `{}`. Required checks passed: {}.", pr.url, pr.head, pr.base, r.required_checks.join(", ")));
             j.last_ready = Some(ready_key);
+            self.flush(j, r).await?;
+            info!(issue = %j.issue.identifier, pr = pr.number, "Pull request ready for human review");
+        } else if late_session {
+            self.report_session(j).await?;
         }
-        j.phase = ReadyForHuman;
-        self.flush(j, r).await?;
-        if newly_ready {
-            self.tracker.activity(&j.issue.id, ActivityContent::Response {
-                body: "Implementation, independent review and CI passed. The pull request is linked on the issue.",
-            }).await;
+        Ok(())
+    }
+
+    pub(super) async fn report_session(&self, j: &Job) -> Result<()> {
+        let body;
+        let content = match j.phase {
+            ReadyForHuman => {
+                let pr = j.pr.as_ref().ok_or_else(|| block("PR unavailable"))?;
+                body = format!(
+                    "Implementation, independent review and CI passed. [PR #{}]({}) is ready for human review.",
+                    pr.number, pr.url
+                );
+                ActivityContent::Response { body: &body }
+            }
+            Merged => ActivityContent::Response {
+                body: "The pull request was merged.",
+            },
+            Cancelled => ActivityContent::Response {
+                body: j.reason.as_deref().unwrap_or(STOPPED),
+            },
+            Blocked => ActivityContent::Error {
+                body: j
+                    .reason
+                    .as_deref()
+                    .unwrap_or("The issue is blocked. Requeue it to resume work."),
+            },
+            WaitingForHuman => ActivityContent::Elicitation {
+                body: "Please reply to the clarification comment on the issue.",
+            },
+            _ => return Ok(()),
+        };
+        if self.tracker.activity(&j.issue.id, content, false).await == Some(false) {
+            return Err(
+                Fault::Retry("Linear did not accept the session activity".into(), None).into(),
+            );
         }
         Ok(())
     }

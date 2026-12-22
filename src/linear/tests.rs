@@ -513,6 +513,22 @@ async fn reads_threaded_comments_and_publishes_replies() {
 }
 
 #[tokio::test]
+async fn acknowledges_the_accepted_comment_with_a_thumbs_up() {
+    let server = MockServer::start().await;
+    Mock::given(body_string_contains("mutation React"))
+        .and(body_partial_json(
+            json!({"variables":{"input":{"commentId":"reply","emoji":"👍"}}}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data":{"result":{"success":true,"node":{"id":"reaction"}}}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    client(&server).acknowledge_comment("reply").await.unwrap();
+}
+
+#[tokio::test]
 async fn publishes_the_supported_agent_activity_types() {
     let server = MockServer::start().await;
     let api = client(&server);
@@ -530,6 +546,13 @@ async fn publishes_the_supported_agent_activity_types() {
             },
             false,
             json!({"content":{"type":"action","action":"Inspect","parameter":"file","result":"Found"}}),
+        ),
+        (
+            ActivityContent::Elicitation {
+                body: "Please reply on the issue",
+            },
+            false,
+            json!({"content":{"type":"elicitation","body":"Please reply on the issue"}}),
         ),
         (
             ActivityContent::Response { body: "Done" },
@@ -767,11 +790,21 @@ async fn webhook_route_forwards_only_workflow_notifications_and_keeps_session_pr
 {
     use std::sync::Arc;
     let server = MockServer::start().await;
-    for (body, status) in [
-        ("listening for issue updates", 200),
-        ("brief outage", 503),
-        ("working again", 200),
-    ] {
+    let acknowledgements = std::sync::atomic::AtomicUsize::new(0);
+    Mock::given(body_string_contains("Looma received the request"))
+        .respond_with(move |_: &wiremock::Request| {
+            if acknowledgements.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                ResponseTemplate::new(503)
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "data":{"result":{"success":true,"node":{"id":"activity"}}}
+                }))
+            }
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+    for (body, status) in [("brief outage", 503), ("working again", 200)] {
         Mock::given(body_string_contains("mutation CreateActivity"))
             .and(body_string_contains(body))
             .respond_with(ResponseTemplate::new(status).set_body_json(json!({
@@ -836,25 +869,33 @@ async fn webhook_route_forwards_only_workflow_notifications_and_keeps_session_pr
         matches!(received.try_recv().unwrap(), IssueNotification::CommentChanged { author_id, .. } if author_id == "human")
     );
 
-    send(current_webhook("AgentSessionEvent", "created"), true, 200).await;
+    send(current_webhook("AgentSessionEvent", "created"), true, 503).await;
     assert!(received.try_recv().is_err());
-    assert!(
-        !api.issue_activity(
+    assert!(api.sessions.lock().await.is_empty());
+    send(current_webhook("AgentSessionEvent", "created"), true, 200).await;
+    assert!(matches!(received.try_recv().unwrap(),
+        IssueNotification::SessionCreated { issue_id } if issue_id == "issue"));
+    assert_eq!(
+        api.issue_activity(
             "issue",
             ActivityContent::Thought {
                 body: "brief outage"
-            }
+            },
+            true,
         )
-        .await
+        .await,
+        Some(false)
     );
-    assert!(
+    assert_eq!(
         api.issue_activity(
             "issue",
             ActivityContent::Thought {
                 body: "working again"
-            }
+            },
+            true,
         )
-        .await
+        .await,
+        Some(true)
     );
     let mut stale_stop = current_webhook("AgentSessionEvent", "prompted");
     stale_stop["agentSession"]["id"] = json!("older-session");

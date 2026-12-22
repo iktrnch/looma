@@ -192,25 +192,48 @@ impl LinearClient {
         }";
         self.mutate(QUERY, MutationVariables { input }).await
     }
-    /// Publish a best-effort activity for the current session on an issue.
-    pub async fn issue_activity(&self, issue: &str, content: ActivityContent<'_>) -> bool {
-        let session = self.sessions.lock().unwrap().get(issue).cloned();
-        match session {
-            Some(session) => self.post_activity(&session, content).await,
-            None => false,
-        }
+    pub async fn acknowledge_comment(&self, comment: &str) -> Result<()> {
+        const QUERY: &str = "mutation React($input:ReactionCreateInput!) {
+          result: reactionCreate(input:$input) { success node: reaction { id } }
+        }";
+        let request = self.mutate::<EntityId>(
+            QUERY,
+            serde_json::json!({"input":{"commentId":comment,"emoji":"👍"}}),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(3), request)
+            .await
+            .map_err(|_| LinearError::Retry("comment reaction timed out".into(), None))??;
+        Ok(())
     }
 
-    pub(super) async fn post_activity(&self, session: &str, content: ActivityContent<'_>) -> bool {
+    /// None means there is no known session. Some reports whether Linear accepted the activity.
+    pub async fn issue_activity(
+        &self,
+        issue: &str,
+        content: ActivityContent<'_>,
+        ephemeral: bool,
+    ) -> Option<bool> {
+        let session = self.sessions.lock().await.get(issue).cloned()?;
+        Some(self.post_activity(&session, content, ephemeral).await)
+    }
+
+    pub(super) async fn post_activity(
+        &self,
+        session: &str,
+        content: ActivityContent<'_>,
+        ephemeral: bool,
+    ) -> bool {
         let request = self.create_agent_activity(ActivityCreate {
             agent_session_id: session,
             content,
-            ephemeral: false,
+            ephemeral,
         });
         match tokio::time::timeout(std::time::Duration::from_secs(3), request).await {
             Ok(Ok(_)) => return true,
-            Ok(Err(error)) => tracing::warn!(%error, "Could not publish Linear session activity"),
-            Err(_) => tracing::warn!("Linear session activity timed out"),
+            Ok(Err(error)) => {
+                tracing::warn!(session, %error, "Could not publish Linear session activity")
+            }
+            Err(_) => tracing::warn!(session, "Linear session activity timed out"),
         }
         false
     }

@@ -39,10 +39,10 @@ async fn receive(
     let Ok(event) = state.linear.verify_webhook(signature, delivery, &body) else {
         return StatusCode::NOT_FOUND;
     };
-    if let Some(event) = state.linear.notification(event)
-        && state.events.try_send(event).is_err()
+    if let Ok(event) = state.linear.notification(event).await
+        && event.is_none_or(|event| state.events.try_send(event).is_ok())
     {
-        return StatusCode::SERVICE_UNAVAILABLE;
+        return StatusCode::OK;
     }
-    StatusCode::OK
+    StatusCode::SERVICE_UNAVAILABLE
 }

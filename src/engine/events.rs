@@ -12,26 +12,23 @@ pub(super) struct Signals {
 pub(super) struct Wake {
     pub task: Dispatch,
     order: (u32, bool, String, String),
+    pub session_created: bool,
     pub comments: HashSet<(Option<String>, String)>,
 }
 
 impl Signals {
-    fn wake(&mut self, issue: &Issue, repo: &str, known: bool) -> &mut Wake {
-        let wake = self
-            .pending
-            .entry(issue.id.clone())
-            .or_insert_with(|| Wake {
+    fn wake(&mut self, issue: &Issue, known: bool) -> &mut Wake {
+        self.pending.entry(issue.id.clone()).or_insert_with(|| {
+            info!(issue = %issue.identifier, issue_id = %issue.id, "Issue queued for delivery");
+            Wake {
                 task: Dispatch {
                     issue: issue.id.clone(),
-                    repository: repo.into(),
                 },
                 order: order(issue, known),
+                session_created: false,
                 comments: HashSet::new(),
-            });
-        if wake.task.repository != repo {
-            wake.task.repository = repo.into();
-        }
-        wake
+            }
+        })
     }
 
     fn interrupt(&self, issue: &str) {
@@ -43,15 +40,15 @@ impl Signals {
     pub fn restore(&mut self, wake: Wake) {
         if let Some(pending) = self.pending.get_mut(&wake.task.issue) {
             pending.comments.extend(wake.comments);
+            pending.session_created |= wake.session_created;
         } else {
             self.pending.insert(wake.task.issue.clone(), wake);
         }
     }
 }
 
-pub(super) const STOPPED: ActivityContent<'static> = ActivityContent::Response {
-    body: "Stopped. Move the delegated issue to Todo to start again.",
-};
+pub(super) const STOPPED: &str =
+    "Stopped. Move the delegated issue to the configured queue state to start again.";
 
 impl Engine {
     pub fn event_sender(&self) -> mpsc::Sender<IssueNotification> {
@@ -67,48 +64,71 @@ impl Engine {
                 human_routing_change,
             } => {
                 let job = self.store.checkpoint(&issue.id).await?;
-                let repo = self.cfg.repositories.iter().find(|repo| {
-                    issue.team_id == repo.linear_team_id
-                        && (repo.linear_project_id.is_empty()
-                            || issue.project_id.as_ref() == Some(&repo.linear_project_id))
+                let removed = removed || issue.archived_at.is_some();
+                let repo = self.cfg.repositories.iter().find(|r| {
+                    !removed
+                        && issue.delegate_id.as_deref() == Some(self.tracker.actor_id())
+                        && issue.team_id == r.linear_team_id
+                        && (r.linear_project_id.is_empty()
+                            || issue.project_id.as_ref() == Some(&r.linear_project_id))
                 });
-                let delegated =
-                    !removed && issue.delegate_id.as_deref() == Some(self.tracker.actor_id());
-                let todo_repo = repo
-                    .filter(|r| delegated && issue.state_id == self.states[&r.linear_team_id].todo);
-                {
+                let active =
+                    repo.filter(|r| self.states[&r.linear_team_id].actionable(&issue.state_id));
+                let queued = {
                     let mut signals = self.signals.lock().unwrap();
-                    if !delegated
-                        || repo.is_none_or(|r| {
-                            let states = &self.states[&r.linear_team_id];
-                            ![&states.todo, &states.dev, &states.review].contains(&&issue.state_id)
-                                || job.as_ref().is_some_and(|job| job.repository != r.key)
-                        })
-                    {
+                    if active.is_none_or(|r| job.as_ref().is_some_and(|j| j.repository != r.key)) {
                         signals.interrupt(&issue.id);
                     }
-                    if todo_repo.is_some() && human_routing_change {
+                    if human_routing_change
+                        && active
+                            .is_some_and(|r| self.states[&r.linear_team_id].todo == issue.state_id)
+                    {
                         signals.stopped.remove(&issue.id);
                     }
-                    if let Some(ref job) = job {
+                    if let Some(job) = job {
                         if !job.cleaned {
-                            signals.wake(&job.issue, &job.repository, true);
+                            signals.wake(&job.issue, true);
                         }
-                    } else if let Some(repo) = todo_repo
-                        && !signals.stopped.contains(&issue.id)
+                        false
+                    } else if (active.is_some() && !signals.stopped.contains(&issue.id)
+                        || signals.active.contains_key(&issue.id))
+                        && !signals.pending.contains_key(&issue.id)
                     {
-                        let candidate = Issue {
-                            id: issue.id.clone(),
-                            priority: issue.priority as u32,
-                            created: issue.created_at,
-                            ..Default::default()
-                        };
-                        signals.wake(&candidate, &repo.key, false);
+                        signals.wake(
+                            &Issue {
+                                id: issue.id.clone(),
+                                identifier: issue.identifier,
+                                priority: issue.priority as u32,
+                                created: issue.created_at,
+                                ..Default::default()
+                            },
+                            false,
+                        );
+                        active.is_some() && !signals.active.contains_key(&issue.id)
+                    } else {
+                        false
                     }
+                };
+                if queued {
+                    self.report_thought(&issue.id, "Issue accepted and queued.", false)
+                        .await;
                 }
                 if removed || state_changed {
                     self.wake_dependents(&issue.id).await?;
                 }
+            }
+            IssueNotification::SessionCreated { issue_id } => {
+                let job = self.store.checkpoint(&issue_id).await?;
+                let fallback = Issue {
+                    id: issue_id,
+                    ..Default::default()
+                };
+                let issue = job.as_ref().map_or(&fallback, |j| &j.issue);
+                self.signals
+                    .lock()
+                    .unwrap()
+                    .wake(issue, job.is_some())
+                    .session_created = true;
             }
             IssueNotification::CommentChanged {
                 issue_id,
@@ -122,7 +142,7 @@ impl Engine {
                     let mut signals = self.signals.lock().unwrap();
                     if !signals.stopped.contains(&issue_id) {
                         signals
-                            .wake(&job.issue, &job.repository, true)
+                            .wake(&job.issue, true)
                             .comments
                             .insert((parent_id, author_id));
                     }
@@ -139,15 +159,21 @@ impl Engine {
                     if let Some(job) =
                         job.filter(|j| !j.cleaned && !matches!(j.phase, Merged | Cancelled))
                     {
-                        signals.wake(&job.issue, &job.repository, true);
+                        signals.wake(&job.issue, true);
                         false
                     } else {
                         true
                     }
                 };
+                info!(%issue_id, "Stop requested in Linear");
                 if acknowledge {
-                    let tracker = self.tracker.clone();
-                    tokio::spawn(async move { tracker.activity(&issue_id, STOPPED).await });
+                    self.tracker
+                        .activity(
+                            &issue_id,
+                            ActivityContent::Response { body: STOPPED },
+                            false,
+                        )
+                        .await;
                 }
             }
         }
@@ -161,7 +187,7 @@ impl Engine {
             .iter()
             .filter(|j| !j.cleaned && j.issue.blockers.iter().any(|b| b.id == issue))
         {
-            signals.wake(&job.issue, &job.repository, true);
+            signals.wake(&job.issue, true);
         }
         Ok(())
     }
@@ -215,7 +241,6 @@ impl Engine {
                             order(&job.issue, true),
                             Dispatch {
                                 issue: job.issue.id,
-                                repository: job.repository,
                             },
                         )
                     });

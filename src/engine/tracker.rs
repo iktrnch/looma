@@ -39,7 +39,13 @@ pub trait Tracker: Send + Sync {
     async fn reply(&self, issue: &str, parent: &str, author: &str) -> Result<Option<Comment>>;
     async fn comments(&self, issue: &str) -> Result<Vec<Comment>>;
     async fn states(&self, team: &str) -> Result<Vec<(String, String)>>; // (name,id)
-    async fn activity(&self, issue: &str, content: linear::ActivityContent<'_>) -> bool;
+    async fn activity(
+        &self,
+        issue: &str,
+        content: linear::ActivityContent<'_>,
+        ephemeral: bool,
+    ) -> Option<bool>;
+    async fn acknowledge_comment(&self, comment: &str) -> Result<()>;
     async fn issue(&self, id: &str) -> Result<Option<Issue>>;
     async fn comment(&self, id: &str, marker: &str, body: &str) -> Result<String>; // dedupe own, marker included in body
     async fn transition(&self, id: &str, expected: &str, target: &str) -> Result<()>;
@@ -106,8 +112,17 @@ impl Tracker for LinearClient {
             .collect())
     }
 
-    async fn activity(&self, issue: &str, content: linear::ActivityContent<'_>) -> bool {
-        self.issue_activity(issue, content).await
+    async fn activity(
+        &self,
+        issue: &str,
+        content: linear::ActivityContent<'_>,
+        ephemeral: bool,
+    ) -> Option<bool> {
+        self.issue_activity(issue, content, ephemeral).await
+    }
+
+    async fn acknowledge_comment(&self, comment: &str) -> Result<()> {
+        Ok(LinearClient::acknowledge_comment(self, comment).await?)
     }
 
     async fn issue(&self, id: &str) -> Result<Option<Issue>> {

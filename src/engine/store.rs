@@ -18,7 +18,6 @@ const QUEUE: &str = "looma-issues-v3";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Dispatch {
     pub issue: String,
-    pub repository: String,
 }
 
 pub fn now() -> i64 {

@@ -2,7 +2,14 @@ use super::{tracker::Comment, *};
 
 impl Engine {
     pub(super) async fn live(&self, j: &Job, r: &Repo) -> Result<Issue> {
-        if j.phase != Merged && self.signals.lock().unwrap().stopped.contains(&j.issue.id) {
+        if j.phase != Merged && {
+            let signals = self.signals.lock().unwrap();
+            signals.stopped.contains(&j.issue.id)
+                || signals
+                    .active
+                    .get(&j.issue.id)
+                    .is_some_and(CancellationToken::is_cancelled)
+        } {
             return Err(Fault::Cancelled.into());
         }
         let issue = self
@@ -111,19 +118,21 @@ impl Engine {
             events,
         };
 
-        let body = match role {
-            Role::Developer => "Development turn started.",
-            Role::Reviewer => "Independent review started.",
+        let round = j.round + 1;
+        let review_round = format!("Round {round}");
+        let (action, parameter) = match role {
+            Role::Developer => ("Implementing changes", j.issue.identifier.as_str()),
+            Role::Reviewer => ("Running independent review", review_round.as_str()),
         };
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(Fault::Cancelled.into()),
-            _ = self.tracker.activity(&j.issue.id, ActivityContent::Thought { body }) => {}
+            _ = self.progress_action(&j.issue.id, action, parameter) => {}
         }
         j.app_server = true;
         j.attempt = Some((role, id));
         self.store.save(j).await?;
-        tracing::info!(issue = %j.issue.identifier, ?role, round = j.round + 1, "Codex turn started");
+        info!(issue = %j.issue.identifier, sandbox = %request.sandbox_id, ?role, round, "Codex turn started");
         let run = self.runner.execute(request);
         tokio::pin!(run);
         let mut listening = true;
@@ -167,6 +176,7 @@ impl Engine {
         let paused = self.codex_paused().await?;
         match result {
             Ok(run) => {
+                info!(issue = %j.issue.identifier, sandbox = ?j.work.sandbox, ?role, round, "Codex turn finished");
                 self.live(j, r).await?;
                 Ok(run)
             }
@@ -194,14 +204,30 @@ impl Engine {
         }
     }
 
+    pub(super) async fn report_thought(&self, issue: &str, body: &str, ephemeral: bool) -> bool {
+        self.tracker
+            .activity(issue, ActivityContent::Thought { body }, ephemeral)
+            .await
+            == Some(true)
+    }
+
+    pub(super) async fn progress_action(&self, issue: &str, action: &str, parameter: &str) {
+        self.tracker
+            .activity(
+                issue,
+                ActivityContent::Action {
+                    action,
+                    parameter,
+                    result: None,
+                },
+                true,
+            )
+            .await;
+    }
+
     async fn report_edit(&self, issue: &str, cancel: &CancellationToken) {
-        let action = ActivityContent::Action {
-            action: "Edited files",
-            parameter: "Codex applied a workspace change.",
-            result: None,
-        };
         tokio::select! {
-            _ = self.tracker.activity(issue, action) => {},
+            _ = self.progress_action(issue, "Editing files", "Codex applied a workspace change.") => {},
             _ = cancel.cancelled() => {},
         }
     }
@@ -214,15 +240,11 @@ impl Engine {
                 call.params.tool == "report_progress"
                     && call.params.namespace.is_none()
                     && !message.is_empty()
-                    && message.len() <= 2000
+                    && message.len() <= 500
             });
         let (success, text) = if let Some(message) = message {
             let body = self.clean(message);
-            if self
-                .tracker
-                .activity(issue, ActivityContent::Thought { body: &body })
-                .await
-            {
+            if self.report_thought(issue, &body, true).await {
                 (true, "Progress posted to the Linear session.")
             } else {
                 (false, "Session progress is unavailable. Continue the task.")

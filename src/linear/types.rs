@@ -138,6 +138,9 @@ pub enum ActivityContent<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<&'a str>,
     },
+    Elicitation {
+        body: &'a str,
+    },
     Response {
         body: &'a str,
     },

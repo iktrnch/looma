@@ -1,8 +1,7 @@
-use super::{ActivityContent, BotActor, LinearClient};
+use super::{ActivityContent, BotActor, LinearClient, LinearError};
 use hmac::{Hmac, KeyInit, Mac};
 use serde::Deserialize;
 use sha2::Sha256;
-use std::sync::Arc;
 use time::OffsetDateTime;
 
 #[derive(Debug, thiserror::Error)]
@@ -41,6 +40,9 @@ pub enum IssueNotification {
         issue_id: String,
         author_id: String,
         parent_id: Option<String>,
+    },
+    SessionCreated {
+        issue_id: String,
     },
     StopRequested {
         issue_id: String,
@@ -307,10 +309,10 @@ impl LinearClient {
 }
 
 impl LinearClient {
-    pub(super) fn notification(
-        self: &Arc<Self>,
+    pub(super) async fn notification(
+        &self,
         verified: VerifiedLinearEvent,
-    ) -> Option<IssueNotification> {
+    ) -> super::Result<Option<IssueNotification>> {
         use IssueNotification::*;
         let app = self.identity().user_id.as_str();
         let ours = verified
@@ -319,7 +321,7 @@ impl LinearClient {
             .and_then(|actor| actor.id)
             .as_deref()
             == Some(app);
-        match verified.event {
+        Ok(match verified.event {
             LinearEvent::Issue(event) if event.action != EntityAction::Unknown => {
                 let state_changed = event
                     .updated_from
@@ -346,9 +348,12 @@ impl LinearClient {
                         .is_some_and(|old| old.body.is_some() || old.edited_at.is_some()),
                     _ => false,
                 };
-                let author_id = event.data.user_id?;
+                let (Some(author_id), Some(issue_id)) = (event.data.user_id, event.data.issue_id)
+                else {
+                    return Ok(None);
+                };
                 (changed && author_id != app).then_some(CommentChanged {
-                    issue_id: event.data.issue_id?,
+                    issue_id,
                     author_id,
                     parent_id: event.data.parent_id,
                 })
@@ -360,32 +365,47 @@ impl LinearClient {
                     agent_activity,
                     ..
                 } = *event;
-                let issue_id = agent_session.issue_id?;
+                let Some(issue_id) = agent_session
+                    .issue_id
+                    .or_else(|| agent_session.issue.map(|issue| issue.id))
+                else {
+                    return Ok(None);
+                };
                 let session_id = agent_session.id;
-                let mut sessions = self.sessions.lock().unwrap();
                 match action {
                     SessionAction::Created => {
+                        let mut sessions = self.sessions.try_lock().map_err(|_| {
+                            LinearError::Retry("Linear session acknowledgement busy".into(), None)
+                        })?;
                         if sessions.get(&issue_id) != Some(&session_id) {
-                            sessions.insert(issue_id, session_id.clone());
-                            let client = self.clone();
-                            tokio::spawn(async move {
-                                client
-                                    .post_activity(
-                                        &session_id,
-                                        ActivityContent::Thought {
-                                            body: "Looma is listening for issue updates.",
-                                        },
-                                    )
-                                    .await;
-                            });
+                            // Publish the acknowledgement before workflow activities can see the session.
+                            let acknowledged = self
+                                .post_activity(
+                                    &session_id,
+                                    ActivityContent::Thought {
+                                        body: "Looma received the request.",
+                                    },
+                                    true,
+                                )
+                                .await;
+                            if !acknowledged {
+                                return Err(LinearError::Retry(
+                                    "Linear session acknowledgement failed".into(),
+                                    None,
+                                ));
+                            }
+                            sessions.insert(issue_id.clone(), session_id);
                         }
-                        None
+                        Some(SessionCreated { issue_id })
                     }
                     SessionAction::Prompted
                         if agent_activity
-                            .is_some_and(|a| a.signal == Some(ActivitySignal::Stop))
-                            && sessions.get(&issue_id).is_none_or(|id| id == &session_id) =>
+                            .is_some_and(|a| a.signal == Some(ActivitySignal::Stop)) =>
                     {
+                        let mut sessions = self.sessions.lock().await;
+                        if sessions.get(&issue_id).is_some_and(|id| id != &session_id) {
+                            return Ok(None);
+                        }
                         sessions.insert(issue_id.clone(), session_id);
                         Some(StopRequested { issue_id })
                     }
@@ -393,6 +413,6 @@ impl LinearClient {
                 }
             }
             _ => None,
-        }
+        })
     }
 }

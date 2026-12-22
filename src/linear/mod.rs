@@ -15,7 +15,6 @@ use reqwest::{Client, Response, header::HeaderValue};
 use serde::Deserialize;
 use std::{
     collections::HashMap,
-    sync::Mutex as SyncMutex,
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -41,7 +40,7 @@ pub struct LinearClient {
     credential: Mutex<Credential>,
     identity: AppIdentity,
     webhook_secret: Option<String>,
-    sessions: SyncMutex<HashMap<String, String>>,
+    sessions: Mutex<HashMap<String, String>>,
 }
 
 struct OAuth {
@@ -155,7 +154,7 @@ impl LinearClient {
             credential: Mutex::new(credential),
             identity,
             webhook_secret: None,
-            sessions: SyncMutex::default(),
+            sessions: Mutex::default(),
         })
     }
 

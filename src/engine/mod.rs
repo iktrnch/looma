@@ -230,34 +230,68 @@ impl Engine {
             return Ok(());
         }
         let mut next_wake = self.signals.lock().unwrap().pending.remove(&task.issue);
-        let repository = next_wake
-            .as_ref()
-            .map_or(&task.repository, |wake| &wake.task.repository);
-        let Some(repo) = self.cfg.repositories.iter().find(|r| &r.key == repository) else {
-            return Ok(());
-        };
-        let states = &self.states[&repo.linear_team_id];
-        let mut job = match self.store.checkpoint(&task.issue).await? {
-            Some(job) if !job.cleaned && job.repository == repo.key => job,
-            Some(_) => return Ok(()),
-            None => {
-                let Some(issue) = self.tracker.issue(&task.issue).await? else {
+        let session_created = next_wake.as_ref().is_some_and(|wake| wake.session_created);
+        let (mut job, repo) = match self.store.checkpoint(&task.issue).await? {
+            Some(job) => {
+                let Some(repo) = self
+                    .cfg
+                    .repositories
+                    .iter()
+                    .find(|r| r.key == job.repository)
+                else {
                     return Ok(());
                 };
-                if issue.state != states.todo
-                    || !self.scoped(&issue, repo)
-                    || self.signals.lock().unwrap().stopped.contains(&task.issue)
-                {
+                if job.cleaned {
+                    if session_created {
+                        self.report_session(&job).await?;
+                    }
                     return Ok(());
+                }
+                (job, repo)
+            }
+            None => {
+                let issue = self.tracker.issue(&task.issue).await?;
+                let stopped = self.signals.lock().unwrap().stopped.contains(&task.issue);
+                let repo = issue.as_ref().and_then(|issue| {
+                    self.cfg.repositories.iter().find(|r| {
+                        self.scoped(issue, r)
+                            && self.states[&r.linear_team_id].actionable(&issue.state)
+                    })
+                });
+                let (Some(issue), Some(repo), false) = (issue, repo, stopped) else {
+                    if session_created && stopped {
+                        self.tracker
+                            .activity(
+                                &task.issue,
+                                ActivityContent::Response {
+                                    body: events::STOPPED,
+                                },
+                                false,
+                            )
+                            .await;
+                    } else if session_created {
+                        self.report_thought(
+                            &task.issue,
+                            "Waiting for delegation in a configured active workflow state.",
+                            true,
+                        )
+                        .await;
+                    }
+                    return Ok(());
+                };
+                if session_created {
+                    self.report_thought(&issue.id, "Issue accepted and queued.", false)
+                        .await;
                 }
                 next_wake = None;
                 let work = self.git.work(repo, &issue.id, &issue.identifier);
                 let job = Job::new(issue, repo, work);
                 self.store.save(&job).await?;
-                info!(issue = %job.issue.identifier, repository = %repo.key, "Issue picked up");
-                job
+                info!(issue = %job.issue.identifier, repository = %repo.key, "Issue delivery started");
+                (job, repo)
             }
         };
+        let states = &self.states[&repo.linear_team_id];
         loop {
             let phase = job.phase;
             let wake = next_wake.take();
@@ -301,22 +335,19 @@ impl Engine {
         reason: String,
     ) -> Result<()> {
         let reason = self.clean(&reason);
-        warn!(issue = job.issue.id, %reason, "issue blocked");
+        warn!(issue = %job.issue.identifier, sandbox = ?job.work.sandbox, %reason, "Issue blocked");
         job.phase = Blocked;
         job.reason = Some(reason.clone());
         job.notice(format!("**Human input required**\n\n{reason}"));
         job.desired = Some(states.blocked.clone());
-        self.tracker
-            .activity(&job.issue.id, ActivityContent::Error { body: &reason })
-            .await;
-        self.flush(job, repo).await?;
-        self.park(job).await
+        self.park(job).await?;
+        self.flush(job, repo).await
     }
 }
 
 async fn run_issue(task: Dispatch, engine: apalis::prelude::Data<Engine>) -> std::io::Result<()> {
     engine.advance(&task, true).await.map_err(|error| {
-        warn!(issue = task.issue, %error, "issue delivery failed");
+        warn!(issue_id = task.issue, error = %engine.clean(&error.to_string()), "Issue delivery failed");
         std::io::Error::other(error)
     })
 }

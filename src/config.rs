@@ -131,6 +131,12 @@ pub struct States {
     pub terminal: [String; 2],
 }
 
+impl States {
+    pub(crate) fn actionable(&self, state: &str) -> bool {
+        state == self.todo || state == self.dev || state == self.review
+    }
+}
+
 impl LinearConfig {
     pub fn resolve(&self, pairs: &[(String, String)]) -> anyhow::Result<States> {
         let mut used = HashSet::new();
