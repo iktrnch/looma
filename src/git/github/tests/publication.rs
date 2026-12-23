@@ -385,6 +385,12 @@ async fn readiness_retry_restores_draft_after_failed_compensation() {
         Err(Fault::Retry(..))
     ));
     assert_eq!(state.lock().unwrap()["draft"], false);
+    let still_ready = draft_response(name, &state.lock().unwrap());
+    next(&server, draft_mutation(true).1, still_ready).await;
+    assert!(matches!(
+        github.set_draft(&repo(), BRANCH, &observed, false).await,
+        Err(Fault::Retry(..))
+    ));
     assert!(
         github
             .set_draft(&repo(), BRANCH, &observed, false)

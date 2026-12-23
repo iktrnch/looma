@@ -9,7 +9,7 @@ use base64::Engine as _;
 use octocrab::{
     Octocrab,
     models::{
-        AppId, InstallationId, IssueState, Status, StatusState,
+        AppId, Author, InstallationId, IssueState, Status, StatusState,
         pulls::{PullRequest, ReviewAction},
         repos::DiffEntry,
     },
@@ -18,7 +18,7 @@ use octocrab::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{collections::HashMap, fmt::Write, future::Future, time::Duration};
-use tokio::time::timeout;
+use tokio::{sync::OnceCell, time::timeout};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Checks {
@@ -81,6 +81,8 @@ pub(crate) trait Forge: Send + Sync {
 }
 
 pub(super) struct Github {
+    app: Octocrab,
+    app_login: OnceCell<String>,
     clients: HashMap<u64, Octocrab>,
     deadline: Duration,
 }
@@ -103,6 +105,23 @@ fn sha(value: &str) -> Result<&str> {
 #[derive(Deserialize)]
 struct Number {
     number: u64,
+}
+
+#[derive(Deserialize)]
+struct PublishedComment {
+    user: Option<Author>,
+    body: Option<String>,
+    in_reply_to_id: Option<u64>,
+}
+
+fn matches_publication(
+    user: Option<&Author>,
+    body: Option<&str>,
+    login: &str,
+    marker: &str,
+) -> bool {
+    user.is_some_and(|user| user.r#type == "Bot" && user.login.eq_ignore_ascii_case(login))
+        && body.and_then(|body| body.lines().last()) == Some(marker)
 }
 
 #[derive(Deserialize)]
@@ -177,9 +196,25 @@ impl Github {
             })
             .collect::<Result<_>>()?;
         Ok(Self {
+            app,
+            app_login: OnceCell::new(),
             clients,
             deadline: Duration::from_secs(30),
         })
+    }
+
+    async fn app_login(&self) -> Result<&str> {
+        let login = self
+            .app_login
+            .get_or_try_init(|| async {
+                let app = self.response(self.app.apps().get()).await?;
+                app.slug
+                    .filter(|slug| !slug.is_empty())
+                    .map(|slug| format!("{slug}[bot]"))
+                    .ok_or_else(malformed)
+            })
+            .await?;
+        Ok(login)
     }
 
     fn client(&self, r: &Repo) -> &Octocrab {
@@ -283,7 +318,11 @@ impl Github {
         }))).await?;
         let pr = &data[mutation]["pullRequest"];
         if pr["isDraft"].as_bool().ok_or_else(malformed)? != draft {
-            return Err(Fault::Changed);
+            return Err(if draft {
+                Fault::Retry("GitHub did not restore the PR to draft".into(), None)
+            } else {
+                Fault::Changed
+            });
         }
         Ok(pr.clone())
     }
@@ -444,18 +483,46 @@ impl Forge for Github {
         actionable: bool,
     ) -> Result<()> {
         if let Some(body) = reply {
-            let route = match message.thread {
-                Thread::Inline { id, parent, .. } => {
-                    format!("pulls/{number}/comments/{}/replies", parent.unwrap_or(id))
+            let (route, parent) = match message.thread {
+                Thread::Inline { id, parent, .. } => (
+                    format!("pulls/{number}/comments"),
+                    Some(parent.unwrap_or(id)),
+                ),
+                Thread::Comment(_) | Thread::Review(_) => {
+                    (format!("issues/{number}/comments"), None)
                 }
-                Thread::Comment(_) | Thread::Review(_) => format!("issues/{number}/comments"),
             };
-            let _: Value = self
-                .response(self.client(r).post(
-                    format!("/repos/{}/{route}", r.github_repo),
-                    Some(&json!({"body":body})),
-                ))
-                .await?;
+            let login = self.app_login().await?;
+            let marker = format!("<!-- looma-reply:{} -->", message.id);
+            for page in 1.. {
+                let comments: Vec<PublishedComment> = self
+                    .get(r, &format!("{route}?per_page=100&page={page}"))
+                    .await?;
+                if comments.iter().any(|comment| {
+                    comment.in_reply_to_id == parent
+                        && matches_publication(
+                            comment.user.as_ref(),
+                            comment.body.as_deref(),
+                            login,
+                            &marker,
+                        )
+                }) {
+                    break;
+                }
+                if comments.len() < 100 {
+                    let route = match parent {
+                        Some(id) => format!("{route}/{id}/replies"),
+                        None => route,
+                    };
+                    let _: Value = self
+                        .response(self.client(r).post(
+                            format!("/repos/{}/{route}", r.github_repo),
+                            Some(&json!({"body":format!("{body}\n\n{marker}")})),
+                        ))
+                        .await?;
+                    break;
+                }
+            }
         }
         if actionable {
             let route = match message.thread {
@@ -597,13 +664,17 @@ impl Forge for Github {
 
     async fn set_draft(&self, r: &Repo, branch: &str, pr: &Pr, draft: bool) -> Result<()> {
         let current = self.pull(r, branch, pr.number).await?;
-        if current.state != Some(IssueState::Open)
-            || current.merged != Some(false)
-            || !draft
-                && (current.head.sha != pr.head
-                    || current.base.sha != pr.base
-                    || current.mergeable != Some(true))
-        {
+        if current.state != Some(IssueState::Open) || current.merged != Some(false) {
+            return Err(Fault::Changed);
+        }
+        if !draft && (current.head.sha != pr.head || current.base.sha != pr.base) {
+            if !current.draft.ok_or_else(malformed)? {
+                let id = current.node_id.as_deref().ok_or_else(malformed)?;
+                self.change_draft(r, id, true).await?;
+            }
+            return Err(Fault::Changed);
+        }
+        if !draft && current.mergeable != Some(true) {
             return Err(Fault::Changed);
         }
         if current.draft == Some(draft) {
@@ -631,16 +702,19 @@ impl Forge for Github {
     ) -> Result<()> {
         let route = format!("pulls/{}/reviews", pr.number);
         let marker = format!("<!-- looma-review:{marker} -->");
+        let login = self.app_login().await?;
         for page in 1.. {
             let reviews: Vec<octocrab::models::pulls::Review> = self
                 .get(r, &format!("{route}?per_page=100&page={page}"))
                 .await?;
             if reviews.iter().any(|posted| {
                 posted.commit_id.as_deref() == Some(&review.head_sha)
-                    && posted
-                        .body
-                        .as_deref()
-                        .is_some_and(|body| body.lines().last() == Some(&marker))
+                    && matches_publication(
+                        posted.user.as_ref(),
+                        posted.body.as_deref(),
+                        login,
+                        &marker,
+                    )
             }) {
                 return Ok(());
             }

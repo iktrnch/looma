@@ -6,6 +6,15 @@ async fn replies_to_the_inline_root_and_reacts_to_the_received_comment() {
     let github = github(&server).await;
     get(
         &server,
+        "pulls/7/comments",
+        json!([
+            {"body":"<!-- looma-reply:inline-19 -->", "user":account("looma[bot]", "Bot"), "in_reply_to_id":17},
+            {"body":"<!-- looma-reply:inline-19 -->", "user":account("unrelated[bot]", "Bot"), "in_reply_to_id":18}
+        ]),
+    )
+    .await;
+    get(
+        &server,
         "collaborators/alice/permission",
         json!({"permission":"write"}),
     )
@@ -58,7 +67,7 @@ async fn replies_to_the_inline_root_and_reacts_to_the_received_comment() {
     for (route, body) in [
         (
             "pulls/7/comments/18/replies",
-            json!({"body":"Updated the comparison."}),
+            json!({"body":"Updated the comparison.\n\n<!-- looma-reply:inline-19 -->"}),
         ),
         ("pulls/comments/19/reactions", json!({"content":"+1"})),
     ] {
@@ -216,12 +225,19 @@ async fn responses_use_the_expected_thread_and_can_send_reply_reaction_or_neithe
         } else {
             github(&server).await
         };
+        if reply.is_some() {
+            let list = match thread {
+                Thread::Inline { .. } => "pulls/7/comments",
+                _ => "issues/7/comments",
+            };
+            get(&server, list, json!([])).await;
+        }
         for route in &routes {
             let reaction = route.ends_with("/reactions");
             let body = if reaction {
                 json!({"content":"+1"})
             } else {
-                json!({"body":"Changed"})
+                json!({"body":"Changed\n\n<!-- looma-reply:fixture-message -->"})
             };
             request("POST", route)
                 .and(body_json(body))
@@ -246,9 +262,13 @@ async fn reply_recovers_from_temporary_rejection_before_acknowledging() {
     let server = MockServer::start().await;
     let github = github(&server).await;
     let msg = message(Thread::Comment(19), "alice");
+    get(&server, "issues/7/comments", json!([])).await;
     next(&server, request("POST", "issues/7/comments"), status(503)).await;
     for (route, body) in [
-        ("issues/7/comments", json!({"body":"Done"})),
+        (
+            "issues/7/comments",
+            json!({"body":"Done\n\n<!-- looma-reply:fixture-message -->"}),
+        ),
         ("issues/comments/19/reactions", json!({"content":"+1"})),
     ] {
         request("POST", route)

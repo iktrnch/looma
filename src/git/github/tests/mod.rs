@@ -1,7 +1,7 @@
 use super::*;
 use wiremock::{
     Mock, MockServer, Request, ResponseTemplate,
-    matchers::{header, method, path, query_param},
+    matchers::{header, header_regex, method, path, query_param},
 };
 
 use std::sync::{Arc, Mutex};
@@ -24,6 +24,20 @@ fn app(uri: &str, repos: &[Repo]) -> Github {
 }
 
 async fn github(server: &MockServer) -> Github {
+    Mock::given(method("GET"))
+        .and(path("/app"))
+        .and(header_regex(
+            "authorization",
+            r"(?i)^bearer [^.]+\.[^.]+\.[^.]+$",
+        ))
+        .respond_with(ok(json!({
+            "id":123,"slug":"looma","node_id":"A123","name":"Looma","owner":account("owner","User"),
+            "external_url":"https://example.invalid","html_url":"https://example.invalid",
+            "permissions":{},"events":[]
+        })))
+        .expect(0..=1)
+        .mount(server)
+        .await;
     Mock::given(method("POST"))
         .and(path("/app/installations/42/access_tokens"))
         .and(body_json(json!({"repositories":["repo"]})))

@@ -81,12 +81,19 @@ async fn http(
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default();
-        if uri.path() == "/app/installations/42/access_tokens"
+        let app_auth = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+            .is_some_and(|jwt| jwt.split('.').count() == 3);
+        if app_auth && method == Method::GET && uri.path() == "/app" {
+            return Ok(json!({
+                "id":123,"slug":"looma","node_id":"A123","name":"Looma","owner":author(false),
+                "external_url":URL,"html_url":URL,"permissions":{},"events":[]
+            }));
+        }
+        if app_auth
+            && uri.path() == "/app/installations/42/access_tokens"
             && method == Method::POST
-            && auth
-                .strip_prefix("Bearer ")
-                .or_else(|| auth.strip_prefix("bearer "))
-                .is_some_and(|jwt| jwt.split('.').count() == 3)
             && body["repositories"] == json!(["project"])
         {
             return Ok(
@@ -283,6 +290,13 @@ impl Data {
                 self.outbox.push(("pull_request_review", event));
                 Ok(review)
             }
+            ("GET", ["issues", n, "comments"]) => Ok(json!(
+                self.comments
+                    .iter()
+                    .filter(|(pr, _)| *pr == number(n))
+                    .map(|(_, comment)| comment)
+                    .collect::<Vec<_>>()
+            )),
             ("POST", ["issues", n, "comments"]) => {
                 let (event, _) = self.comment(number(n), body["body"].as_str().unwrap(), true);
                 let comment = event["comment"].clone();
