@@ -13,6 +13,12 @@ struct Exchange {
     path: &'static str,
     header: Option<&'static str>,
     request: Option<Value>,
+    request_bytes: Option<Vec<u8>>,
+    retry_after: Option<u64>,
+    disconnect: bool,
+    truncated: bool,
+    apply: Option<Box<dyn FnOnce() + Send>>,
+    dynamic_response: Option<Box<dyn FnOnce() -> Vec<u8> + Send>>,
     status: &'static str,
     location: Option<&'static str>,
     response: Vec<u8>,
@@ -24,6 +30,12 @@ fn response(method: &'static str, path: &'static str, value: Value) -> Exchange 
         path,
         header: None,
         request: None,
+        request_bytes: None,
+        retry_after: None,
+        disconnect: false,
+        truncated: false,
+        apply: None,
+        dynamic_response: None,
         status: "200 OK",
         location: None,
         response: serde_json::to_vec(&value).unwrap(),
@@ -34,7 +46,13 @@ async fn unix_mock(exchanges: Vec<Exchange>) -> (TempDir, Sandbox, JoinHandle<()
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("sandboxd.sock");
     let listener = UnixListener::bind(&path).unwrap();
-    let worker = tokio::spawn(async move {
+    let worker = serve(listener, exchanges);
+    (directory, Sandbox::new(&path).unwrap(), worker)
+}
+
+fn serve(listener: UnixListener, exchanges: Vec<Exchange>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(10), async move {
         for exchange in exchanges {
             let (mut connection, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
@@ -62,11 +80,11 @@ async fn unix_mock(exchanges: Vec<Exchange>) -> (TempDir, Sandbox, JoinHandle<()
                         .any(|line| line == header.to_ascii_lowercase())
                 );
             }
-            if let Some(expected) = exchange.request {
+            if exchange.request.is_some() || exchange.request_bytes.is_some() {
                 let length: usize = headers
                     .lines()
                     .find_map(|line| line.strip_prefix("content-length: "))
-                    .unwrap()
+                    .unwrap_or("0")
                     .parse()
                     .unwrap();
                 while request.len() < header_end + length {
@@ -75,24 +93,40 @@ async fn unix_mock(exchanges: Vec<Exchange>) -> (TempDir, Sandbox, JoinHandle<()
                     assert_ne!(read, 0);
                     request.extend_from_slice(&chunk[..read]);
                 }
-                let actual: Value =
-                    serde_json::from_slice(&request[header_end..header_end + length]).unwrap();
-                assert_eq!(actual, expected);
+                let body = &request[header_end..header_end + length];
+                if let Some(expected) = exchange.request {
+                    assert_eq!(serde_json::from_slice::<Value>(body).unwrap(), expected);
+                }
+                if let Some(expected) = exchange.request_bytes {
+                    assert_eq!(body, expected);
+                }
             }
+            if let Some(apply) = exchange.apply {
+                apply();
+            }
+            if exchange.disconnect {
+                continue;
+            }
+            let bytes = exchange
+                .dynamic_response
+                .map_or(exchange.response, |make| make());
+            let retry = exchange.retry_after.map_or(String::new(), |seconds| {
+                format!("Retry-After: {seconds}\r\n")
+            });
 
             let location = exchange
                 .location
                 .map_or(String::new(), |s| format!("Location: {s}\r\n"));
             let head = format!(
-                "HTTP/1.1 {}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n{location}\r\n",
+                "HTTP/1.1 {}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n{location}{retry}\r\n",
                 exchange.status,
-                exchange.response.len(),
+                bytes.len() + usize::from(exchange.truncated),
             );
             connection.write_all(head.as_bytes()).await.unwrap();
-            connection.write_all(&exchange.response).await.unwrap();
+            connection.write_all(&bytes).await.unwrap();
         }
-    });
-    (directory, Sandbox::new(&path).unwrap(), worker)
+        }).await.expect("Sandbox mock did not receive its expected requests");
+    })
 }
 
 #[tokio::test]
@@ -262,6 +296,9 @@ async fn cleanup_checks_the_saved_worker_identity_before_deleting() {
     assert!(!work.path.exists());
     mock.await.unwrap();
 }
+
+#[path = "sandbox/reliability.rs"]
+mod reliability;
 
 fn live_socket() -> PathBuf {
     std::env::var_os("LOOMA_SANDBOX_TEST_SOCKET")
