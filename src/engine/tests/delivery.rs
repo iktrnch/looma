@@ -147,6 +147,23 @@ async fn pending_github_input_survives_a_failed_checkpoint_read_before_dispatch(
         .execute(f.store.pool())
         .await
         .unwrap();
+
+    sqlx::query(
+        "CREATE TRIGGER reject_github_checkpoint BEFORE UPDATE ON checkpoints
+        WHEN json_array_length(NEW.data, '$.github_pending') > 0
+        BEGIN SELECT RAISE(ABORT, 'checkpoint unavailable'); END",
+    )
+    .execute(f.store.pool())
+    .await
+    .unwrap();
+    assert!(f.deliver(&engine).await.is_err());
+    assert!(f.job().await.github_pending.is_empty());
+    assert!(f.scenario().github_replies.is_empty());
+    sqlx::query("DROP TRIGGER reject_github_checkpoint")
+        .execute(f.store.pool())
+        .await
+        .unwrap();
+
     f.deliver(&engine).await.unwrap();
     let job = f.job().await;
     assert_eq!(job.phase, Phase::ReadyForHuman);
@@ -458,11 +475,9 @@ async fn sqlite_reopens_complete_checkpoints_and_keeps_issues_independent() {
 async fn a_completed_apalis_delivery_can_be_scheduled_again() {
     let f = Fixture::new().await;
     let engine = f.start().await;
-    let task = Dispatch {
-        issue: "probe-redelivery".into(),
-    };
+    let task = Dispatch::new("probe-redelivery".into());
     f.store
-        .enqueue(std::slice::from_ref(&task), 2)
+        .enqueue(|| vec![task.clone()], 2, false)
         .await
         .unwrap();
     during_run(&engine, async {
@@ -483,7 +498,7 @@ async fn a_completed_apalis_delivery_can_be_scheduled_again() {
         })
         .await
         .unwrap();
-        f.store.enqueue(&[task], 2).await.unwrap();
+        f.store.enqueue(|| vec![task], 2, false).await.unwrap();
         wait_for(&f, |s| {
             s.probe_calls.get("probe-redelivery") == Some(&2) && s.probe_active == 0
         })
@@ -560,7 +575,6 @@ async fn exhausted_delivery_budget_does_not_immediately_enqueue_the_same_failed_
             .await
             .unwrap()
     };
-    let mut replacement = None;
     during_run(&engine, async {
         entered.notified().await;
         let original = delivery_id().await.unwrap();
@@ -584,7 +598,7 @@ async fn exhausted_delivery_budget_does_not_immediately_enqueue_the_same_failed_
         .expect("the original delivery did not exhaust its retry budget");
         assert_eq!(attempts, [(1, 2), (2, 2)]);
         // Wait across several dispatch ticks, well before periodic maintenance.
-        replacement = timeout(Duration::from_secs(3), async {
+        let replacement = timeout(Duration::from_secs(3), async {
             loop {
                 if let Some(current) = delivery_id().await
                     && current != original
@@ -596,19 +610,198 @@ async fn exhausted_delivery_budget_does_not_immediately_enqueue_the_same_failed_
         })
         .await
         .ok();
+        let saved = f.job().await;
+        assert_eq!(saved.phase, Phase::ReadyForHuman);
+        assert_eq!(
+            (saved.round, saved.ci_rounds),
+            (ready.round, ready.ci_rounds)
+        );
+        assert_eq!(f.scenario().attempt_ids.len(), 2);
+        assert!(
+            replacement.is_none(),
+            "exhausted Apalis delivery replaced by {replacement:?} without new input"
+        );
+
+        f.scenario().issue_unavailable = false;
+        engine
+            .github_event_sender()
+            .send(f.github(Event::Discussion(
+                7,
+                Box::new(github_message("recovery", Thread::Comment(8), "Why this index?")),
+            )))
+            .await
+            .unwrap();
+        f.wait_for_github_handled(&ready.issue.id, &["recovery"]).await;
+        assert_ne!(delivery_id().await, Some(original));
     })
     .await;
-    let saved = f.job().await;
-    assert_eq!(saved.phase, Phase::ReadyForHuman);
-    assert_eq!(
-        (saved.round, saved.ci_rounds),
-        (ready.round, ready.ci_rounds)
-    );
-    assert_eq!(f.scenario().attempt_ids.len(), 2);
-    assert!(
-        replacement.is_none(),
-        "exhausted Apalis delivery replaced by {replacement:?} without new input"
-    );
+}
+
+#[tokio::test]
+async fn input_coalesced_before_execution_shares_the_queued_retry_budget() {
+    let mut f = Fixture::new().await;
+    f.cfg.workflow.max_transient_retries = 0;
+    f.cfg.service.poll_interval_seconds = 60;
+    let engine = f.start().await;
+    let ready = f.start_cycle(&engine, Phase::ReadyForHuman).await;
+    let discussion = |id, comment| {
+        f.github(Event::Discussion(
+            7,
+            Box::new(github_message(
+                id,
+                Thread::Comment(comment),
+                "Why this index?",
+            )),
+        ))
+    };
+    let delivery = || async {
+        sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT id, status, attempts FROM Jobs WHERE idempotency_key=?",
+        )
+        .bind(&ready.issue.id)
+        .fetch_one(f.store.pool())
+        .await
+        .unwrap()
+    };
+
+    engine.route_github(discussion("first", 8)).await.unwrap();
+    let task = engine.signals.lock().unwrap().pending[&ready.issue.id]
+        .task
+        .clone();
+    f.store.enqueue(|| vec![task], 1, false).await.unwrap();
+    let (original, status, attempts) = delivery().await;
+    assert_eq!((status.as_str(), attempts), ("Pending", 0));
+    engine.route_github(discussion("second", 9)).await.unwrap();
+    {
+        let mut s = f.scenario();
+        s.no_edit = true;
+        s.issue_fault = Some((
+            s.issue_reads + 2,
+            Fault::Retry("tracker unavailable after GitHub checkpoint".into(), None),
+        ));
+    }
+
+    during_run(&engine, async {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let (id, status, attempts) = delivery().await;
+                assert_eq!(id, original);
+                if matches!(status.as_str(), "Failed" | "Killed") {
+                    assert_eq!(attempts, 1);
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let saved = f.job().await;
+        assert_eq!(
+            saved
+                .github_pending
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(delivery().await.0, original);
+        assert!(f.scenario().github_replies.is_empty());
+
+        engine
+            .github_event_sender()
+            .send(discussion("recovery", 10))
+            .await
+            .unwrap();
+        f.wait_for_github_handled(&ready.issue.id, &["first", "second", "recovery"])
+            .await;
+        assert_ne!(delivery().await.0, original);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn new_input_during_the_last_attempt_reopens_only_its_delivery() {
+    let mut f = Fixture::new().await;
+    f.cfg.workflow.max_transient_retries = 0;
+    f.cfg.service.poll_interval_seconds = 60;
+    let engine = f.start().await;
+    let ready = f.start_cycle(&engine, Phase::ReadyForHuman).await;
+    enqueue(&f, "probe-unrelated").await;
+    sqlx::query("UPDATE Jobs SET status='Failed', attempts=max_attempts WHERE idempotency_key='probe-unrelated'")
+        .execute(f.store.pool()).await.unwrap();
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut s = f.scenario();
+        s.no_edit = true;
+        s.issue_pause = Some((entered.clone(), release.clone()));
+        s.issue_fault = Some((
+            s.issue_reads + 1,
+            Fault::Retry("tracker unavailable".into(), None),
+        ));
+    }
+    let discussion = |id, comment| {
+        f.github(Event::Discussion(
+            7,
+            Box::new(github_message(
+                id,
+                Thread::Comment(comment),
+                "Why this index?",
+            )),
+        ))
+    };
+    engine.route_github(discussion("first", 8)).await.unwrap();
+    during_run(&engine, async {
+        entered.notified().await;
+        engine.route_github(discussion("later", 9)).await.unwrap();
+        release.notify_one();
+        f.wait_for_github_handled(&ready.issue.id, &["first", "later"])
+            .await;
+    })
+    .await;
+
+    let unrelated: i64 = sqlx::query_scalar(
+        "SELECT attempts FROM Jobs WHERE idempotency_key='probe-unrelated'
+            AND status='Failed' AND attempts=max_attempts",
+    )
+    .fetch_one(f.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(unrelated, 4);
+}
+
+#[tokio::test]
+async fn routing_retry_waits_for_the_control_cooldown() {
+    let f = Fixture::new().await;
+    let engine = f.start().await;
+    let reads = f.scenario().issue_reads;
+    f.scenario().issue_fault = Some((reads + 1, Fault::RateLimited(Some(120))));
+
+    during_run(&engine, async {
+        engine
+            .event_sender()
+            .send(f.sidebar("limited", "human"))
+            .await
+            .unwrap();
+        wait_for(&f, |s| s.issue_reads == reads + 1).await;
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(f.scenario().issue_reads, reads + 1);
+        assert!(f.store.cooldown("control").await.unwrap().unwrap() >= now() + 115);
+
+        sqlx::query("UPDATE cooldowns SET until=? WHERE source='control'")
+            .bind(now() - 1)
+            .execute(f.store.pool())
+            .await
+            .unwrap();
+        wait_for(&f, |s| {
+            s.activities.iter().any(|a| a.contains("Use the GitHub PR"))
+        })
+        .await;
+        assert_eq!(f.scenario().issue_reads, reads + 2);
+    })
+    .await;
 }
 
 #[tokio::test]

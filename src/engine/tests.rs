@@ -2343,12 +2343,7 @@ async fn clarification_wait_releases_the_worker_and_only_a_matching_event_resume
 async fn enqueue(f: &Fixture, issue: &str) {
     use super::store::Dispatch;
     f.store
-        .enqueue(
-            &[Dispatch {
-                issue: issue.into(),
-            }],
-            4,
-        )
+        .enqueue(|| vec![Dispatch::new(issue.into())], 4, false)
         .await
         .unwrap();
 }

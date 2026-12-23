@@ -72,9 +72,9 @@ impl Engine {
         j: &mut Job,
         r: &Repo,
         s: &States,
-        wake: Option<&Wake>,
+        mut wake: Option<&mut Wake>,
     ) -> Result<()> {
-        let session_created = wake.is_some_and(|wake| wake.session_created);
+        let session_created = wake.as_ref().is_some_and(|wake| wake.session_created);
         let stopped = self.signals.lock().unwrap().stopped.contains(&j.issue.id);
         let issue = if wake.is_some() && (!stopped || j.phase == Merged) {
             self.tracker.issue(&j.issue.id).await?
@@ -248,8 +248,7 @@ impl Engine {
             j.desired = Some(s.dev.clone());
             self.store.save(j).await?;
         }
-        let feedback = wake.filter(|wake| !wake.comments.is_empty());
-        if feedback.is_some()
+        if let Some(wake) = wake.as_mut().filter(|wake| !wake.comments.is_empty())
             && matches!(
                 j.phase,
                 Developing | Reviewing | Publishing | AwaitingCI | ReadyForHuman
@@ -268,10 +267,8 @@ impl Engine {
             j.desired = Some(s.dev.clone());
             info!(issue = %j.issue.identifier, reason = "human feedback", "Development cycle started");
             self.store.save(j).await?;
-            if let Some(wake) = feedback {
-                for (_, _, id) in &wake.comments {
-                    self.acknowledge_feedback(j, id).await;
-                }
+            for (_, _, id) in std::mem::take(&mut wake.comments) {
+                self.acknowledge_feedback(j, &id).await;
             }
         }
         if !matches!(j.phase, Blocked | Cancelled)
@@ -321,14 +318,17 @@ impl Engine {
         if j.phase == Blocked {
             return Ok(());
         }
-        if let (Some(wake), Some(pr)) = (wake, &j.pr)
+        if let (Some(wake), Some(pr)) = (wake.as_mut(), &j.pr)
             && !wake.github.is_empty()
         {
             let mut accepted = Vec::new();
             for mut message in wake
                 .github
                 .iter()
-                .filter(|m| !j.github_handled.contains(&m.id))
+                .filter(|m| {
+                    !j.github_handled.contains(&m.id)
+                        && !j.github_pending.iter().any(|pending| pending.id == m.id)
+                })
                 .cloned()
             {
                 if message.authorized {
@@ -343,6 +343,7 @@ impl Engine {
             }
             j.queue_github(accepted);
             self.store.save(j).await?;
+            wake.github.clear();
         }
         let first_comments = if j.phase == Claimed {
             let comments = self.conversation(&j.issue.id).await?;
@@ -355,6 +356,12 @@ impl Engine {
         };
         let late_session = session_created && j.pending.is_none();
         self.flush(j, r).await?;
+        if session_created
+            && !late_session
+            && let Some(wake) = &mut wake
+        {
+            wake.session_created = false;
+        }
         if matches!(j.phase, Reviewing | AwaitingCI | ReadyForHuman)
             && j.pending_review.is_none()
             && (!j.github_pending.is_empty()
@@ -362,13 +369,27 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|q| q.discussion_phase.is_some() && q.answer.is_some()))
         {
-            return self.develop(j, r, s, None).await;
+            let phase = j.phase;
+            self.develop(j, r, s, None).await?;
+            if late_session && j.phase == phase {
+                self.store.save(j).await?;
+                self.report_session(j).await?;
+            }
+            if (j.phase == phase || j.phase == WaitingForHuman)
+                && let Some(wake) = wake
+            {
+                wake.session_created = false;
+            }
+            return Ok(());
         }
         match j.phase {
             WaitingForHuman => {
-                self.resume_reply(j, r, s, wake).await?;
+                self.resume_reply(j, r, s, wake.as_deref_mut()).await?;
                 if late_session && j.phase == WaitingForHuman {
                     self.report_session(j).await?;
+                    if let Some(wake) = wake {
+                        wake.session_created = false;
+                    }
                 }
                 Ok(())
             }
@@ -454,7 +475,7 @@ impl Engine {
         j: &mut Job,
         r: &Repo,
         s: &States,
-        wake: Option<&Wake>,
+        wake: Option<&mut Wake>,
     ) -> Result<()> {
         let question = j
             .clarification
@@ -463,11 +484,13 @@ impl Engine {
         let (Some(parent), Some(author)) = (&question.comment_id, &j.issue.assignee) else {
             return Ok(());
         };
-        if wake.is_some_and(|wake| {
-            wake.comments
-                .iter()
-                .any(|(thread, user, _)| thread.as_ref() == Some(parent) && user == author)
-        }) && let Some(answer) = self.tracker.reply(&j.issue.id, parent, author).await?
+        if let Some(wake) = wake
+            && {
+                wake.comments
+                    .iter()
+                    .any(|(thread, user, _)| thread.as_ref() == Some(parent) && user == author)
+            }
+            && let Some(answer) = self.tracker.reply(&j.issue.id, parent, author).await?
         {
             let current = self.live(j, r).await?;
             if current.assignee.as_ref() != Some(author) {
@@ -491,6 +514,7 @@ impl Engine {
                 j.desired = Some(s.dev.clone());
             }
             self.store.save(j).await?;
+            wake.comments.clear();
             info!(issue = %j.issue.identifier, ?role, comment_id = %reply_id, "Clarification accepted");
             self.acknowledge_feedback(j, &reply_id).await;
             self.report_thought(

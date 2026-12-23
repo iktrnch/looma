@@ -3,6 +3,7 @@ use crate::{
     agent::Steering,
     git::{Event, Message},
 };
+use std::borrow::Borrow;
 
 #[derive(Default)]
 pub(super) struct Signals {
@@ -17,25 +18,31 @@ pub(super) struct Signals {
 pub(super) struct Wake {
     pub task: Dispatch,
     order: (u32, bool, String, String),
+    reconcile: bool,
     pub session_created: bool,
     pub comments: HashSet<(Option<String>, String, String)>,
     pub github: Vec<Message>,
 }
 
 impl Signals {
-    fn wake(&mut self, issue: &Issue, known: bool) -> &mut Wake {
+    fn pending(&mut self, issue: &Issue, known: bool) -> &mut Wake {
         self.pending.entry(issue.id.clone()).or_insert_with(|| {
             info!(issue = %issue.identifier, issue_id = %issue.id, "Issue queued for delivery");
             Wake {
-                task: Dispatch {
-                    issue: issue.id.clone(),
-                },
+                task: Dispatch::new(issue.id.clone()),
                 order: order(issue, known),
+                reconcile: false,
                 session_created: false,
                 comments: HashSet::new(),
                 github: Vec::new(),
             }
         })
+    }
+
+    fn wake(&mut self, issue: &Issue, known: bool) {
+        let wake = self.pending(issue, known);
+        wake.task.refresh();
+        wake.reconcile = true;
     }
 
     fn interrupt(&self, issue: &str) {
@@ -46,6 +53,16 @@ impl Signals {
 
     pub fn restore(&mut self, wake: Wake) {
         if let Some(pending) = self.pending.get_mut(&wake.task.issue) {
+            let mut seen: HashSet<_> = wake.github.iter().map(|m| m.id.clone()).collect();
+            pending.github.retain(|m| seen.insert(m.id.clone()));
+            if !pending.reconcile
+                && pending.github.is_empty()
+                && pending.comments.is_subset(&wake.comments)
+                && !pending.session_created
+            {
+                pending.task = wake.task;
+            }
+            pending.reconcile |= wake.reconcile;
             pending.comments.extend(wake.comments);
             pending.github.splice(..0, wake.github);
             pending.session_created |= wake.session_created;
@@ -67,7 +84,8 @@ impl Engine {
         self.github_events.clone()
     }
 
-    pub(super) async fn route_github(&self, event: GithubNotification) -> Result<()> {
+    pub(super) async fn route_github(&self, event: impl Borrow<GithubNotification>) -> Result<()> {
+        let event = event.borrow();
         for j in self.store.jobs().await?.into_iter().filter(|j| {
             !j.cleaned && j.phase != Merged && j.remote.eq_ignore_ascii_case(&event.repository)
         }) {
@@ -94,23 +112,34 @@ impl Engine {
                         if signals.stopped.contains(&j.issue.id) {
                             continue;
                         }
-                        let wake = signals.wake(&j.issue, true);
+                        let wake = signals.pending(&j.issue, true);
                         if wake.github.iter().any(|m| m.id == message.id) {
                             continue;
                         }
                         wake.github.push(message.clone());
+                        wake.task.refresh();
                         signals.steering.get(&j.issue.id).cloned()
                     };
-                    if let Some(turn) = turn
-                        && self.tracker.issue(&j.issue.id).await?.is_some_and(|issue| {
-                            self.scoped(&issue, repo)
-                                && self.states[&repo.linear_team_id].actionable(&issue.state)
-                        })
-                        && self
-                            .git
-                            .authorize_message(repo, *number, &mut message)
-                            .await?
-                    {
+                    let Some(turn) = turn else { continue };
+                    // The wake already owns this message if live steering fails.
+                    let authorized = async {
+                        Ok::<_, Fault>(
+                            self.tracker.issue(&j.issue.id).await?.is_some_and(|issue| {
+                                self.scoped(&issue, repo)
+                                    && self.states[&repo.linear_team_id].actionable(&issue.state)
+                            }) && self
+                                .git
+                                .authorize_message(repo, *number, &mut message)
+                                .await?,
+                        )
+                    }
+                    .await;
+                    if let Err(error) = authorized {
+                        warn!(error = %self.clean(&error.to_string()), "Could not steer with GitHub message");
+                        if matches!(error, Fault::RateLimited(_)) {
+                            return Err(error.into());
+                        }
+                    } else if matches!(authorized, Ok(true)) {
                         message.authorized = true;
                         if let Some(pending) = self
                             .signals
@@ -135,8 +164,8 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) async fn route(&self, event: IssueNotification) -> Result<()> {
-        match event {
+    pub(super) async fn route(&self, event: impl Borrow<IssueNotification>) -> Result<()> {
+        match event.borrow() {
             IssueNotification::IssueChanged {
                 issue,
                 removed,
@@ -144,7 +173,10 @@ impl Engine {
                 human_routing_change,
             } => {
                 let job = self.store.checkpoint(&issue.id).await?;
-                let removed = removed || issue.archived_at.is_some();
+                let removed = *removed || issue.archived_at.is_some();
+                if removed || *state_changed {
+                    self.wake_dependents(&issue.id).await?;
+                }
                 let repo = self.cfg.repositories.iter().find(|r| {
                     !removed
                         && issue.delegate_id.as_deref() == Some(self.tracker.actor_id())
@@ -159,7 +191,7 @@ impl Engine {
                     if active.is_none_or(|r| job.as_ref().is_some_and(|j| j.repository != r.key)) {
                         signals.interrupt(&issue.id);
                     }
-                    if human_routing_change
+                    if *human_routing_change
                         && active
                             .is_some_and(|r| self.states[&r.linear_team_id].todo == issue.state_id)
                     {
@@ -170,21 +202,21 @@ impl Engine {
                             signals.wake(&job.issue, true);
                         }
                         false
-                    } else if (active.is_some() && !signals.stopped.contains(&issue.id)
-                        || signals.active.contains_key(&issue.id))
-                        && !signals.pending.contains_key(&issue.id)
+                    } else if active.is_some() && !signals.stopped.contains(&issue.id)
+                        || signals.active.contains_key(&issue.id)
                     {
+                        let queued = !signals.pending.contains_key(&issue.id);
                         signals.wake(
                             &Issue {
                                 id: issue.id.clone(),
-                                identifier: issue.identifier,
+                                identifier: issue.identifier.clone(),
                                 priority: issue.priority as u32,
-                                created: issue.created_at,
+                                created: issue.created_at.clone(),
                                 ..Default::default()
                             },
                             false,
                         );
-                        active.is_some() && !signals.active.contains_key(&issue.id)
+                        queued && active.is_some() && !signals.active.contains_key(&issue.id)
                     } else {
                         false
                     }
@@ -193,38 +225,34 @@ impl Engine {
                     self.report_thought(&issue.id, "Issue accepted and queued.", false)
                         .await;
                 }
-                if removed || state_changed {
-                    self.wake_dependents(&issue.id).await?;
-                }
             }
             IssueNotification::SessionCreated { issue_id } => {
-                let job = self.store.checkpoint(&issue_id).await?;
+                let job = self.store.checkpoint(issue_id).await?;
                 let fallback = Issue {
-                    id: issue_id,
+                    id: issue_id.clone(),
                     ..Default::default()
                 };
                 let issue = job.as_ref().map_or(&fallback, |j| &j.issue);
-                self.signals
-                    .lock()
-                    .unwrap()
-                    .wake(issue, job.is_some())
-                    .session_created = true;
+                let mut signals = self.signals.lock().unwrap();
+                let wake = signals.pending(issue, job.is_some());
+                wake.task.refresh();
+                wake.session_created = true;
             }
             IssueNotification::SessionPrompted { issue_id, prompt } => {
-                let issue = self.tracker.issue(&issue_id).await?;
+                let issue = self.tracker.issue(issue_id).await?;
                 let valid = issue.as_ref().is_some_and(|issue| {
                     issue.assignee.as_deref() == Some(&prompt.author_id)
                         && self.cfg.repositories.iter().any(|r| {
                             self.scoped(issue, r)
                                 && self.states[&r.linear_team_id].actionable(&issue.state)
                         })
-                        && !self.signals.lock().unwrap().stopped.contains(&issue_id)
+                        && !self.signals.lock().unwrap().stopped.contains(issue_id)
                 });
                 let body = if !valid {
                     "Use the Linear issue discussion for requirements and clarification."
                 } else if !self
                     .tracker
-                    .recover_session(&issue_id, &prompt.session_id)
+                    .recover_session(issue_id, &prompt.session_id)
                     .await?
                 {
                     "This session is no longer current. Use the latest Looma session on the issue."
@@ -242,17 +270,20 @@ impl Engine {
                 comment_id,
             } => {
                 info!(%issue_id, message_id = %comment_id, %author_id, origin = "issue_comment", "Human input received");
-                if let Some(job) = self.store.checkpoint(&issue_id).await?
+                if let Some(job) = self.store.checkpoint(issue_id).await?
                     && !job.cleaned
                     && job.phase != Merged
                 {
                     let mut signals = self.signals.lock().unwrap();
-                    if !signals.stopped.contains(&issue_id) {
-                        signals.wake(&job.issue, true).comments.insert((
-                            parent_id,
-                            author_id,
+                    if !signals.stopped.contains(issue_id) {
+                        let wake = signals.pending(&job.issue, true);
+                        if wake.comments.insert((
+                            parent_id.clone(),
+                            author_id.clone(),
                             comment_id.clone(),
-                        ));
+                        )) {
+                            wake.task.refresh();
+                        }
                         info!(%issue_id, message_id = %comment_id, origin = "issue_comment", "Human input queued");
                         return Ok(());
                     }
@@ -260,13 +291,13 @@ impl Engine {
                 info!(%issue_id, message_id = %comment_id, origin = "issue_comment", "Human input rejected for inactive issue");
             }
             IssueNotification::StopRequested { issue_id } => {
-                let job = self.store.checkpoint(&issue_id).await?;
+                let job = self.store.checkpoint(issue_id).await?;
                 let acknowledge = {
                     let mut signals = self.signals.lock().unwrap();
                     if !signals.stopped.insert(issue_id.clone()) {
                         return Ok(());
                     }
-                    signals.interrupt(&issue_id);
+                    signals.interrupt(issue_id);
                     if let Some(job) =
                         job.filter(|j| !j.cleaned && !matches!(j.phase, Merged | Cancelled))
                     {
@@ -279,11 +310,7 @@ impl Engine {
                 info!(%issue_id, "Stop requested in Linear");
                 if acknowledge {
                     self.tracker
-                        .activity(
-                            &issue_id,
-                            ActivityContent::Response { body: STOPPED },
-                            false,
-                        )
+                        .activity(issue_id, ActivityContent::Response { body: STOPPED }, false)
                         .await;
                 }
             }
@@ -308,43 +335,71 @@ impl Engine {
         mut events: mpsc::Receiver<IssueNotification>,
         mut github: mpsc::Receiver<GithubNotification>,
     ) {
+        enum Notification {
+            Linear(IssueNotification),
+            Github(GithubNotification),
+        }
+        let mut failed = Vec::new();
+        let mut unsaved_cooldown = 0;
         // A wake can arrive before Apalis releases the previous delivery key.
         let mut retry = tokio::time::interval(Duration::from_millis(250));
+        let period = Duration::from_secs(self.cfg.service.poll_interval_seconds);
         let mut maintenance =
-            tokio::time::interval(Duration::from_secs(self.cfg.service.poll_interval_seconds));
+            tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        // Run startup reconciliation before ordinary dispatch can spend a delivery budget.
+        let mut reconcile = true;
         loop {
-            let maintenance = tokio::select! {
-                _ = retry.tick() => false,
-                _ = maintenance.tick() => true,
-                Some(event) = events.recv() => {
-                    if let Err(error) = self.route(event).await {
-                        warn!(%error, "Could not route Linear webhook");
-                    }
-                    false
-                }
-                Some(event) = github.recv() => {
-                    if let Err(error) = self.route_github(event).await {
-                        warn!(%error, "Could not route GitHub webhook");
-                    }
-                    false
-                }
-            };
-            if let Err(error) = self.schedule(maintenance).await {
+            if let Err(error) = self.schedule(reconcile).await {
                 warn!(%error, "Could not schedule issue work");
+            }
+            let (maintenance, notifications) = tokio::select! {
+                _ = retry.tick() => {
+                    let notifications = if !failed.is_empty()
+                        && now() >= unsaved_cooldown
+                        && matches!(self.store.cooldown("control").await, Ok(None))
+                    {
+                        std::mem::take(&mut failed)
+                    } else {
+                        Vec::new()
+                    };
+                    (false, notifications)
+                }
+                _ = maintenance.tick() => (true, Vec::new()),
+                Some(event) = events.recv() => (false, vec![Notification::Linear(event)]),
+                Some(event) = github.recv() => (false, vec![Notification::Github(event)]),
+            };
+            reconcile = maintenance;
+            let mut notifications = notifications.into_iter();
+            while let Some(notification) = notifications.next() {
+                let result = match &notification {
+                    Notification::Linear(event) => self.route(event).await,
+                    Notification::Github(event) => self.route_github(event).await,
+                };
+                if let Err(error) = result {
+                    warn!(error = %self.clean(&error.to_string()), "Could not route webhook");
+                    match error.downcast_ref::<Fault>() {
+                        Some(Fault::RateLimited(after)) => {
+                            let until = self.control_deadline(*after);
+                            if let Err(error) = self.defer_control(until).await {
+                                warn!(%error, "Could not save routing cooldown");
+                                unsaved_cooldown = unsaved_cooldown.max(until);
+                            }
+                            failed.push(notification);
+                            failed.extend(notifications);
+                            break;
+                        }
+                        None | Some(Fault::Retry(..) | Fault::TurnRetry(..)) => {
+                            failed.push(notification);
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     }
 
     async fn schedule(&self, maintenance: bool) -> Result<()> {
-        let mut due: HashMap<_, _> = {
-            let signals = self.signals.lock().unwrap();
-            signals
-                .pending
-                .iter()
-                .filter(|(id, _)| !signals.active.contains_key(*id))
-                .map(|(id, wake)| (id.clone(), (wake.order.clone(), wake.task.clone())))
-                .collect()
-        };
+        let mut due = HashMap::new();
         if maintenance {
             for job in self.store.jobs().await? {
                 if !job.cleaned
@@ -357,25 +412,39 @@ impl Engine {
                         || job.pending.is_some()
                         || job.desired.is_some())
                 {
-                    due.entry(job.issue.id.clone()).or_insert_with(|| {
-                        (
-                            order(&job.issue, true),
-                            Dispatch {
-                                issue: job.issue.id,
-                            },
-                        )
-                    });
+                    due.insert(
+                        job.issue.id.clone(),
+                        (order(&job.issue, true), Dispatch::new(job.issue.id)),
+                    );
                 }
             }
         }
-        if due.is_empty() || self.store.cooldown("control").await?.is_some() {
+        if due.is_empty() && self.signals.lock().unwrap().pending.is_empty()
+            || self.store.cooldown("control").await?.is_some()
+        {
             return Ok(());
         }
-        let mut due: Vec<_> = due.into_values().collect();
-        due.sort_by(|(rank, _), (other, _)| rank.cmp(other));
-        let tasks: Vec<_> = due.into_iter().map(|(_, task)| task).collect();
         self.store
-            .enqueue(&tasks, self.cfg.workflow.max_transient_retries as usize + 1)
+            .enqueue(
+                || {
+                    let signals = self.signals.lock().unwrap();
+                    due.extend(
+                        signals
+                            .pending
+                            .iter()
+                            .filter(|(id, _)| !signals.active.contains_key(*id))
+                            .map(|(id, wake)| {
+                                (id.clone(), (wake.order.clone(), wake.task.clone()))
+                            }),
+                    );
+                    drop(signals);
+                    let mut due: Vec<_> = due.into_values().collect();
+                    due.sort_by(|(rank, _), (other, _)| rank.cmp(other));
+                    due.into_iter().map(|(_, task)| task).collect()
+                },
+                self.cfg.workflow.max_transient_retries as usize + 1,
+                maintenance,
+            )
             .await
     }
 }

@@ -7,7 +7,7 @@ impl Fixture {
         let issue = self.scenario().issue.id.clone();
         timeout(
             Duration::from_secs(8),
-            engine.advance(&Dispatch { issue }, false),
+            engine.advance(&Dispatch::new(issue), false),
         )
         .await
         .expect("issue delivery stalled")

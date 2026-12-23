@@ -18,6 +18,21 @@ const QUEUE: &str = "looma-issues-v3";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Dispatch {
     pub issue: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    wake_id: String,
+}
+
+impl Dispatch {
+    pub fn new(issue: String) -> Self {
+        Self {
+            issue,
+            wake_id: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        self.wake_id = uuid::Uuid::new_v4().to_string();
+    }
 }
 
 pub fn now() -> i64 {
@@ -113,23 +128,48 @@ impl Store {
         )
     }
 
-    pub(super) async fn enqueue(&self, tasks: &[Dispatch], attempts: usize) -> Result<()> {
-        let tasks = tasks
+    pub(super) async fn enqueue(
+        &self,
+        due: impl FnOnce() -> Vec<Dispatch>,
+        attempts: usize,
+        maintenance: bool,
+    ) -> Result<()> {
+        // An acknowledgement must not exhaust a row after we snapshot its wake.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let dispatches = due();
+        if dispatches.is_empty() {
+            tx.rollback().await?;
+            return Ok(());
+        }
+        let tasks = dispatches
             .iter()
             .enumerate()
             .map(|(index, task)| {
                 Ok(TaskBuilder::new(serde_json::to_vec(task)?)
                     .idempotency_key(task.issue.clone())
-                    .priority(tasks.len() - index)
+                    .priority(dispatches.len() - index)
                     .max_attempts(attempts)
                     .build())
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut tx = self.pool.begin().await?;
-        // The backend's unique key covers finished rows too. Release it only
-        // after Apalis acknowledges completion or exhausts delivery retries.
-        query("DELETE FROM Jobs WHERE job_type=? AND (status IN ('Done','Killed') OR (status='Failed' AND attempts>=max_attempts))")
-            .bind(QUEUE).execute(&mut *tx).await?;
+        query("DELETE FROM Jobs WHERE job_type=? AND status='Done'")
+            .bind(QUEUE)
+            .execute(&mut *tx)
+            .await?;
+        for (dispatch, task) in dispatches.iter().zip(&tasks) {
+            // A restored wake carries the same payload as its exhausted delivery.
+            query(
+                "DELETE FROM Jobs WHERE job_type=? AND idempotency_key=? AND
+                (status='Killed' OR (status='Failed' AND attempts>=max_attempts))
+                AND (? OR job<>?)",
+            )
+            .bind(QUEUE)
+            .bind(&dispatch.issue)
+            .bind(maintenance)
+            .bind(&task.args)
+            .execute(&mut *tx)
+            .await?;
+        }
         apalis_sqlite::queries::push_tasks(&mut tx, QUEUE, &tasks).await?;
         tx.commit().await?;
         Ok(())

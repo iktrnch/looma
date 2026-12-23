@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use apalis::prelude::{BackendExt, WorkerBuilder, WorkerBuilderExt};
-use events::Signals;
+use events::{Signals, Wake};
 use job::{Clarification, Job, Phase::*, spec};
 use serde_json::json;
 use std::{
@@ -157,13 +157,19 @@ impl Engine {
             })
             .collect()
     }
-    async fn defer(&self, source: &str, after: Option<u64>) -> Result<()> {
+    fn control_deadline(&self, after: Option<u64>) -> i64 {
         let delay = after
             .unwrap_or(self.cfg.service.poll_interval_seconds)
             .max(1);
-        let until = now().saturating_add(i64::try_from(delay).unwrap_or(i64::MAX));
-        warn!(source, until, "rate limited");
-        self.store.defer(source, until).await
+        // Round up so a whole-second deadline never shortens Retry-After.
+        now()
+            .saturating_add(i64::try_from(delay).unwrap_or(i64::MAX))
+            .saturating_add(1)
+    }
+
+    async fn defer_control(&self, until: i64) -> Result<()> {
+        warn!(until, "Control API rate limited");
+        self.store.defer("control", until).await
     }
     pub async fn run(&self, shutdown: CancellationToken) -> Result<()> {
         let worker = WorkerBuilder::new(format!("looma-{}", Uuid::new_v4()))
@@ -207,19 +213,30 @@ impl Engine {
             };
             active.insert(CancellationToken::new());
         }
-        let result = self.advance_job(task, continuous).await;
+        let mut wake = None;
+        let result = self.advance_job(task, continuous, &mut wake).await;
         let mut signals = self.signals.lock().unwrap();
         signals.active.remove(&task.issue);
         signals.steering.remove(&task.issue);
+        if let Some(mut wake) = wake {
+            // Apalis spent this delivery's budget on the wake it took.
+            wake.task = task.clone();
+            signals.restore(wake);
+        }
         result
     }
 
-    async fn advance_job(&self, task: &Dispatch, continuous: bool) -> Result<()> {
+    async fn advance_job(
+        &self,
+        task: &Dispatch,
+        continuous: bool,
+        wake: &mut Option<Wake>,
+    ) -> Result<()> {
         if self.store.cooldown("control").await?.is_some() {
             return Ok(());
         }
-        let mut next_wake = self.signals.lock().unwrap().pending.remove(&task.issue);
-        let session_created = next_wake.as_ref().is_some_and(|wake| wake.session_created);
+        *wake = self.signals.lock().unwrap().pending.remove(&task.issue);
+        let session_created = wake.as_ref().is_some_and(|wake| wake.session_created);
         let (mut job, repo) = match self.store.checkpoint(&task.issue).await? {
             Some(job) => {
                 let Some(repo) = self
@@ -228,12 +245,14 @@ impl Engine {
                     .iter()
                     .find(|r| r.key == job.repository)
                 else {
+                    *wake = None;
                     return Ok(());
                 };
                 if job.cleaned {
                     if session_created {
                         self.report_session(&job).await?;
                     }
+                    *wake = None;
                     return Ok(());
                 }
                 (job, repo)
@@ -266,16 +285,17 @@ impl Engine {
                         )
                         .await;
                     }
+                    *wake = None;
                     return Ok(());
                 };
-                if session_created {
-                    self.report_thought(&issue.id, "Issue accepted and queued.", false)
-                        .await;
-                }
-                next_wake = None;
                 let work = self.git.work(repo, &issue.id, &issue.identifier);
                 let job = Job::new(issue, repo, work);
                 self.store.save(&job).await?;
+                *wake = None;
+                if session_created {
+                    self.report_thought(&job.issue.id, "Issue accepted and queued.", false)
+                        .await;
+                }
                 info!(issue = %job.issue.identifier, repository = %repo.key, "Issue delivery started");
                 (job, repo)
             }
@@ -283,26 +303,23 @@ impl Engine {
         let states = &self.states[&repo.linear_team_id];
         loop {
             let phase = job.phase;
-            let wake = next_wake.take();
-            if let Err(error) = self.step(&mut job, repo, states, wake.as_ref()).await {
-                if matches!(
-                    error.downcast_ref::<Fault>(),
-                    Some(Fault::Retry(..) | Fault::RateLimited(_))
-                ) && let Some(wake) = wake
-                {
-                    self.signals.lock().unwrap().restore(wake);
-                }
-                return match error.downcast::<Fault>() {
-                    Ok(Fault::Changed | Fault::Cancelled) => Ok(()),
-                    Ok(Fault::RateLimited(after)) => self.defer("control", after).await,
-                    Ok(Fault::Block(reason)) if job.phase != Merged => {
-                        self.block_job(&mut job, repo, states, reason).await
+            if let Err(error) = self.step(&mut job, repo, states, wake.as_mut()).await {
+                match error.downcast::<Fault>() {
+                    Ok(Fault::Changed | Fault::Cancelled) => {}
+                    Ok(Fault::RateLimited(after)) => {
+                        return self.defer_control(self.control_deadline(after)).await;
                     }
-                    Ok(fault) => Err(fault.into()),
-                    Err(error) => Err(error),
-                };
+                    Ok(Fault::Block(reason)) if job.phase != Merged => {
+                        self.block_job(&mut job, repo, states, reason).await?;
+                    }
+                    Ok(fault) => return Err(fault.into()),
+                    Err(error) => return Err(error),
+                }
+                *wake = None;
+                return Ok(());
             }
             self.store.save(&job).await?;
+            *wake = None;
             if job.phase != phase {
                 info!(issue = %job.issue.identifier, from = ?phase, to = ?job.phase, "Workflow progressed");
             }
@@ -312,7 +329,7 @@ impl Engine {
             {
                 return Ok(());
             }
-            next_wake = self.signals.lock().unwrap().pending.remove(&task.issue);
+            *wake = self.signals.lock().unwrap().pending.remove(&task.issue);
         }
     }
 
