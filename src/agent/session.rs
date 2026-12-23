@@ -5,10 +5,11 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::{
     sync::{Mutex as AsyncMutex, mpsc, oneshot, watch},
-    time::{Instant, sleep_until},
+    time::{Instant, sleep_until, timeout},
 };
 
 type Quota = Arc<Mutex<HashMap<Option<String>, RateLimitSnapshot>>>;
@@ -40,6 +41,8 @@ impl Codex {
 #[async_trait]
 impl Runner for Codex {
     async fn execute(&self, mut request: Request) -> Result<Run> {
+        let deadline = Instant::now() + request.timeout;
+        let cancel = request.cancel.clone();
         let slot = self
             .sessions
             .lock()
@@ -47,43 +50,78 @@ impl Runner for Codex {
             .entry(request.sandbox_id.clone())
             .or_default()
             .clone();
-        let mut session = slot.lock().await;
-        let deadline = Instant::now() + request.timeout;
-        let cancel = request.cancel.clone();
+        let stop = async {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Fault::Cancelled,
+                _ = sleep_until(deadline) => Fault::TurnRetry("Codex turn deadline".into(), None),
+            }
+        };
+        tokio::pin!(stop);
+        let mut session = tokio::select! {
+            biased;
+            fault = &mut stop => return Err(fault),
+            session = slot.lock() => session,
+        };
+        if session
+            .as_ref()
+            .is_some_and(|session| session.events.is_closed())
+        {
+            session.take().unwrap().close().await;
+        }
+
+        let mut connecting = None;
         let result = tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(Fault::Cancelled),
-            _ = sleep_until(deadline) => Err(Fault::TurnRetry("Codex turn deadline".into(), None)),
+            fault = &mut stop => Err(fault),
             result = async {
-                if session.as_ref().is_none_or(|session| session.events.is_closed()) {
-                    if let Some(previous) = session.take() {
-                        previous.close().await;
-                    }
+                if session.is_none() {
                     // The REST API identifies sandboxes by UUID. Local sbx exec uses the name.
                     let name = self.sandbox.inspect(&request.sandbox_id).await?
                         .and_then(|sandbox| sandbox.display_name)
                         .filter(|name| !name.is_empty())
                         .ok_or_else(|| Fault::Block("saved sandbox is missing or has no display name".into()))?;
-                    let (server, messages) = CodexAppServer::spawn_at(&name, Some(self.sandbox.socket()), &self.launcher).await.map_err(rpc)?;
+                    let command = CodexAppServer::command(&name, Some(self.sandbox.socket()), &self.launcher);
+                    let (connection, messages) = CodexAppServer::launch(command).map_err(rpc)?;
+                    let server_info = CodexAppServer::initialize(connecting.insert(connection)).await.map_err(rpc)?;
+                    let server = CodexAppServer { connection: connecting.take().unwrap(), server_info };
                     *session = Some(Session::new(server, messages, self.quota.clone()));
                 }
                 session.as_mut().unwrap().execute(&mut request).await
             } => result
         };
+        let result = if result.is_ok() && cancel.is_cancelled() {
+            Err(Fault::Cancelled)
+        } else {
+            result
+        };
+        if let Some(connection) = connecting {
+            let _ = connection.shutdown().await;
+        }
         if result.is_err()
-            && let Some(session) = session.take()
+            && let Some(mut session) = session.take()
         {
+            if matches!(result, Err(Fault::Cancelled))
+                && let Some(active) = session.active.take()
+            {
+                let _ = timeout(
+                    Duration::from_secs(1),
+                    session.server.interrupt_turn(active),
+                )
+                .await;
+            }
             session.close().await;
         }
         result
     }
 
     async fn close(&self, sandbox_id: &str) {
-        let slot = self.sessions.lock().unwrap().remove(sandbox_id);
-        if let Some(slot) = slot
-            && let Some(session) = slot.lock().await.take()
-        {
-            session.close().await;
+        let slot = self.sessions.lock().unwrap().get(sandbox_id).cloned();
+        if let Some(slot) = slot {
+            let mut session = slot.lock().await;
+            if let Some(session) = session.take() {
+                session.close().await;
+            }
         }
     }
 
@@ -97,6 +135,7 @@ struct Session {
     threads: HashSet<String>,
     events: mpsc::Receiver<CodexMessage>,
     activity: watch::Receiver<Instant>,
+    active: Option<TurnInterruptParams>,
 }
 
 impl Session {
@@ -146,6 +185,7 @@ impl Session {
             threads: HashSet::new(),
             events,
             activity,
+            active: None,
         }
     }
 
@@ -274,13 +314,19 @@ impl Session {
         marker: String,
         previous: Option<Turn>,
     ) -> Result<String> {
-        let mut turn_id = previous.as_ref().map(|turn| turn.id.clone());
         let mut output = previous.as_ref().and_then(final_answer);
-        if let Some(previous) = previous
-            && previous.status != TurnStatus::InProgress
-        {
-            return completed(&previous, output);
-        }
+        let identify = |turn: Turn, active: &mut Option<_>| {
+            *active = (turn.status == TurnStatus::InProgress).then(|| TurnInterruptParams {
+                thread_id: thread.into(),
+                turn_id: turn.id.clone(),
+            });
+            turn.id
+        };
+        let mut turn_id = match previous {
+            Some(turn) if turn.status != TurnStatus::InProgress => return completed(&turn, output),
+            Some(turn) => Some(identify(turn, &mut self.active)),
+            None => None,
+        };
 
         let start = self.server.start_turn(TurnStartParams {
             thread_id: thread.into(),
@@ -300,7 +346,7 @@ impl Session {
             tokio::select! {
                 response = &mut start, if starting => {
                     let turn = response.map_err(rpc)?.turn;
-                    turn_id = Some(turn.id);
+                    turn_id = Some(identify(turn, &mut self.active));
                     starting = false;
                 }
                 Some(input) = async { steering.as_mut()?.recv().await }, if !starting && early.is_empty() && steering.is_some() && output.is_none() => {
@@ -334,7 +380,7 @@ impl Session {
                 } => match message {
                     None => return Err(Fault::Retry("Codex App Server disconnected".into(), None)),
                     Some(CodexMessage::Event(CodexEvent::TurnStarted(event))) if event.thread_id == thread && starting => {
-                        turn_id = Some(event.turn.id);
+                        turn_id = Some(identify(event.turn, &mut self.active));
                     }
                     Some(CodexMessage::Event(CodexEvent::ItemCompleted(event))) if event.thread_id == thread && turn_id.is_none() => {
                         early.push_back(CodexEvent::ItemCompleted(event));
@@ -353,6 +399,7 @@ impl Session {
                         }
                     }
                     Some(CodexMessage::Event(CodexEvent::TurnCompleted(event))) if event.thread_id == thread && turn_id.as_ref() == Some(&event.turn.id) => {
+                        self.active = None;
                         if event.turn.status == TurnStatus::Completed && output.is_none() && final_answer(&event.turn).is_none() {
                             let history = self.server.read_thread(ThreadReadParams { thread_id: thread.into(), include_turns: true }).await.map_err(rpc)?;
                             output = history.thread.turns.iter().find(|turn| turn.id == event.turn.id).and_then(final_answer);

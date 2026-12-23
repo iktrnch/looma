@@ -563,6 +563,13 @@ async fn active_cancellation_releases_the_session_and_other_sandboxes_progress_i
             .unwrap(),
         Err(Fault::Cancelled)
     ));
+    let interrupted = trace(&dir, "turn/interrupt");
+    assert_eq!(interrupted.len(), 1);
+    assert_eq!(
+        interrupted[0]["params"],
+        json!({"threadId":"developer","turnId":"turn-1"})
+    );
+    assert_eq!(trace(&dir, "unanswered-tool").len(), 1);
     let (mut req, events) = request(&dir, Role::Developer, "recovered worker");
     req.resume = Some("developer".into());
     assert_eq!(

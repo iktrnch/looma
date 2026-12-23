@@ -650,6 +650,13 @@ elif mode == "runner":
                     trace("unanswered-tool", sandbox=sandbox)
                     sys.exit(0)
                 reply = json.loads(wire)
+                if reply.get("method") == "turn/interrupt":
+                    assert reply["params"] == ids, reply
+                    trace("turn/interrupt", sandbox=sandbox, params=reply["params"])
+                    rejected(reply, "fixture cannot interrupt the held tool")
+                    assert sys.stdin.read() == ""
+                    trace("unanswered-tool", sandbox=sandbox)
+                    sys.exit(0)
                 assert reply["id"] == "held-tool" and reply["result"]["success"]
             if prompt == "silent":
                 assert sys.stdin.read() == ""
