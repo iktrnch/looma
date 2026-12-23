@@ -2,7 +2,7 @@ use super::{Request, Role, Run, RunEvent, Runner, codex::*, sandbox::Sandbox};
 use crate::engine::types::{Fault, Result};
 use async_trait::async_trait;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -291,6 +291,7 @@ impl Session {
         });
         tokio::pin!(start);
         let mut starting = turn_id.is_none();
+        let mut early = VecDeque::new();
         let mut steering = request.steering.take();
         let mut reported_edit = false;
         let started_at = Instant::now();
@@ -302,7 +303,7 @@ impl Session {
                     turn_id = Some(turn.id);
                     starting = false;
                 }
-                Some(input) = async { steering.as_mut()?.recv().await }, if !starting && steering.is_some() && output.is_none() => {
+                Some(input) = async { steering.as_mut()?.recv().await }, if !starting && early.is_empty() && steering.is_some() && output.is_none() => {
                     let expected_turn_id = turn_id.as_ref().unwrap();
                     tracing::info!(issue = %request.issue, thread, turn_id = %expected_turn_id, message_id = %input.id, "Codex steering requested");
                     let steer = self.server.steer_turn(TurnSteerParams {
@@ -324,10 +325,22 @@ impl Session {
                         return Err(Fault::TurnRetry("Codex idle deadline".into(), None));
                     }
                 }
-                message = self.events.recv() => match message {
+                message = async {
+                    if turn_id.is_some() && let Some(event) = early.pop_front() {
+                        Some(CodexMessage::Event(event))
+                    } else {
+                        self.events.recv().await
+                    }
+                } => match message {
                     None => return Err(Fault::Retry("Codex App Server disconnected".into(), None)),
                     Some(CodexMessage::Event(CodexEvent::TurnStarted(event))) if event.thread_id == thread && starting => {
                         turn_id = Some(event.turn.id);
+                    }
+                    Some(CodexMessage::Event(CodexEvent::ItemCompleted(event))) if event.thread_id == thread && turn_id.is_none() => {
+                        early.push_back(CodexEvent::ItemCompleted(event));
+                    }
+                    Some(CodexMessage::Event(CodexEvent::TurnCompleted(event))) if event.thread_id == thread && turn_id.is_none() => {
+                        early.push_back(CodexEvent::TurnCompleted(event));
                     }
                     Some(CodexMessage::Event(CodexEvent::ItemCompleted(event))) if event.thread_id == thread && turn_id.as_ref() == Some(&event.turn_id) => {
                         if let Some(text) = answer(&event.item) {

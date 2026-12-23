@@ -270,6 +270,7 @@ async fn run(
     let stdout = child.stdout.take().expect("piped Codex stdout");
     let reason = tokio::select! {
         () = stop.cancelled() => "connection shut down".into(),
+        () = messages.closed() => "incoming message stream was dropped".into(),
         result = read_frames(stdout, &writer, &messages) => match result {
             Ok(()) => "stdout closed".into(),
             Err(error) => format!("{error:#}"),
