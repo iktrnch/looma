@@ -1,0 +1,75 @@
+vars: {d2-config: {layout-engine: tala}}
+direction: right
+classes: {
+  good: {style: {stroke: "#187651"; font-color: "#135e41"}}
+  recover: {style: {stroke: "#a86609"; font-color: "#855104"}}
+  stopped: {style: {stroke: "#ad3142"; font-color: "#8e2534"}}
+  wait: {style: {stroke: "#6d7c8a"; stroke-dash: 4}}
+}
+
+claimed: Claimed {left: 0; top: 270}
+dev: Developing {left: 260; top: 270}
+publish: Publishing {left: 605; top: 270}
+ci: AwaitingCI {left: 880; top: 270}
+review: Reviewing {left: 865; top: 20}
+ready: ReadyForHuman {left: 1195; top: 270}
+human: WaitingForHuman {left: 430; top: 20; style.fill: "#fff4da"}
+blocked: Blocked {left: 875; top: 550; style.fill: "#fdecef"}
+cancelled: Cancelled {left: 180; top: 550; style.fill: "#fdecef"}
+merged: Merged {left: 1510; top: 270; style.fill: "#e1f4e9"}
+
+# Claimed is entered after validating a scoped, delegated, actionable Issue.
+claimed -> dev: "Blockers cleared" {class: good}
+dev -> publish: "Candidate · new PR head" {class: good}
+publish -> ci: "Draft Pr published" {class: good}
+ci -> review: "Passed · approval needed" {class: good}
+review -> ci: "Pass · review posted" {class: good}
+ci -> ready: "Passed + approved" {class: good}
+ready -> merged: "Pr.merged" {class: good}
+
+# Waiting and recovery
+claimed -> claimed: "Unfinished blocker · wait" {class: wait}
+dev -> dev: "CommentChanged · rework\nTurnRetry / cooldown · retry or wait" {class: recover}
+dev -> ci: "Candidate · same PR head" {class: recover}
+dev -> human: "NeedsInput · post question" {class: recover}
+human -> human: "No eligible reply · hold feedback" {class: wait}
+human -> dev: "Assignee reply · save answer" {class: recover}
+human -> ci: "Reply · resume CI discussion" {class: recover}
+human -> review: "Reply · resume review discussion" {class: recover}
+human -> ready: "Reply · resume ready discussion" {class: recover}
+publish -> publish: "Retry / Changed · rediscover" {class: recover}
+ci -> ci: "Pending checks / unknown mergeability" {class: wait}
+ci -> dev: "Failed checks · budget remains" {class: recover}
+review -> dev: "Fail posted · budget remains" {class: recover}
+review -> ci: "Evidence stale" {class: recover}
+review -> publish: "Missing PR / unpublished candidate" {class: recover}
+ready -> ci: "Pending / stale notice" {class: recover}
+ready -> review: "Passed · approval stale" {class: recover}
+ready -> dev: "CI failure · budget remains\nCommentChanged / requeue" {class: recover}
+ready -> ready: "Matching evidence · stay ready" {class: wait}
+blocked -> dev: "Requeue / legacy Retry" {class: recover}
+blocked -> ci: "External head · synchronized" {class: recover}
+cancelled -> dev: "Active wake · resume" {class: recover}
+cancelled -> human: "Restore saved clarification" {class: recover}
+
+dev -> blocked: "Failed / invalid output / Block" {class: stopped}
+publish -> blocked: "Candidate or PR invalid" {class: stopped}
+ci -> blocked: "Behind / conflict / timeout\nCI budget exhausted" {class: stopped}
+review -> blocked: "Invalid review / budget exhausted" {class: stopped}
+dev -> cancelled: "StopRequested / issue inactive" {class: stopped}
+blocked -> blocked: "No eligible restart · report or wait" {class: wait}
+cancelled -> cancelled: "Inactive / no wake · retain workspace" {class: wait}
+merged -> merged: "Done → cleanup\nElse retain workspace" {class: good}
+
+# Shared transition rules avoid repeating arrows with the same guard.
+shared: "SHARED TRANSITIONS\nStopRequested or inactive Issue → Cancelled\nBlocking fault / Linear Blocked / PR closed → Blocked\nObserved merge, including early merge → Merged\nAdmissible requeue or material issue change → Developing\nChanged open PR head + successful sync → AwaitingCI" {
+  left: 163; top: 735
+  width: 465
+  style.fill: "#f8fafc"
+}
+
+discussion: "PR DISCUSSION · AwaitingCI / Reviewing / ReadyForHuman\nSame candidate → stay · changed → Publishing or AwaitingCI\nNeedsInput → WaitingForHuman · Failed → Blocked" {
+  left: 828; top: 735
+  width: 460
+  style.fill: "#fff4da"
+}

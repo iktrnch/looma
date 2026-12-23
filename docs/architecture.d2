@@ -1,0 +1,38 @@
+vars: {d2-config: {layout-engine: tala}}
+direction: down
+
+classes: {
+  module: {width: 460; style: {fill: "#e8f1fa"; stroke: "#3b6188"}}
+  system: {style: {fill: "#f8fafc"; stroke: "#a2b1c2"}}
+}
+
+linear: "linear\nPOST /webhooks/linear → IssueNotification or ignored\nIssueChanged · CommentChanged\nSessionCreated · SessionPrompted · StopRequested\nHTTP 200 accepted/ignored · 404 invalid · 503 retry\n\nTracker · issue/team/thread/author IDs\n→ Issue? · states · comments · authorized reply?\nMarker + body → comment ID\nComment ID → reaction attempt\nExpected + target state → guarded update\nSession/issue + Thought / Action / Elicitation /\nResponse / Error → absent / sent / failed\nLinearError: Block / Retry / RateLimited / Changed" {class: module}
+
+engine: "engine\nIssueNotification · GithubNotification\n→ claim, wake, steer, cancel or ignore\n\nRunEvent → save thread, forward progress,\nacknowledge steering or respond to tool\n\nDevelopment: Candidate / NeedsInput / Failed\nReview: Pass / Fail\nPr and Fault → checkpoint, rework, ready, block, merge" {class: module}
+
+git: "git\nPOST /webhooks/github → GithubNotification or ignored\nPull(PR) · Checks(SHA) · Discussion(PR, Message)\nHTTP 200 accepted/ignored · 400 malformed\n404 invalid signature · 503 handoff unavailable\n\nWorkspace · Repo + issue/Work → Work or unit\nProvision, prepare, synchronize, stop, cleanup\nCommit or verify → Candidate(head, base, diff)\n\nPR · Repo + Work + PR/head → Pr? or unit\nPr: head/base, mergeability, draft/closed/merged\nObserve, push with lease, publish draft, change readiness\nReview + marker → native review · merge SHA → ancestry\n\nDiscussion · Message (comment/inline/review)\n→ authorized? · optional reply and reaction\nFault: Block / Retry / RateLimited / Changed" {class: module}
+
+agent: "agent\nRunner · Request → Run or Fault\nDeveloper / Reviewer · start / resume / recover\nSteering, cancellation, time limits and quota\n\nRunEvent · Thread · Tool · FilesChanged · Steered\nRun → thread ID + structured output\n\nSandbox · credential, name/ID, mixins, command, files\n→ sandbox ID/info, Exec, bytes or Fault" {class: module}
+
+linear_api: Linear {class: system}
+github: GitHub {class: system}
+sandbox: Docker Sandboxes {class: system}
+codex: Codex App Server {class: system}
+sqlite: SQLite {shape: cylinder; class: system}
+
+linear_api -> linear: "Issue / Comment / AgentSession webhooks\nCreate, change, remove / prompt or stop"
+linear -> linear_api: "OAuth and GraphQL reads/writes\nIssue status, comments, reactions, activities"
+linear -> engine: "IssueNotification"
+engine -> linear: "Tracker · issue state and discussion\nWrite status, comment, reaction or activity"
+github -> git: "PR synchronize/close · check run/suite/status\nNew comment/inline comment · submitted review"
+git -> github: "PR, CI and permission reads\nGit fetch/push · PR/review/discussion writes"
+git -> engine: "GithubNotification"
+engine -> git: "Repo / Work / Candidate / Pr / Review\nChecks: Pending / Passed / Failed / Behind"
+engine -> agent: "Request / Steering / cancel or close\nProgress tool response"
+agent -> engine: "Run · RunEvent · quota snapshot\nBlock / Retry / TurnRetry\nCancelled / ThreadMissing / RateLimited"
+git -> agent: "Sandbox lifecycle · Exec · file transfer"
+agent -> sandbox: "Lifecycle / operations · command · file transfer\n→ status, Exec, bytes or Fault"
+agent -> codex: "Thread start/resume/read · turn start/steer\nTool response · session close"
+codex -> agent: "Turn started/completed · item completion\nCompleted / Interrupted / Failed / InProgress\nTool request · quota · protocol fault"
+linear -> sqlite: "Read/write issue ↔ session association"
+engine -> sqlite: "Read/write checkpoint and cooldown\nApalis issue delivery and acknowledgement"
