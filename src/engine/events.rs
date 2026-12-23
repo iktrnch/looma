@@ -19,6 +19,7 @@ pub(super) struct Wake {
     pub task: Dispatch,
     order: (u32, bool, String, String),
     reconcile: bool,
+    pub requeue: bool,
     pub session_created: bool,
     pub comments: HashSet<(Option<String>, String, String)>,
     pub github: Vec<Message>,
@@ -32,6 +33,7 @@ impl Signals {
                 task: Dispatch::new(issue.id.clone()),
                 order: order(issue, known),
                 reconcile: false,
+                requeue: false,
                 session_created: false,
                 comments: HashSet::new(),
                 github: Vec::new(),
@@ -39,10 +41,11 @@ impl Signals {
         })
     }
 
-    fn wake(&mut self, issue: &Issue, known: bool) {
+    fn wake(&mut self, issue: &Issue, known: bool) -> &mut Wake {
         let wake = self.pending(issue, known);
         wake.task.refresh();
         wake.reconcile = true;
+        wake
     }
 
     fn interrupt(&self, issue: &str) {
@@ -63,6 +66,7 @@ impl Signals {
                 pending.task = wake.task;
             }
             pending.reconcile |= wake.reconcile;
+            pending.requeue |= wake.requeue;
             pending.comments.extend(wake.comments);
             pending.github.splice(..0, wake.github);
             pending.session_created |= wake.session_created;
@@ -101,7 +105,8 @@ impl Engine {
                     self.signals.lock().unwrap().wake(&j.issue, true);
                 }
                 Event::Discussion(number, message) if *number == pr.number && !pr.closed => {
-                    if j.github_handled.contains(&message.id)
+                    if j.explicitly_stopped()
+                        || j.github_handled.contains(&message.id)
                         || j.github_pending.iter().any(|m| m.id == message.id)
                     {
                         continue;
@@ -186,20 +191,21 @@ impl Engine {
                 });
                 let active =
                     repo.filter(|r| self.states[&r.linear_team_id].actionable(&issue.state_id));
+                let requeue = *state_changed
+                    && *human_routing_change
+                    && active
+                        .is_some_and(|r| self.states[&r.linear_team_id].todo == issue.state_id);
                 let queued = {
                     let mut signals = self.signals.lock().unwrap();
                     if active.is_none_or(|r| job.as_ref().is_some_and(|j| j.repository != r.key)) {
                         signals.interrupt(&issue.id);
                     }
-                    if *human_routing_change
-                        && active
-                            .is_some_and(|r| self.states[&r.linear_team_id].todo == issue.state_id)
-                    {
+                    if requeue {
                         signals.stopped.remove(&issue.id);
                     }
                     if let Some(job) = job {
                         if !job.cleaned {
-                            signals.wake(&job.issue, true);
+                            signals.wake(&job.issue, true).requeue |= requeue;
                         }
                         false
                     } else if active.is_some() && !signals.stopped.contains(&issue.id)
@@ -273,6 +279,7 @@ impl Engine {
                 if let Some(job) = self.store.checkpoint(issue_id).await?
                     && !job.cleaned
                     && job.phase != Merged
+                    && !job.explicitly_stopped()
                 {
                     let mut signals = self.signals.lock().unwrap();
                     if !signals.stopped.contains(issue_id) {
@@ -292,16 +299,17 @@ impl Engine {
             }
             IssueNotification::StopRequested { issue_id } => {
                 let job = self.store.checkpoint(issue_id).await?;
+                if job.as_ref().is_some_and(|j| j.cleaned || j.phase == Merged) {
+                    return Ok(());
+                }
                 let acknowledge = {
                     let mut signals = self.signals.lock().unwrap();
                     if !signals.stopped.insert(issue_id.clone()) {
                         return Ok(());
                     }
                     signals.interrupt(issue_id);
-                    if let Some(job) =
-                        job.filter(|j| !j.cleaned && !matches!(j.phase, Merged | Cancelled))
-                    {
-                        signals.wake(&job.issue, true);
+                    if let Some(job) = job {
+                        signals.wake(&job.issue, true).requeue = false;
                         false
                     } else {
                         true

@@ -22,6 +22,9 @@ impl Engine {
             return Ok(());
         }
         self.store.save(j).await?;
+        if matches!(j.phase, Blocked | Cancelled) {
+            self.park(j).await?;
+        }
         // Cancellation can be reported even after Looma loses delegation.
         if j.phase != Cancelled {
             self.live(j, r).await?;
@@ -75,26 +78,36 @@ impl Engine {
         mut wake: Option<&mut Wake>,
     ) -> Result<()> {
         let session_created = wake.as_ref().is_some_and(|wake| wake.session_created);
-        let stopped = self.signals.lock().unwrap().stopped.contains(&j.issue.id);
-        let issue = if wake.is_some() && (!stopped || j.phase == Merged) {
+        let stop_requested = self.signals.lock().unwrap().stopped.contains(&j.issue.id);
+        let was_stopped = j.explicitly_stopped();
+        let issue = if wake.is_some() && (!stop_requested || was_stopped || j.phase == Merged) {
             self.tracker.issue(&j.issue.id).await?
         } else {
             Some(j.issue.clone())
         };
         let missing = issue.is_none();
         let issue = issue.unwrap_or_else(|| j.issue.clone());
-        if j.target != r.base_branch || j.remote != r.github_repo {
+        let mapping_changed = j.target != r.base_branch || j.remote != r.github_repo;
+        if mapping_changed && j.phase == Merged {
             return Err(block("repository mapping changed"));
         }
         let changed = issue.state != j.issue.state && j.desired.as_ref() != Some(&issue.state);
         let material = spec(&j.issue) != spec(&issue);
         let delegated = !missing && self.scoped(&issue, r);
+        let requeue_stopped = was_stopped
+            && !stop_requested
+            && !mapping_changed
+            && delegated
+            && issue.state == s.todo
+            && wake.as_ref().is_some_and(|wake| wake.requeue);
+        let stopped = stop_requested || was_stopped && !requeue_stopped;
         let inactive =
             stopped || !delegated || !s.actionable(&issue.state) && issue.state != s.blocked;
         j.issue = issue;
-        if inactive && !matches!(j.phase, Merged | Cancelled) {
-            self.park(j).await?;
+        if j.phase != Merged && (stop_requested && !was_stopped || inactive && j.phase != Cancelled)
+        {
             j.phase = Cancelled;
+            j.stopped = stopped;
             j.attempt = None;
             j.desired = None;
             let reason = if stopped {
@@ -106,36 +119,25 @@ impl Engine {
             };
             j.reason = Some(reason.into());
             j.notice(reason.into());
+            self.store.save(j).await?;
             info!(issue = %j.issue.identifier, reason, "Issue cancelled");
-        }
-        if j.phase == Cancelled {
-            if !inactive && wake.is_some() {
-                j.pending = None;
-            } else if j.pending.is_some() {
-                self.flush(j, r).await?;
-            } else if inactive && session_created {
-                self.report_session(j).await?;
-            }
         }
         let retry = session_created
             && j.phase == Blocked
             && j.reason.as_deref() == Some("rework produced no new commit");
-        if j.phase == Blocked && !changed && !retry && (j.pending.is_some() || j.desired.is_some())
-        {
-            return self.flush(j, r).await;
-        }
-        let observed = if j.phase == Merged || j.pr.is_none() && !j.published_attempt {
-            None
-        } else {
-            let known = j.pr.as_ref().map(|pr| pr.number);
-            match self.git.observe_pull_request(r, &j.work, known).await {
-                Err(error) if matches!(j.phase, Blocked | Cancelled) && !changed && !retry => {
-                    tracing::debug!(error = %error, "PR observation deferred");
-                    None
+        let observed =
+            if mapping_changed || j.phase == Merged || j.pr.is_none() && !j.published_attempt {
+                None
+            } else {
+                let known = j.pr.as_ref().map(|pr| pr.number);
+                match self.git.observe_pull_request(r, &j.work, known).await {
+                    Err(error) if matches!(j.phase, Blocked | Cancelled) && !changed && !retry => {
+                        tracing::debug!(error = %error, "PR observation deferred");
+                        None
+                    }
+                    observed => observed?,
                 }
-                observed => observed?,
-            }
-        };
+            };
         if let Some(pr) = observed {
             let merged = pr.merged;
             if j.phase == Publishing && j.head.as_ref() == Some(&pr.head) {
@@ -187,8 +189,30 @@ impl Engine {
             }
             return Ok(());
         }
+        if j.phase == Cancelled {
+            if !inactive && wake.is_some() && !was_stopped {
+                j.pending = None;
+            } else if j.pending.is_some() {
+                self.flush(j, r).await?;
+            } else if inactive && session_created {
+                self.report_session(j).await?;
+            }
+        }
         if inactive || j.phase == Cancelled && wake.is_none() {
             return Ok(());
+        }
+        if j.phase == Blocked
+            && (!changed && !retry || mapping_changed)
+            && (j.pending.is_some() || j.desired.is_some())
+        {
+            return self.flush(j, r).await;
+        }
+        if mapping_changed {
+            return if j.phase == Blocked {
+                Ok(())
+            } else {
+                Err(block("repository mapping changed"))
+            };
         }
         let remote_changed = j.pr.as_ref().is_some_and(|pr| {
             !pr.closed
@@ -210,7 +234,8 @@ impl Engine {
             }
             return Ok(());
         }
-        let requeue = retry
+        let requeue = requeue_stopped
+            || retry
             || (changed && j.issue.state == s.todo)
             || (changed
                 && j.issue.state == s.dev
@@ -247,6 +272,9 @@ impl Engine {
             }
             j.desired = Some(s.dev.clone());
             self.store.save(j).await?;
+            if let Some(wake) = &mut wake {
+                wake.requeue = false;
+            }
         }
         if let Some(wake) = wake.as_mut().filter(|wake| !wake.comments.is_empty())
             && matches!(
@@ -723,7 +751,6 @@ impl Engine {
                 j.notice(format!(
                     "Independent review requires intervention. See {link}."
                 ));
-                self.park(j).await?;
             }
         }
         self.store.save(j).await?;

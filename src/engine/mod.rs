@@ -309,7 +309,11 @@ impl Engine {
                     Ok(Fault::RateLimited(after)) => {
                         return self.defer_control(self.control_deadline(after)).await;
                     }
-                    Ok(Fault::Block(reason)) if job.phase != Merged => {
+                    Ok(Fault::Block(reason))
+                        if !matches!(job.phase, Cancelled | Merged)
+                            && (job.phase != Blocked
+                                || job.pending.is_none() && job.desired.is_none()) =>
+                    {
                         self.block_job(&mut job, repo, states, reason).await?;
                     }
                     Ok(fault) => return Err(fault.into()),
@@ -346,7 +350,6 @@ impl Engine {
         job.reason = Some(reason.clone());
         job.notice(format!("**Human input required**\n\n{reason}"));
         job.desired = Some(states.blocked.clone());
-        self.park(job).await?;
         self.flush(job, repo).await
     }
 }

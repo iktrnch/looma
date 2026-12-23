@@ -87,6 +87,98 @@ async fn a_stopped_checkpoint_does_not_resume_from_an_ordinary_event_after_resta
     );
     assert_eq!(f.scenario().publishes, 1);
     assert_eq!(f.scenario().attempt_ids.len(), 1);
+
+    engine
+        .route(comment_event(&issue_id, None, "human"))
+        .await
+        .unwrap();
+    engine
+        .route(IssueNotification::SessionCreated { issue_id })
+        .await
+        .unwrap();
+    let pr = draft.pr.unwrap();
+    engine
+        .route_github(f.github(Event::Checks(pr.head)))
+        .await
+        .unwrap();
+    f.deliver(&engine).await.unwrap();
+    assert_eq!(f.job().await.phase, Phase::Cancelled);
+    assert_eq!(f.scenario().attempt_ids.len(), 1);
+
+    {
+        let mut s = f.scenario();
+        let pr = s.pr.as_mut().unwrap();
+        pr.closed = true;
+        pr.merged = true;
+        pr.merge_sha = Some(pr.head.clone());
+    }
+    engine
+        .route_github(f.github(Event::Pull(pr.number)))
+        .await
+        .unwrap();
+    f.deliver(&engine).await.unwrap();
+    let merged = f.job().await;
+    assert_eq!(merged.phase, Phase::Merged);
+    assert!(merged.cleaned && !draft.work.path.exists());
+}
+
+#[tokio::test]
+async fn a_human_todo_move_requeues_a_stopped_checkpoint_after_restart() {
+    let f = Fixture::new().await;
+    let engine = f.start().await;
+    let draft = f.start_cycle(&engine, Phase::ReadyForHuman).await;
+    let issue_id = draft.issue.id.clone();
+    engine
+        .route(IssueNotification::StopRequested {
+            issue_id: issue_id.clone(),
+        })
+        .await
+        .unwrap();
+    f.deliver(&engine).await.unwrap();
+    drop(engine);
+
+    let engine = f.start().await;
+    engine
+        .route(IssueNotification::StopRequested { issue_id })
+        .await
+        .unwrap();
+    f.deliver(&engine).await.unwrap();
+    assert_eq!(
+        f.scenario()
+            .activities
+            .iter()
+            .filter(|activity| activity.contains("Stopped."))
+            .count(),
+        1
+    );
+
+    f.scenario().issue.state = state("Todo");
+    for (state_changed, human_routing_change) in [(true, false), (false, true), (true, true)] {
+        let IssueNotification::IssueChanged { issue, .. } = f.issue_event() else {
+            unreachable!()
+        };
+        engine
+            .route(IssueNotification::IssueChanged {
+                issue,
+                removed: false,
+                state_changed,
+                human_routing_change,
+            })
+            .await
+            .unwrap();
+        f.deliver(&engine).await.unwrap();
+        if !state_changed || !human_routing_change {
+            assert_eq!(f.job().await.phase, Phase::Cancelled);
+            assert_eq!(f.scenario().developers.len(), 1);
+        }
+    }
+    let resumed = f.deliver_until(&engine, Phase::ReadyForHuman).await;
+    assert_eq!(f.scenario().developers.len(), 2);
+    assert_eq!(resumed.work.path, draft.work.path);
+    assert_eq!(resumed.work.branch, draft.work.branch);
+    assert_eq!(resumed.session, draft.session);
+    assert_eq!(resumed.reviewer_thread, draft.reviewer_thread);
+    assert_eq!(resumed.pr.unwrap().number, draft.pr.unwrap().number);
 }
 
 #[tokio::test]

@@ -91,6 +91,8 @@ pub struct Job {
     pub remote: String,
     pub work: Work,
     pub phase: Phase,
+    #[serde(default)]
+    pub(super) stopped: bool,
     pub ci_rounds: u32,
     pub round: u32,
     pub reason: Option<String>,
@@ -138,6 +140,7 @@ impl Job {
             remote: r.github_repo.clone(),
             work,
             phase: Phase::Claimed,
+            stopped: false,
             ci_rounds: 0,
             round: 0,
             reason: None,
@@ -182,9 +185,15 @@ impl Job {
         self.pending_review = None;
         self.last_ready = None;
         self.phase = Phase::Developing;
+        self.stopped = false;
         self.reason = None;
         self.dev = None;
         self.since = 0;
+    }
+    pub(super) fn explicitly_stopped(&self) -> bool {
+        // Checkpoints written before the flag recorded Stop in the reason.
+        self.phase == Phase::Cancelled
+            && (self.stopped || self.reason.as_deref() == Some(super::events::STOPPED))
     }
     pub fn approved(&self, p: &Pr) -> bool {
         self.approved_spec.as_deref() == Some(&spec(&self.issue)) && self.ci_passed(p)

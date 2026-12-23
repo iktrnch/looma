@@ -102,13 +102,13 @@ async fn lost_sandbox_creation_and_start_responses_recover_one_worker_identity()
     assert!(f.scenario().attempt_ids.is_empty());
 }
 
-#[tokio::test]
-async fn a_parking_outage_does_not_discard_a_blocked_outcome() {
-    struct Worker {
-        running: bool,
-        stop_requests: usize,
-    }
-    let worker = Arc::new(Mutex::new(Worker {
+struct ParkingWorker {
+    running: bool,
+    stop_requests: usize,
+}
+
+fn parking_fixture() -> (Router, Arc<Mutex<ParkingWorker>>) {
+    let worker = Arc::new(Mutex::new(ParkingWorker {
         running: true,
         stop_requests: 0,
     }));
@@ -139,6 +139,12 @@ async fn a_parking_outage_does_not_discard_a_blocked_outcome() {
                 }
             }),
         );
+    (router, worker)
+}
+
+#[tokio::test]
+async fn a_parking_outage_does_not_discard_a_blocked_outcome() {
+    let (router, worker) = parking_fixture();
     let mut f = Fixture::new().await;
     let engine = f.start().await;
     let mut candidate = f.start_cycle(&engine, Phase::Publishing).await;
@@ -147,7 +153,10 @@ async fn a_parking_outage_does_not_discard_a_blocked_outcome() {
     f.store.save(&candidate).await.unwrap();
     drop(engine);
     // The old checkpoint's repository mapping can no longer be used.
-    f.cfg.repositories[0].github_repo = "example/new-repository".into();
+    let original_remote = std::mem::replace(
+        &mut f.cfg.repositories[0].github_repo,
+        "example/new-repository".into(),
+    );
     let engine = sandbox_engine(&f, router).await;
     let error = f.deliver(&engine).await.unwrap_err();
     assert!(
@@ -162,6 +171,25 @@ async fn a_parking_outage_does_not_discard_a_blocked_outcome() {
     }
     assert!(candidate.work.path.exists());
     assert_eq!(f.scenario().publishes, 0);
+
+    let guest = engine.git.clone();
+    drop(engine);
+    f.cfg.repositories[0].github_repo = original_remote;
+    let mut engine = f.start().await;
+    engine.git = guest;
+    f.scenario().fail_activity = Some("repository mapping changed");
+    let error = f.deliver(&engine).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<Fault>(),
+        Some(Fault::Retry(..))
+    ));
+    let parked = f.job().await;
+    assert_eq!(parked.phase, Phase::Blocked);
+    assert_eq!(
+        parked.pending.as_ref().unwrap().marker,
+        interrupted.pending.as_ref().unwrap().marker
+    );
+    assert_eq!(f.scenario().issue.state, state("Blocked"));
 
     f.deliver(&engine).await.unwrap();
     let blocked = f.job().await;
@@ -184,12 +212,70 @@ async fn a_parking_outage_does_not_discard_a_blocked_outcome() {
     );
     assert_eq!(blocked.phase, Phase::Blocked);
     assert_eq!(blocked.session, candidate.session);
+    assert_eq!(blocked.reviewer_thread, candidate.reviewer_thread);
     assert_eq!(blocked.work.sandbox, candidate.work.sandbox);
+    assert_eq!(blocked.work.path, candidate.work.path);
+    assert!(blocked.pending.is_none() && blocked.desired.is_none());
     assert_eq!(f.scenario().issue.state, state("Blocked"));
+    assert_eq!(
+        f.scenario()
+            .comments
+            .iter()
+            .filter(|c| c.body.contains("Human input required"))
+            .count(),
+        1
+    );
     assert_eq!(
         interrupted.phase,
         Phase::Blocked,
         "parking failure left the job eligible for publication after restart"
     );
     assert!(interrupted.pending.is_some());
+}
+
+#[tokio::test]
+async fn a_stopped_checkpoint_retries_parking_after_restart() {
+    let (router, worker) = parking_fixture();
+    let f = Fixture::new().await;
+    let engine = f.start().await;
+    let mut candidate = f.start_cycle(&engine, Phase::Publishing).await;
+    candidate.work.sandbox = Some("saved".into());
+    f.store.save(&candidate).await.unwrap();
+    drop(engine);
+
+    let engine = sandbox_engine(&f, router).await;
+    engine
+        .route(IssueNotification::StopRequested {
+            issue_id: candidate.issue.id.clone(),
+        })
+        .await
+        .unwrap();
+    let error = f.deliver(&engine).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<Fault>(),
+        Some(Fault::Retry(..))
+    ));
+    let stopped = f.job().await;
+    assert_eq!(stopped.phase, Phase::Cancelled);
+    assert!(stopped.pending.is_some());
+    assert!(worker.lock().unwrap().running);
+
+    let guest = engine.git.clone();
+    drop(engine);
+    let mut engine = f.start().await;
+    engine.git = guest;
+    f.deliver(&engine).await.unwrap();
+    engine.route(f.issue_event()).await.unwrap();
+    f.deliver(&engine).await.unwrap();
+    let stopped = f.job().await;
+    assert_eq!(stopped.phase, Phase::Cancelled);
+    assert!(stopped.pending.is_none());
+    assert_eq!(stopped.work.sandbox, candidate.work.sandbox);
+    assert_eq!(stopped.work.path, candidate.work.path);
+    assert_eq!(stopped.session, candidate.session);
+    assert_eq!(f.scenario().attempt_ids.len(), 1);
+    assert_eq!(f.scenario().publishes, 0);
+    let worker = worker.lock().unwrap();
+    assert_eq!(worker.stop_requests, 2);
+    assert!(!worker.running);
 }
