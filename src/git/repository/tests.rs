@@ -1,33 +1,12 @@
 use super::*;
-use std::{os::unix::fs::symlink, process::Command as Shell};
+use std::os::unix::fs::symlink;
 
 mod production;
 
-fn git_command(p: &Path) -> Shell {
-    let mut command = Shell::new("/usr/bin/git");
-    command
-        .current_dir(p)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args([
-            "-c",
-            "user.name=Tester",
-            "-c",
-            "user.email=test@example.com",
-            "-c",
-            "commit.gpgsign=false",
-        ]);
-    command
-}
+#[path = "../../../tests/fixtures/git.rs"]
+mod git_fixture;
+use git_fixture::{git, git_command};
 
-fn git(p: &Path, args: &[&str]) -> String {
-    let out = git_command(p).args(args).output().unwrap();
-    assert!(out.status.success(), "{:?}", out);
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
-}
 fn fixture() -> (TempDir, Git, Repo) {
     let tmp = tempfile::tempdir().unwrap();
     let remote = tmp.path().join("upstream");

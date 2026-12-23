@@ -75,7 +75,8 @@ impl Git {
 
     async fn fetch(&self, r: &Repo, path: &Path) -> Result<String> {
         let src = format!("refs/heads/{}", r.base_branch);
-        self.git(
+        self.git_remote(
+            r,
             path,
             &[
                 "fetch",
@@ -224,7 +225,8 @@ impl Git {
             self.clean(w).await? && (current == previous || current == head),
             "preserving unpublished workspace changes",
         )?;
-        self.git(
+        self.git_remote(
+            r,
             &w.path,
             &[
                 "fetch",
@@ -264,7 +266,8 @@ impl Git {
                 previous == expected,
                 "job branch changed or disappeared remotely",
             )?;
-            self.git(
+            self.git_remote(
+                r,
                 &w.path,
                 &[
                     "push",

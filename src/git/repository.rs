@@ -64,6 +64,7 @@ pub struct Git {
     timeout: Duration,
     guest: Option<guest::Guest>,
     forge: Arc<dyn Forge>,
+    local_remote: bool,
 }
 
 fn block(message: &str) -> Fault {
@@ -137,6 +138,7 @@ impl Git {
             timeout,
             guest: None,
             forge,
+            local_remote: false,
         }
     }
 
@@ -327,8 +329,6 @@ impl Git {
                 "-c",
                 "fetch.fsckObjects=true",
             ]);
-        #[cfg(test)]
-        cmd.args(["-c", "protocol.file.allow=always"]);
         cmd
     }
 
@@ -339,23 +339,23 @@ impl Git {
     }
 
     async fn git_remote(&self, r: &Repo, dir: &Path, args: &[&str]) -> Result<String> {
-        #[cfg(test)]
-        if !r.clone_url.starts_with("https://github.com/") {
-            return self.git(dir, args).await;
-        }
-        let auth = self.forge.git_authorization(r).await?;
         let mut cmd = self.command();
-        cmd.args([
-            "-c",
-            "protocol.https.allow=always",
-            "-c",
-            "http.followRedirects=false",
-            "-c",
-            "credential.helper=",
-        ])
-        .env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader")
-        .env("GIT_CONFIG_VALUE_0", auth);
+        if self.local_remote || (cfg!(test) && Path::new(&r.clone_url).is_absolute()) {
+            cmd.args(["-c", "protocol.file.allow=always"]);
+        } else {
+            let auth = self.forge.git_authorization(r).await?;
+            cmd.args([
+                "-c",
+                "protocol.https.allow=always",
+                "-c",
+                "http.followRedirects=false",
+                "-c",
+                "credential.helper=",
+            ])
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader")
+            .env("GIT_CONFIG_VALUE_0", auth);
+        }
         cmd.args(args);
         self.checked(cmd, dir, args[0], Stdio::null()).await
     }

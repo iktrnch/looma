@@ -42,14 +42,15 @@ impl CodexAppServer {
 
     /// Launch App Server in an existing sandbox and complete the handshake.
     pub async fn spawn(sandbox_name: &str) -> Result<(Self, CodexMessages), CodexError> {
-        Self::spawn_at(sandbox_name, None).await
+        Self::spawn_at(sandbox_name, None, Path::new("sbx")).await
     }
 
     pub(crate) async fn spawn_at(
         sandbox_name: &str,
         socket: Option<&Path>,
+        launcher: &Path,
     ) -> Result<(Self, CodexMessages), CodexError> {
-        let mut command = Command::new("sbx");
+        let mut command = Command::new(launcher);
         if let Some(socket) = socket {
             command.env(
                 "DOCKER_SANDBOXES_API",

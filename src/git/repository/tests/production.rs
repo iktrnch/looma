@@ -14,6 +14,10 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+#[path = "../../../../tests/fixtures/sandbox_http.rs"]
+mod sandbox_http;
+use sandbox_http::transfer_path;
+
 mod lifecycle;
 mod publication;
 
@@ -24,9 +28,8 @@ const WORKER_FS: &str = "/home/agent/workspace";
 
 fn daemon(tmp: &TempDir, router: Router) -> crate::agent::sandbox::Sandbox {
     let socket = tmp.path().join(SOCKET);
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     // Each #[tokio::test] owns the runtime and drops the server on teardown.
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    sandbox_http::serve(&socket, router);
     crate::agent::sandbox::Sandbox::new(&socket).unwrap()
 }
 
@@ -48,16 +51,6 @@ fn commit(path: &Path, name: &str, body: &str) -> String {
 fn exec(exit: i32, stdout: &str) -> String {
     json!({"exit_code":exit,"stdout":STANDARD.encode(stdout),"stderr":"","incomplete":false})
         .to_string()
-}
-
-fn transfer_path(uri: &Uri) -> String {
-    reqwest::Url::parse(&format!("http://localhost{uri}"))
-        .unwrap()
-        .query_pairs()
-        .find(|(name, _)| name == "path")
-        .unwrap()
-        .1
-        .into_owned()
 }
 
 fn uploaded_ref(tmp: &Path, bytes: &Bytes, reference: &str) -> String {

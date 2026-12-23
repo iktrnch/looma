@@ -3,6 +3,7 @@ use crate::engine::types::{Fault, Result};
 use async_trait::async_trait;
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 use tokio::{
@@ -15,14 +16,21 @@ type Slot = Arc<AsyncMutex<Option<Session>>>;
 
 pub struct Codex {
     sandbox: Sandbox,
+    launcher: PathBuf,
     sessions: Mutex<HashMap<String, Slot>>,
     quota: Quota,
 }
 
 impl Codex {
     pub fn new(sandbox: Sandbox) -> Self {
+        Self::with_launcher(sandbox, "sbx".into())
+    }
+
+    /// Select the executable implementing the sbx exec stdio interface.
+    pub fn with_launcher(sandbox: Sandbox, launcher: PathBuf) -> Self {
         Self {
             sandbox,
+            launcher,
             sessions: Mutex::default(),
             quota: Arc::default(),
         }
@@ -56,7 +64,7 @@ impl Runner for Codex {
                         .and_then(|sandbox| sandbox.display_name)
                         .filter(|name| !name.is_empty())
                         .ok_or_else(|| Fault::Block("saved sandbox is missing or has no display name".into()))?;
-                    let (server, messages) = CodexAppServer::spawn_at(&name, Some(self.sandbox.socket())).await.map_err(rpc)?;
+                    let (server, messages) = CodexAppServer::spawn_at(&name, Some(self.sandbox.socket()), &self.launcher).await.map_err(rpc)?;
                     *session = Some(Session::new(server, messages, self.quota.clone()));
                 }
                 session.as_mut().unwrap().execute(&mut request).await
