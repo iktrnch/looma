@@ -4,6 +4,7 @@ use reqwest::{
     header::{AUTHORIZATION, HeaderValue},
 };
 use serde::{Serialize, de::DeserializeOwned};
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, future::Future};
 
@@ -168,8 +169,14 @@ impl LinearClient {
             comment_fields!(),
             "} pageInfo { hasNextPage endCursor } } } }"
         );
-        let fetch =
-            |after| self.execute::<NodePage<Comment, Comment>>(QUERY, PageVariables { id, after });
+        let fetch = |after| async move {
+            let result: Box<RawValue> = self.execute(QUERY, PageVariables { id, after }).await?;
+            serde_json::from_str::<Option<NodePage<Comment, Comment>>>(result.get())
+                .map_err(|_| malformed())?
+                .ok_or_else(|| {
+                    LinearError::Block("Linear clarification thread is unavailable".into())
+                })
+        };
         let first = fetch(None).await?;
         let replies = pages(Some(first.page), async |after| Ok(fetch(after).await?.page)).await?;
         Ok(CommentThread {

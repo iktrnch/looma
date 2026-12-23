@@ -366,7 +366,9 @@ fn required(
             } else {
                 match run.conclusion.as_deref() {
                     Some("success") => {}
-                    Some("failure") => failed = true,
+                    Some("failure" | "cancelled" | "timed_out" | "action_required") => {
+                        failed = true
+                    }
                     _ => pending = true,
                 }
             }
@@ -375,7 +377,7 @@ fn required(
             found = true;
             match state {
                 StatusState::Success => {}
-                StatusState::Failure => failed = true,
+                StatusState::Failure | StatusState::Error => failed = true,
                 _ => pending = true,
             }
         }
