@@ -22,6 +22,9 @@ impl Engine {
             return Ok(());
         }
         self.store.save(j).await?;
+        if matches!(j.phase, Blocked | Cancelled) {
+            self.park(j).await?;
+        }
         // Cancellation can be reported even after Looma loses delegation.
         if j.phase != Cancelled {
             self.live(j, r).await?;
@@ -72,29 +75,39 @@ impl Engine {
         j: &mut Job,
         r: &Repo,
         s: &States,
-        wake: Option<&Wake>,
+        mut wake: Option<&mut Wake>,
     ) -> Result<()> {
-        let session_created = wake.is_some_and(|wake| wake.session_created);
-        let stopped = self.signals.lock().unwrap().stopped.contains(&j.issue.id);
-        let issue = if wake.is_some() && (!stopped || j.phase == Merged) {
+        let session_created = wake.as_ref().is_some_and(|wake| wake.session_created);
+        let stop_requested = self.signals.lock().unwrap().stopped.contains(&j.issue.id);
+        let was_stopped = j.explicitly_stopped();
+        let issue = if wake.is_some() && (!stop_requested || was_stopped || j.phase == Merged) {
             self.tracker.issue(&j.issue.id).await?
         } else {
             Some(j.issue.clone())
         };
         let missing = issue.is_none();
         let issue = issue.unwrap_or_else(|| j.issue.clone());
-        if j.target != r.base_branch || j.remote != r.github_repo {
+        let mapping_changed = j.target != r.base_branch || j.remote != r.github_repo;
+        if mapping_changed && j.phase == Merged {
             return Err(block("repository mapping changed"));
         }
         let changed = issue.state != j.issue.state && j.desired.as_ref() != Some(&issue.state);
         let material = spec(&j.issue) != spec(&issue);
         let delegated = !missing && self.scoped(&issue, r);
+        let requeue_stopped = was_stopped
+            && !stop_requested
+            && !mapping_changed
+            && delegated
+            && issue.state == s.todo
+            && wake.as_ref().is_some_and(|wake| wake.requeue);
+        let stopped = stop_requested || was_stopped && !requeue_stopped;
         let inactive =
             stopped || !delegated || !s.actionable(&issue.state) && issue.state != s.blocked;
         j.issue = issue;
-        if inactive && !matches!(j.phase, Merged | Cancelled) {
-            self.park(j).await?;
+        if j.phase != Merged && (stop_requested && !was_stopped || inactive && j.phase != Cancelled)
+        {
             j.phase = Cancelled;
+            j.stopped = stopped;
             j.attempt = None;
             j.desired = None;
             let reason = if stopped {
@@ -106,36 +119,25 @@ impl Engine {
             };
             j.reason = Some(reason.into());
             j.notice(reason.into());
+            self.store.save(j).await?;
             info!(issue = %j.issue.identifier, reason, "Issue cancelled");
-        }
-        if j.phase == Cancelled {
-            if !inactive && wake.is_some() {
-                j.pending = None;
-            } else if j.pending.is_some() {
-                self.flush(j, r).await?;
-            } else if inactive && session_created {
-                self.report_session(j).await?;
-            }
         }
         let retry = session_created
             && j.phase == Blocked
             && j.reason.as_deref() == Some("rework produced no new commit");
-        if j.phase == Blocked && !changed && !retry && (j.pending.is_some() || j.desired.is_some())
-        {
-            return self.flush(j, r).await;
-        }
-        let observed = if j.phase == Merged || j.pr.is_none() && !j.published_attempt {
-            None
-        } else {
-            let known = j.pr.as_ref().map(|pr| pr.number);
-            match self.git.observe_pull_request(r, &j.work, known).await {
-                Err(error) if matches!(j.phase, Blocked | Cancelled) && !changed && !retry => {
-                    tracing::debug!(error = %error, "PR observation deferred");
-                    None
+        let observed =
+            if mapping_changed || j.phase == Merged || j.pr.is_none() && !j.published_attempt {
+                None
+            } else {
+                let known = j.pr.as_ref().map(|pr| pr.number);
+                match self.git.observe_pull_request(r, &j.work, known).await {
+                    Err(error) if matches!(j.phase, Blocked | Cancelled) && !changed && !retry => {
+                        tracing::debug!(error = %error, "PR observation deferred");
+                        None
+                    }
+                    observed => observed?,
                 }
-                observed => observed?,
-            }
-        };
+            };
         if let Some(pr) = observed {
             let merged = pr.merged;
             if j.phase == Publishing && j.head.as_ref() == Some(&pr.head) {
@@ -187,8 +189,30 @@ impl Engine {
             }
             return Ok(());
         }
+        if j.phase == Cancelled {
+            if !inactive && wake.is_some() && !was_stopped {
+                j.pending = None;
+            } else if j.pending.is_some() {
+                self.flush(j, r).await?;
+            } else if inactive && session_created {
+                self.report_session(j).await?;
+            }
+        }
         if inactive || j.phase == Cancelled && wake.is_none() {
             return Ok(());
+        }
+        if j.phase == Blocked
+            && (!changed && !retry || mapping_changed)
+            && (j.pending.is_some() || j.desired.is_some())
+        {
+            return self.flush(j, r).await;
+        }
+        if mapping_changed {
+            return if j.phase == Blocked {
+                Ok(())
+            } else {
+                Err(block("repository mapping changed"))
+            };
         }
         let remote_changed = j.pr.as_ref().is_some_and(|pr| {
             !pr.closed
@@ -210,7 +234,8 @@ impl Engine {
             }
             return Ok(());
         }
-        let requeue = retry
+        let requeue = requeue_stopped
+            || retry
             || (changed && j.issue.state == s.todo)
             || (changed
                 && j.issue.state == s.dev
@@ -247,9 +272,11 @@ impl Engine {
             }
             j.desired = Some(s.dev.clone());
             self.store.save(j).await?;
+            if let Some(wake) = &mut wake {
+                wake.requeue = false;
+            }
         }
-        let feedback = wake.filter(|wake| !wake.comments.is_empty());
-        if feedback.is_some()
+        if let Some(wake) = wake.as_mut().filter(|wake| !wake.comments.is_empty())
             && matches!(
                 j.phase,
                 Developing | Reviewing | Publishing | AwaitingCI | ReadyForHuman
@@ -268,10 +295,8 @@ impl Engine {
             j.desired = Some(s.dev.clone());
             info!(issue = %j.issue.identifier, reason = "human feedback", "Development cycle started");
             self.store.save(j).await?;
-            if let Some(wake) = feedback {
-                for (_, _, id) in &wake.comments {
-                    self.acknowledge_feedback(j, id).await;
-                }
+            for (_, _, id) in std::mem::take(&mut wake.comments) {
+                self.acknowledge_feedback(j, &id).await;
             }
         }
         if !matches!(j.phase, Blocked | Cancelled)
@@ -321,14 +346,17 @@ impl Engine {
         if j.phase == Blocked {
             return Ok(());
         }
-        if let (Some(wake), Some(pr)) = (wake, &j.pr)
+        if let (Some(wake), Some(pr)) = (wake.as_mut(), &j.pr)
             && !wake.github.is_empty()
         {
             let mut accepted = Vec::new();
             for mut message in wake
                 .github
                 .iter()
-                .filter(|m| !j.github_handled.contains(&m.id))
+                .filter(|m| {
+                    !j.github_handled.contains(&m.id)
+                        && !j.github_pending.iter().any(|pending| pending.id == m.id)
+                })
                 .cloned()
             {
                 if message.authorized {
@@ -343,6 +371,7 @@ impl Engine {
             }
             j.queue_github(accepted);
             self.store.save(j).await?;
+            wake.github.clear();
         }
         let first_comments = if j.phase == Claimed {
             let comments = self.conversation(&j.issue.id).await?;
@@ -355,6 +384,12 @@ impl Engine {
         };
         let late_session = session_created && j.pending.is_none();
         self.flush(j, r).await?;
+        if session_created
+            && !late_session
+            && let Some(wake) = &mut wake
+        {
+            wake.session_created = false;
+        }
         if matches!(j.phase, Reviewing | AwaitingCI | ReadyForHuman)
             && j.pending_review.is_none()
             && (!j.github_pending.is_empty()
@@ -362,13 +397,27 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|q| q.discussion_phase.is_some() && q.answer.is_some()))
         {
-            return self.develop(j, r, s, None).await;
+            let phase = j.phase;
+            self.develop(j, r, s, None).await?;
+            if late_session && j.phase == phase {
+                self.store.save(j).await?;
+                self.report_session(j).await?;
+            }
+            if (j.phase == phase || j.phase == WaitingForHuman)
+                && let Some(wake) = wake
+            {
+                wake.session_created = false;
+            }
+            return Ok(());
         }
         match j.phase {
             WaitingForHuman => {
-                self.resume_reply(j, r, s, wake).await?;
+                self.resume_reply(j, r, s, wake.as_deref_mut()).await?;
                 if late_session && j.phase == WaitingForHuman {
                     self.report_session(j).await?;
+                    if let Some(wake) = wake {
+                        wake.session_created = false;
+                    }
                 }
                 Ok(())
             }
@@ -454,7 +503,7 @@ impl Engine {
         j: &mut Job,
         r: &Repo,
         s: &States,
-        wake: Option<&Wake>,
+        wake: Option<&mut Wake>,
     ) -> Result<()> {
         let question = j
             .clarification
@@ -463,11 +512,13 @@ impl Engine {
         let (Some(parent), Some(author)) = (&question.comment_id, &j.issue.assignee) else {
             return Ok(());
         };
-        if wake.is_some_and(|wake| {
-            wake.comments
-                .iter()
-                .any(|(thread, user, _)| thread.as_ref() == Some(parent) && user == author)
-        }) && let Some(answer) = self.tracker.reply(&j.issue.id, parent, author).await?
+        if let Some(wake) = wake
+            && {
+                wake.comments
+                    .iter()
+                    .any(|(thread, user, _)| thread.as_ref() == Some(parent) && user == author)
+            }
+            && let Some(answer) = self.tracker.reply(&j.issue.id, parent, author).await?
         {
             let current = self.live(j, r).await?;
             if current.assignee.as_ref() != Some(author) {
@@ -491,6 +542,7 @@ impl Engine {
                 j.desired = Some(s.dev.clone());
             }
             self.store.save(j).await?;
+            wake.comments.clear();
             info!(issue = %j.issue.identifier, ?role, comment_id = %reply_id, "Clarification accepted");
             self.acknowledge_feedback(j, &reply_id).await;
             self.report_thought(
@@ -699,7 +751,6 @@ impl Engine {
                 j.notice(format!(
                     "Independent review requires intervention. See {link}."
                 ));
-                self.park(j).await?;
             }
         }
         self.store.save(j).await?;

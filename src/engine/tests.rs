@@ -28,11 +28,20 @@ use tempfile::TempDir;
 use tokio::time::{Duration, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
+mod delivery;
+mod reliability;
+mod sandbox;
+
 fn git(path: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .current_dir(path)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .args([
+            "-c",
+            "core.hooksPath=/dev/null",
             "-c",
             "user.name=Tests",
             "-c",
@@ -56,11 +65,19 @@ struct Scenario {
     linear: Option<Arc<crate::linear::LinearClient>>,
     prompt_turn: Option<(Role, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     steered: Vec<String>,
+    reject_steering: bool,
     fail_activity: Option<&'static str>,
     reactions: Vec<String>,
     fail_reaction: bool,
     reply_reads: usize,
     issue_reads: usize,
+    issue_fault: Option<(usize, Fault)>,
+    issue_unavailable: bool,
+    issue_pause: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    issue_missing: bool,
+    transitions: Vec<String>,
+    reject_transition: bool,
+    missing_session: bool,
     developer_prompts: Vec<String>,
     reviewer_prompts: Vec<String>,
     rate_limits: Vec<RateLimitSnapshot>,
@@ -76,11 +93,14 @@ struct Scenario {
     posted_reviews: Vec<(String, Review)>,
     fail_ci: bool,
     pending_ci: bool,
+    checks: Option<Checks>,
+    draft_writes: Vec<bool>,
     request_change: bool,
     lose_reply: Option<&'static str>,
     invalid_review: bool,
     developer_has_questions: bool,
     developer_questions: usize,
+    question_text: Option<&'static str>,
     ambiguity: bool,
     replies: Vec<(String, String, Comment)>,
     post_review_outage: bool,
@@ -88,10 +108,14 @@ struct Scenario {
     close_during_rework: bool,
     slow_calls: usize,
     probe_calls: std::collections::HashMap<String, usize>,
+    probe_order: Vec<String>,
     probe_active: usize,
     probe_peak: usize,
     pause_turn: Option<Arc<tokio::sync::Notify>>,
     attempt_ids: Vec<String>,
+    run_fault: Option<Fault>,
+    rebuild_thread: bool,
+    verify_run: Option<Store>,
 }
 
 struct External(Mutex<Scenario>);
@@ -127,6 +151,9 @@ impl Tracker for External {
             return linear.issue_activity(issue, content, ephemeral).await;
         }
         let mut s = self.0.lock().unwrap();
+        if s.missing_session {
+            return None;
+        }
         let activity = serde_json::json!({"content":content,"ephemeral":ephemeral}).to_string();
         if s.fail_activity.is_some_and(|body| activity.contains(body)) {
             s.fail_activity = None;
@@ -168,6 +195,7 @@ impl Tracker for External {
         if id.starts_with("probe-") {
             let call = {
                 let mut s = self.0.lock().unwrap();
+                s.probe_order.push(id.into());
                 let calls = s.probe_calls.entry(id.into()).or_default();
                 *calls += 1;
                 let call = *calls;
@@ -192,10 +220,25 @@ impl Tracker for External {
             sleep(Duration::from_millis(350)).await;
             return Ok(None);
         }
-        let mut s = self.0.lock().unwrap();
-        assert_eq!(id, s.issue.id);
-        s.issue_reads += 1;
-        Ok(Some(s.issue.clone()))
+        let (pause, result) = {
+            let mut s = self.0.lock().unwrap();
+            assert_eq!(id, s.issue.id);
+            s.issue_reads += 1;
+            let reads = s.issue_reads;
+            let result = match s.issue_fault.take_if(|(at, _)| reads == *at) {
+                Some((_, fault)) => Err(fault),
+                None if s.issue_unavailable => {
+                    Err(Fault::Retry("tracker unavailable".into(), None))
+                }
+                None => Ok((!s.issue_missing).then(|| s.issue.clone())),
+            };
+            (s.issue_pause.take(), result)
+        };
+        if let Some((entered, release)) = pause {
+            entered.notify_one();
+            release.notified().await;
+        }
+        result
     }
     async fn comments(&self, _: &str) -> Result<Vec<Comment>> {
         let scenario = self.0.lock().unwrap();
@@ -240,10 +283,21 @@ impl Tracker for External {
     }
     async fn transition(&self, _: &str, expected: &str, target: &str) -> Result<()> {
         let mut s = self.0.lock().unwrap();
+        if s.issue.state == target {
+            return Ok(());
+        }
         if s.issue.state != expected {
             return Err(Fault::Changed);
         }
+        if std::mem::take(&mut s.reject_transition) {
+            return Err(Fault::Retry("status service unavailable".into(), None));
+        }
         s.issue.state = target.into();
+        s.transitions.push(target.into());
+        if s.lose_reply == Some("status transition") {
+            s.lose_reply = None;
+            return Err(Fault::Retry("status response lost".into(), None));
+        }
         Ok(())
     }
 }
@@ -272,6 +326,7 @@ impl Forge for External {
         reply: Option<&str>,
         actionable: bool,
     ) -> Result<()> {
+        assert!(reply.is_none_or(|body| !body.contains("PRIVATE_KEY_FOR_TEST")));
         self.0.lock().unwrap().github_replies.push((
             message.clone(),
             reply.map(str::to_owned),
@@ -302,7 +357,9 @@ impl Forge for External {
         assert_eq!(s.branch.as_deref(), Some(branch));
         assert!(number.is_none_or(|n| n == 7));
         let head = remote(r, branch);
-        let checks = if s.pending_ci {
+        let checks = if let Some(checks) = &s.checks {
+            checks.clone()
+        } else if s.pending_ci {
             Checks::Pending
         } else if s.fail_ci && s.developers.len() == 1 {
             Checks::Failed(vec!["regression-linux".into()])
@@ -365,6 +422,11 @@ impl Forge for External {
         assert_eq!(pr.head, actual.head);
         assert_eq!(pr.base, actual.base);
         actual.draft = draft;
+        s.draft_writes.push(draft);
+        if s.lose_reply == Some("draft mutation") {
+            s.lose_reply = None;
+            return Err(Fault::Retry("draft response lost".into(), None));
+        }
         Ok(())
     }
 
@@ -380,6 +442,7 @@ impl Forge for External {
         assert!(s.pr.as_ref().unwrap().draft);
         assert_eq!(pr.head, review.head_sha);
         assert_eq!(pr.base, review.base_sha);
+        assert!(!review.summary.contains("PRIVATE_KEY_FOR_TEST"));
         if s.posted_reviews.iter().any(|(saved, _)| saved == marker) {
             return Ok(());
         }
@@ -405,6 +468,23 @@ impl Runner for External {
     }
 
     async fn execute(&self, mut request: Request) -> Result<Run> {
+        let description = self.0.lock().unwrap().issue.description.clone();
+        assert!(request.prompt.contains(&description));
+        let store = self.0.lock().unwrap().verify_run.clone();
+        if let Some(store) = &store {
+            let job = store.jobs().await.unwrap().pop().unwrap();
+            assert_eq!(
+                job.attempt,
+                Some((request.role, request.attempt_id.clone()))
+            );
+            let (phase, model, reasoning) = match request.role {
+                Role::Developer => (Phase::Developing, "developer-fixture", "medium"),
+                Role::Reviewer => (Phase::Reviewing, "reviewer-fixture", "high"),
+            };
+            assert_eq!(job.phase, phase);
+            assert_eq!(request.agent.model.as_deref(), Some(model));
+            assert_eq!(request.agent.reasoning_effort.as_deref(), Some(reasoning));
+        }
         if request.resume.is_none() {
             let (ack, saved) = tokio::sync::oneshot::channel();
             let session = match request.role {
@@ -416,11 +496,23 @@ impl Runner for External {
                 .send(RunEvent::Thread(session.into(), ack))
                 .await
                 .unwrap();
-            saved.await.unwrap();
+            tokio::select! {
+                biased;
+                _ = request.cancel.cancelled() => return Err(Fault::Cancelled),
+                result = saved => result.unwrap(),
+            }
+            if let Some(store) = &store {
+                let mut job = store.jobs().await.unwrap().pop().unwrap();
+                assert_eq!(job.thread(request.role).as_deref(), Some(session));
+            }
         }
         let pause = {
             let mut scenario = self.0.lock().unwrap();
             scenario.attempt_ids.push(request.attempt_id.clone());
+            if let Some(fault) = scenario.run_fault.take() {
+                scenario.rebuild_thread = matches!(fault, Fault::ThreadMissing);
+                return Err(fault);
+            }
             scenario.pause_turn.take()
         };
         if let Some(entered) = pause {
@@ -436,25 +528,33 @@ impl Runner for External {
         if let Some((role, entered, release)) = prompt_turn {
             assert_eq!(request.steering.is_some(), role == Role::Developer);
             entered.notify_one();
-            release.notified().await;
+            tokio::select! {
+                _ = request.cancel.cancelled() => return Err(Fault::Cancelled),
+                _ = release.notified() => {},
+            }
             if let Some(input) = request
                 .steering
                 .as_mut()
                 .and_then(|steering| steering.try_recv().ok())
             {
-                self.0.lock().unwrap().steered.push(input.input);
-                request
-                    .events
-                    .send(RunEvent::Steered(input.id))
-                    .await
-                    .unwrap();
+                let reject = self.0.lock().unwrap().reject_steering;
+                if !reject {
+                    self.0.lock().unwrap().steered.push(input.input);
+                    request
+                        .events
+                        .try_send(RunEvent::Steered(input.id))
+                        .unwrap();
+                }
             }
         }
         let mut s = self.0.lock().unwrap();
-        assert!(request.prompt.contains(&s.issue.description));
         assert!(!request.prompt.contains("PRIVATE_KEY_FOR_TEST"));
         for comment in s.comments.iter().filter(|comment| !comment.ours) {
-            assert!(request.prompt.contains(&comment.body));
+            assert!(
+                request
+                    .prompt
+                    .contains(&comment.body.replace("PRIVATE_KEY_FOR_TEST", "[REDACTED]"))
+            );
         }
 
         match request.role {
@@ -473,7 +573,7 @@ impl Runner for External {
                         (!body.starts_with("Thanks")).then(|| {
                             json!({
                                 "id": message["id"],
-                                "body": "Verified record ordering.",
+                                "body": if body.contains("[REDACTED]") { "Verified PRIVATE_KEY_FOR_TEST" } else { "Verified record ordering." },
                                 "actionable": body.starts_with("Replace"),
                             })
                         })
@@ -497,6 +597,8 @@ impl Runner for External {
                     if s.fail_ci && s.developers.len() == 1 {
                         assert!(request.prompt.contains("regression-linux"));
                     }
+                } else if std::mem::take(&mut s.rebuild_thread) {
+                    assert!(request.resume.is_none());
                 } else {
                     assert_eq!(
                         request.resume.as_deref(),
@@ -518,9 +620,12 @@ impl Runner for External {
                 }
                 if s.developer_questions > 0 {
                     s.developer_questions -= 1;
+                    let question = s
+                        .question_text
+                        .map_or_else(|| format!("Question {}", s.developers.len()), str::to_owned);
                     return Ok(Run {
                         session: Some(SESSION.into()),
-                        output: json!({"status":"needs_input","summary":"clarification","tests":"","human_questions":[format!("Question {}", s.developers.len())],"limitations":[],"addressed":[],"disputed":[]}).to_string(),
+                        output: json!({"status":"needs_input","summary":"clarification","tests":"","human_questions":[question],"limitations":[],"addressed":[],"disputed":[]}).to_string(),
                     });
                 }
                 Ok(Run {
@@ -578,7 +683,7 @@ impl Runner for External {
                 };
                 Ok(Run {
                     session: Some(REVIEW_SESSION.into()),
-                    output: json!({"schema_version":1,"head_sha": if s.invalid_review {"bad".to_string()} else {head},"base_sha":base,"verdict":if reject{"fail"}else{"pass"},"findings":findings,"summary":"checked all changes","limitations":[]}).to_string(),
+                    output: json!({"schema_version":1,"head_sha": if s.invalid_review {"bad".to_string()} else {head},"base_sha":base,"verdict":if reject{"fail"}else{"pass"},"findings":findings,"summary":"checked all changes PRIVATE_KEY_FOR_TEST","limitations":[]}).to_string(),
                 })
             }
         }
@@ -624,11 +729,19 @@ impl Fixture {
             linear: None,
             prompt_turn: None,
             steered: Vec::new(),
+            reject_steering: false,
             fail_activity: None,
             reactions: vec![],
             fail_reaction: false,
             reply_reads: 0,
             issue_reads: 0,
+            issue_fault: None,
+            issue_unavailable: false,
+            issue_pause: None,
+            issue_missing: false,
+            transitions: vec![],
+            reject_transition: false,
+            missing_session: false,
             developer_prompts: vec![],
             reviewer_prompts: vec![],
             rate_limits: vec![],
@@ -644,11 +757,14 @@ impl Fixture {
             posted_reviews: vec![],
             fail_ci: false,
             pending_ci: false,
+            checks: None,
+            draft_writes: vec![],
             request_change: false,
             lose_reply: None,
             invalid_review: false,
             developer_has_questions: false,
             developer_questions: 0,
+            question_text: None,
             ambiguity: false,
             replies: vec![],
             post_review_outage: false,
@@ -656,10 +772,14 @@ impl Fixture {
             close_during_rework: false,
             slow_calls: 0,
             probe_calls: Default::default(),
+            probe_order: vec![],
             probe_active: 0,
             probe_peak: 0,
             pause_turn: None,
             attempt_ids: Vec::new(),
+            run_fault: None,
+            rebuild_thread: false,
+            verify_run: None,
         })));
         let store = Store::open(&cfg.service.database).await.unwrap();
         Self {
@@ -773,14 +893,14 @@ impl Fixture {
 async fn pass_publishes_review_and_parks_the_retained_worker() {
     let f = Fixture::new().await;
     let engine = f.start().await;
-    let mut job = f.until(&engine, Phase::Reviewing).await;
+    let mut job = f.start_cycle(&engine, Phase::Reviewing).await;
     job.work.sandbox = Some("retained-worker".into());
     job.reviewer_thread = Some(REVIEW_SESSION.into());
     job.attempt = Some((Role::Reviewer, "legacy-attempt".into()));
     f.store.save(&job).await.unwrap();
 
-    let ready = f.until(&engine, Phase::ReadyForHuman).await;
-    f.tick(&engine).await.unwrap();
+    let ready = f.deliver_until(&engine, Phase::ReadyForHuman).await;
+    f.deliver(&engine).await.unwrap();
     let s = f.scenario();
     let pr = s.pr.as_ref().unwrap();
     assert!(!pr.draft && !pr.merged && ready.approved(pr));
@@ -1211,7 +1331,11 @@ async fn github_feedback_steers_development_and_queues_during_review() {
         let mut f = Fixture::new().await;
         f.cfg.service.poll_interval_seconds = 1;
         let engine = f.start().await;
-        f.until(&engine, Phase::ReadyForHuman).await;
+        let ready = f.until(&engine, Phase::ReadyForHuman).await;
+        let handled: &[_] = match role {
+            Role::Developer => &["comment-30", "comment-31"],
+            Role::Reviewer => &["comment-31"],
+        };
         if role == Role::Reviewer {
             f.scenario().issue.state = state("In Progress");
             f.until(&engine, Phase::Reviewing).await;
@@ -1248,15 +1372,18 @@ async fn github_feedback_steers_development_and_queues_during_review() {
             .await
             .unwrap();
         release.notify_one();
-        wait_for(&f, |s| {
+        f.wait_for_github_handled(&ready.issue.id, handled).await;
+        stop.cancel();
+        daemon.await.unwrap().unwrap();
+        drop(engine);
+        f.assert_reopened_github_handled(&ready.issue.id, handled)
+            .await;
+        let s = f.scenario();
+        assert!(
             s.github_replies
                 .iter()
                 .any(|(message, _, _)| message.id == "comment-31")
-        })
-        .await;
-        stop.cancel();
-        daemon.await.unwrap().unwrap();
-        let s = f.scenario();
+        );
         assert_eq!(s.steered.len(), usize::from(role == Role::Developer));
         if role == Role::Reviewer {
             assert!(
@@ -1381,12 +1508,17 @@ async fn restart_after_uncertain_clarification_post_reuses_the_comment_and_threa
         scenario.lose_reply = Some("Clarification required");
     }
     let engine = f.start().await;
-    f.tick(&engine).await.unwrap();
+    engine.route(f.issue_event()).await.unwrap();
+    let error = f.deliver(&engine).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<Fault>(),
+        Some(Fault::Retry(..))
+    ));
     drop(engine);
     let interrupted = f.job().await;
     let marker = &interrupted.pending.as_ref().unwrap().marker;
     let engine = f.start().await;
-    let waiting = f.until(&engine, Phase::WaitingForHuman).await;
+    let waiting = f.deliver_until(&engine, Phase::WaitingForHuman).await;
     let question = waiting.clarification.unwrap();
     assert_eq!(waiting.session, interrupted.session);
     reply(
@@ -1396,7 +1528,15 @@ async fn restart_after_uncertain_clarification_post_reuses_the_comment_and_threa
         false,
         "Use stable ordering.",
     );
-    f.until(&engine, Phase::ReadyForHuman).await;
+    engine
+        .route(comment_event(
+            &waiting.issue.id,
+            question.comment_id.as_deref(),
+            "human",
+        ))
+        .await
+        .unwrap();
+    f.deliver_until(&engine, Phase::ReadyForHuman).await;
     let s = f.scenario();
     assert_eq!(
         s.comments
@@ -1468,15 +1608,19 @@ async fn restart_recovers_the_draft_created_before_a_lost_response() {
     let f = Fixture::new().await;
     f.scenario().lose_reply = Some("PR publication");
     let engine = f.start().await;
-    f.until(&engine, Phase::Publishing).await;
-    f.tick(&engine).await.unwrap();
+    f.start_cycle(&engine, Phase::Publishing).await;
+    let error = f.deliver(&engine).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<Fault>(),
+        Some(Fault::Retry(..))
+    ));
     let saved = f.job().await;
     assert!(saved.published_attempt && saved.pr.is_none());
     assert!(f.scenario().pr.as_ref().unwrap().draft);
     assert!(f.scenario().reviews.is_empty());
     drop(engine);
     let engine = f.start().await;
-    let ready = f.until(&engine, Phase::ReadyForHuman).await;
+    let ready = f.deliver_until(&engine, Phase::ReadyForHuman).await;
     let s = f.scenario();
     assert_eq!(s.creates, 1);
     assert_eq!(s.posted_reviews.len(), 1);
@@ -2199,12 +2343,7 @@ async fn clarification_wait_releases_the_worker_and_only_a_matching_event_resume
 async fn enqueue(f: &Fixture, issue: &str) {
     use super::store::Dispatch;
     f.store
-        .enqueue(
-            &[Dispatch {
-                issue: issue.into(),
-            }],
-            4,
-        )
+        .enqueue(|| vec![Dispatch::new(issue.into())], 4, false)
         .await
         .unwrap();
 }

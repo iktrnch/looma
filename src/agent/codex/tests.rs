@@ -5,8 +5,8 @@ use tokio::{process::Command, time::timeout};
 use super::*;
 
 fn fake(scenario: &str) -> Command {
-    let mut command = Command::new("python3");
-    command.args([
+    let mut command = Command::new("/usr/bin/python3");
+    command.env_clear().args([
         "-u",
         "-c",
         include_str!("../../../tests/fixtures/codex_app_server.py"),
@@ -270,6 +270,299 @@ async fn process_exit_releases_all_waiters_and_rejects_new_requests() {
             Err(CodexError::Disconnected(_))
         ));
         assert_eq!(codex.shutdown().await.unwrap().code(), Some(7));
+    })
+    .await
+    .unwrap();
+}
+
+fn read(id: &str) -> ThreadReadParams {
+    ThreadReadParams {
+        thread_id: id.into(),
+        include_turns: true,
+    }
+}
+
+async fn fixture(scenario: &str) -> (CodexAppServer, CodexMessages) {
+    timeout(
+        Duration::from_secs(5),
+        CodexAppServer::spawn_command(fake(scenario)),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+async fn reaped(dir: &tempfile::TempDir) {
+    let data = std::fs::read_to_string(dir.path().join("trace.jsonl")).unwrap();
+    let trace: serde_json::Value = serde_json::from_str(data.lines().next().unwrap()).unwrap();
+    let pid = trace["pid"].as_u64().unwrap();
+    timeout(Duration::from_secs(7), async {
+        while Path::new(&format!("/proc/{pid}")).exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("App Server process was not reaped");
+}
+
+#[tokio::test]
+async fn handshake_failures_release_the_peer_and_allow_a_new_connection() {
+    for scenario in ["init-rejected", "init-invalid", "init-exit"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = fake(scenario);
+        command.env("LOOMA_AGENT_TEST_DIR", dir.path());
+        let failure = timeout(
+            Duration::from_secs(5),
+            CodexAppServer::spawn_command(command),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                (scenario, failure),
+                ("init-rejected", Err(CodexError::Rpc(_)))
+                    | ("init-invalid", Err(CodexError::Json(_)))
+                    | ("init-exit", Err(CodexError::Disconnected(_)))
+            ),
+            "{scenario}"
+        );
+        reaped(&dir).await;
+    }
+    let (server, _messages) = fixture("handshake").await;
+    let result = server
+        .read_thread(ThreadReadParams {
+            thread_id: "thread-1".into(),
+            include_turns: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.thread.id, "thread-1");
+    assert!(server.shutdown().await.unwrap().success());
+}
+
+#[tokio::test]
+async fn initialization_timeout_closes_stdio_and_reaps_the_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = fake("init-timeout");
+    command.env("LOOMA_AGENT_TEST_DIR", dir.path());
+    let failure = timeout(
+        INITIALIZE_TIMEOUT + Duration::from_secs(3),
+        CodexAppServer::spawn_command(command),
+    )
+    .await
+    .expect("initialize did not respect its deadline");
+    assert!(matches!(failure, Err(CodexError::InitializeTimeout)));
+    reaped(&dir).await;
+}
+
+#[tokio::test]
+async fn cancelled_request_and_unrelated_late_responses_cannot_resolve_the_next_rpc() {
+    timeout(Duration::from_secs(5),async {
+        let (server, mut messages) = fixture("late-response").await;
+        {
+            let pending = server.read_thread(read("cancel-this"));
+            tokio::pin!(pending);
+            tokio::select! {
+                result = &mut pending => panic!("abandoned RPC resolved: {result:?}"),
+                event = messages.recv() => assert!(matches!(event.unwrap(),CodexMessage::Event(CodexEvent::ThreadClosed(event)) if event.thread_id=="abandoned")),
+            }
+        }
+        assert_eq!(server.read_thread(read("still-live")).await.unwrap().thread.id,"still-live");
+        assert!(server.shutdown().await.unwrap().success());
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn disconnect_drains_buffered_events_in_order_and_fails_tool_responses() {
+    timeout(Duration::from_secs(5),async {
+        let (server, mut messages) = fixture("buffered-disconnect").await;
+        assert!(matches!(server.read_thread(read("pending")).await,Err(CodexError::Disconnected(_))));
+        assert!(matches!(messages.recv().await.unwrap(),CodexMessage::Event(CodexEvent::ThreadClosed(e)) if e.thread_id=="0"));
+        let CodexMessage::ServerRequest(ServerRequest::DynamicToolCall(tool)) = messages.recv().await.unwrap() else { panic!("tool skipped"); };
+        assert!(matches!(messages.recv().await.unwrap(),CodexMessage::Event(CodexEvent::ThreadClosed(e)) if e.thread_id=="last"));
+        assert!(matches!(messages.recv().await,Err(CodexError::Disconnected(_))));
+        assert!(matches!(tool.respond(DynamicToolCallResponse::Error{error_message:"offline".into()}).await,Err(CodexError::Disconnected(_))));
+        assert!(server.shutdown().await.unwrap().success());
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn queue_saturation_and_malformed_known_events_release_pending_requests() {
+    timeout(Duration::from_secs(5),async {
+        for (case, reason) in [("full","queue is full"),("malformed-notification","invalid Codex notification")] {
+            let (server,mut messages) = fixture(case).await;
+            let outcome = server.read_thread(read("pending")).await;
+            assert!(matches!(outcome, Err(CodexError::Disconnected(ref message)) if message.contains(reason)), "{outcome:?}");
+            while messages.recv().await.is_ok() {}
+            assert!(matches!(server.read_thread(read("after")).await, Err(CodexError::Disconnected(_))));
+            server.shutdown().await.unwrap();
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn dropping_the_message_receiver_releases_a_silent_pending_rpc() {
+    let (server, mut messages) = fixture("abandoned-receiver").await;
+    let (pending, subsequent) = {
+        let in_flight = server.read_thread(read("in-flight"));
+        tokio::pin!(in_flight);
+        timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut in_flight => panic!("first RPC completed: {result:?}"),
+                event = messages.recv() => assert!(matches!(
+                    event.unwrap(),
+                    CodexMessage::Event(CodexEvent::ThreadClosed(e)) if e.thread_id == "ready"
+                )),
+            }
+        })
+        .await
+        .unwrap();
+        drop(messages);
+        tokio::join!(
+            timeout(Duration::from_secs(1), &mut in_flight),
+            timeout(
+                Duration::from_secs(1),
+                server.read_thread(read("subsequent"))
+            ),
+        )
+    };
+    server.shutdown().await.unwrap();
+    assert!(
+        matches!(pending, Ok(Err(CodexError::Disconnected(_))))
+            && matches!(subsequent, Ok(Err(CodexError::Disconnected(_)))),
+        "receiver drop should disconnect both RPCs, got pending {pending:?}, subsequent {subsequent:?}"
+    );
+}
+
+#[tokio::test]
+async fn invalid_tool_parameters_are_rejected_and_an_error_reply_keeps_the_request_id() {
+    timeout(Duration::from_secs(5), async {
+        let (server, mut messages) = fixture("invalid-tool").await;
+        let (outcome, ()) = tokio::join!(server.read_thread(read("pending")), async {
+            let CodexMessage::ServerRequest(ServerRequest::DynamicToolCall(tool)) =
+                messages.recv().await.unwrap()
+            else {
+                panic!("expected valid tool");
+            };
+            assert_eq!(tool.id(), &RequestId::String("call".into()));
+            tool.respond(DynamicToolCallResponse::Error {
+                error_message: "Tool failed".into(),
+            })
+            .await
+            .unwrap();
+        });
+        assert_eq!(outcome.unwrap().thread.id, "thread");
+        assert!(server.shutdown().await.unwrap().success());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_closes_an_abandoned_request_and_kills_an_unresponsive_peer() {
+    let (server, mut messages) = fixture("shutdown-pending").await;
+    timeout(Duration::from_secs(5), async {
+        let pending = server.read_thread(read("pending"));
+        tokio::pin!(pending);
+        tokio::select! {
+            result = &mut pending => panic!("pending RPC unexpectedly resolved: {result:?}"),
+            event = messages.recv() => { event.unwrap(); }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        timeout(Duration::from_secs(7), server.shutdown())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    assert!(matches!(
+        messages.recv().await,
+        Err(CodexError::Disconnected(_))
+    ));
+
+    let (server, _messages) = fixture("shutdown-unresponsive").await;
+    let status = timeout(Duration::from_secs(7), server.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!status.success());
+}
+
+#[tokio::test]
+async fn dropping_connection_closes_the_stream_and_reaps_the_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = fake("drop");
+    command.env("LOOMA_AGENT_TEST_DIR", dir.path());
+    let (server, mut messages) = timeout(
+        Duration::from_secs(5),
+        CodexAppServer::spawn_command(command),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drop(server);
+    let result = timeout(Duration::from_secs(7), messages.recv())
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(CodexError::Disconnected(_))));
+    reaped(&dir).await;
+}
+
+#[tokio::test]
+async fn typed_turn_controls_surface_rejection_uncertainty_and_disconnect() {
+    timeout(Duration::from_secs(5), async {
+        let (server, _messages) = fixture("thread-start-exit").await;
+        assert!(matches!(
+            server.start_thread(ThreadStartParams::default()).await,
+            Err(CodexError::Disconnected(_))
+        ));
+        assert_eq!(server.shutdown().await.unwrap().code(), Some(7));
+
+        let (server, _messages) = fixture("typed-faults").await;
+        assert!(matches!(
+            server.start_thread(ThreadStartParams::default()).await,
+            Err(CodexError::Rpc(_))
+        ));
+        assert_eq!(
+            server
+                .start_thread(ThreadStartParams::default())
+                .await
+                .unwrap()
+                .thread
+                .id,
+            "thread"
+        );
+        for expected in ["stale", "completed", "uncertain"] {
+            let steering = server.steer_turn(TurnSteerParams {
+                thread_id: "thread".into(),
+                expected_turn_id: expected.into(),
+                input: vec![UserInput::text("human input")],
+            });
+            if expected == "uncertain" {
+                assert!(timeout(Duration::from_millis(250), steering).await.is_err());
+            } else {
+                assert!(
+                    matches!(steering.await,Err(CodexError::Rpc(error)) if error.message==expected)
+                );
+            }
+        }
+        for id in ["completed", "active"] {
+            let result = server
+                .interrupt_turn(TurnInterruptParams {
+                    thread_id: "thread".into(),
+                    turn_id: id.into(),
+                })
+                .await;
+            assert!(matches!(
+                (id, result),
+                ("completed", Err(CodexError::Rpc(_)))
+                    | ("active", Err(CodexError::Disconnected(_)))
+            ));
+        }
+        assert!(server.shutdown().await.unwrap().success());
     })
     .await
     .unwrap();

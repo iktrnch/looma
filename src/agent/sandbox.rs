@@ -159,6 +159,7 @@ impl Sandbox {
         credential: &str,
     ) -> Result<String> {
         if let Some(existing) = self.named(name).await? {
+            validate_segment(&existing.id)?;
             return Ok(existing.id);
         }
         let mut kits = vec![json!({"ref": KIT})];
@@ -178,9 +179,9 @@ impl Sandbox {
         if info.display_name.as_deref() != Some(name) {
             return Err(protocol("created sandbox name mismatch"));
         }
+        let resource = sandbox_path(&info.id, "")?;
         if let Some(location) = location {
-            self.wait_operation(&location, &sandbox_path(&info.id, "")?)
-                .await?;
+            self.wait_operation(&location, &resource).await?;
         }
         Ok(info.id)
     }

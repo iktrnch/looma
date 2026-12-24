@@ -1,30 +1,19 @@
 use super::*;
-use crate::agent::sandbox::CHECKOUT;
-use std::{os::unix::fs::symlink, process::Command as Shell};
+use std::os::unix::fs::symlink;
 
-fn git(p: &Path, args: &[&str]) -> String {
-    let out = Shell::new("git")
-        .current_dir(p)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args([
-            "-c",
-            "user.name=Tester",
-            "-c",
-            "user.email=test@example.com",
-        ])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{:?}", out);
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
-}
+mod production;
+
+#[path = "../../../tests/fixtures/git.rs"]
+mod git_fixture;
+use git_fixture::{git, git_command};
+
 fn fixture() -> (TempDir, Git, Repo) {
     let tmp = tempfile::tempdir().unwrap();
     let remote = tmp.path().join("upstream");
     let root = tmp.path().join("root");
     fs::create_dir(&root).unwrap();
     fs::create_dir(&remote).unwrap();
-    git(&remote, &["init", "-b", "main"]);
+    git(&remote, &["init", "--template=", "-b", "main"]);
     fs::write(remote.join("initial"), "initial").unwrap();
     git(&remote, &["add", "."]);
     git(&remote, &["commit", "-m", "seed"]);
@@ -57,6 +46,13 @@ fn fixture() -> (TempDir, Git, Repo) {
         linear_team_id: "team".into(),
         linear_project_id: "project".into(),
     };
+    (tmp, manager, repo)
+}
+
+fn bare_fixture() -> (TempDir, Git, Repo) {
+    let (tmp, manager, mut repo) = fixture();
+    git(tmp.path(), &["clone", "--bare", "upstream", "remote.git"]);
+    repo.clone_url = tmp.path().join("remote.git").to_str().unwrap().into();
     (tmp, manager, repo)
 }
 
@@ -218,117 +214,6 @@ async fn disallow_redefining_actions_in_the_candidate() {
 }
 
 #[tokio::test]
-#[ignore = "requires an authenticated local Docker Sandboxes daemon"]
-async fn real_worker_transfers_and_publishes_only_git_objects() {
-    use crate::agent::sandbox::Sandbox;
-    use serde_json::{Value, json};
-
-    let (_temp, git_fixture, repo) = fixture();
-    let socket = PathBuf::from(std::env::var_os("LOOMA_SANDBOX_TEST_SOCKET").unwrap());
-    let sandbox = Sandbox::new(&socket).unwrap();
-    let http = reqwest::Client::builder()
-        .unix_socket(socket)
-        .no_proxy()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .unwrap();
-    let name = format!("looma-git-test-{}", uuid::Uuid::new_v4());
-    let created: Value = http
-        .post("http://localhost/v0/sandboxes")
-        .json(&json!({"display_name": name}))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let id = created["id"].as_str().unwrap().to_owned();
-    let controller = sandbox_git(git_fixture, &repo, sandbox.clone());
-    let worker = sandbox.clone();
-    let worker_id = id.clone();
-    let result = tokio::spawn(async move {
-        worker.start(&worker_id).await.unwrap();
-        let mut work = controller.work(&repo, "issue", "TEST-1");
-        work.sandbox = Some(worker_id.clone());
-        controller.prepare(&repo, &work).await.unwrap();
-        assert!(!work.path.join(".git").exists());
-        assert!(!work.path.join("initial").exists());
-        let guest_change = worker.exec(
-            &worker_id,
-            &["sh".into(), "-eu".into(), "-c".into(),
-                "test -f initial; printf result > change; git config core.hooksPath hooks; mkdir hooks; printf '#!/bin/sh\nprintf untrusted > ran\n' > hooks/pre-commit; chmod +x hooks/pre-commit; git add -A".into()],
-            Some(CHECKOUT),
-        ).await.unwrap();
-        assert_eq!(guest_change.exit_code, 0);
-        let candidate = controller.candidate(&repo, &work, true).await.unwrap();
-        assert!(candidate.diff.contains("+result"));
-        let hooks = worker.exec(
-            &worker_id, &["test".into(), "!".into(), "-e".into(), "ran".into()], Some(CHECKOUT),
-        ).await.unwrap();
-        assert_eq!(hooks.exit_code, 0);
-        worker.stop(&worker_id).await.unwrap();
-        worker.start(&worker_id).await.unwrap();
-        let resumed = controller.candidate(&repo, &work, false).await.unwrap();
-        assert_eq!(resumed.head, candidate.head);
-        controller.publish_branch(&repo, &work, &candidate.head, None).await.unwrap();
-        assert_eq!(git(Path::new(&repo.clone_url), &["rev-parse", &work.branch]), candidate.head);
-        assert!(!work.path.join("hooks/pre-commit").exists());
-        assert!(!work.path.join("change").exists());
-    }).await;
-    let deleted = sandbox.delete(&id).await;
-    result.unwrap();
-    deleted.unwrap();
-}
-
-#[tokio::test]
-async fn trusted_publisher_uses_the_issue_branch_and_requires_the_recorded_remote_head() {
-    let (temp, fixture, repo) = fixture();
-    let controller = sandbox_git(
-        fixture,
-        &repo,
-        crate::agent::sandbox::Sandbox::new(&temp.path().join("unused.sock")).unwrap(),
-    );
-    let work = controller.work(&repo, "issue", "TEST-1");
-    let upstream = Path::new(&repo.clone_url);
-    let original_base = git(upstream, &["rev-parse", "main"]);
-    fs::write(upstream.join("reviewed"), "approved change").unwrap();
-    git(upstream, &["add", "reviewed"]);
-    git(upstream, &["commit", "-m", "reviewed"]);
-    let head = git(upstream, &["rev-parse", "main"]);
-    fs::create_dir(&work.path).unwrap();
-    git(&work.path, &["init", "--bare"]);
-    git(&work.path, &["fetch", &repo.clone_url, "main"]);
-    git(upstream, &["reset", "--hard", &original_base]);
-
-    let mut target = repo.clone();
-    target.base_branch = work.branch.clone();
-    assert!(
-        controller
-            .publish_branch(&target, &work, &head, None)
-            .await
-            .is_err()
-    );
-    assert!(git(upstream, &["branch", "--list", &work.branch]).is_empty());
-
-    git(upstream, &["branch", &work.branch, &original_base]);
-    assert!(
-        controller
-            .publish_branch(&repo, &work, &head, None)
-            .await
-            .is_err()
-    );
-    assert_eq!(git(upstream, &["rev-parse", &work.branch]), original_base);
-    controller
-        .publish_branch(&repo, &work, &head, Some(&original_base))
-        .await
-        .unwrap();
-    assert_eq!(git(upstream, &["rev-parse", &work.branch]), head);
-    assert_eq!(git(upstream, &["rev-parse", "main"]), original_base);
-}
-
-#[tokio::test]
 async fn authenticated_controller_provisions_guest_without_github_credentials() {
     use axum::{Router, body::Bytes, http::HeaderMap, routing::get};
     use serde_json::{Value, json};
@@ -389,4 +274,109 @@ async fn authenticated_controller_provisions_guest_without_github_credentials() 
             .contains("controller-only-token")
     );
     daemon.abort();
+}
+
+#[tokio::test]
+async fn native_fixture_preserves_unpublished_dirty_and_ignored_work_before_sync() {
+    let (tmp, controller, repo) = bare_fixture();
+    let source = tmp.path().join("upstream");
+    fs::write(source.join(".gitignore"), "scratch\n").unwrap();
+    git(&source, &["add", ".gitignore"]);
+    git(&source, &["commit", "-m", "ignore local scratch"]);
+    git(&source, &["push", &repo.clone_url, "main"]);
+    let original = git(&source, &["rev-parse", "HEAD"]);
+    let work = controller.work(&repo, "issue", "TEST-1");
+    controller.prepare(&repo, &work).await.unwrap();
+
+    fs::write(work.path.join("local-commit"), "unpublished").unwrap();
+    let local = controller.candidate(&repo, &work, true).await.unwrap();
+    fs::write(work.path.join("dirty"), "unsaved edit").unwrap();
+    fs::write(source.join("new-base"), "base advance").unwrap();
+    git(&source, &["add", "new-base"]);
+    git(&source, &["commit", "-m", "advance base"]);
+    git(&source, &["push", &repo.clone_url, "main"]);
+    controller.prepare(&repo, &work).await.unwrap();
+    assert_eq!(git(&work.path, &["rev-parse", "HEAD"]), local.head);
+    assert_eq!(
+        fs::read_to_string(work.path.join("dirty")).unwrap(),
+        "unsaved edit"
+    );
+    assert_eq!(
+        fs::read_to_string(work.path.join("local-commit")).unwrap(),
+        "unpublished"
+    );
+
+    fs::write(source.join("scratch"), "human PR version").unwrap();
+    git(&source, &["add", "-f", "scratch"]);
+    git(&source, &["commit", "-m", "track scratch"]);
+    let head = git(&source, &["rev-parse", "HEAD"]);
+    git(
+        &source,
+        &[
+            "push",
+            &repo.clone_url,
+            &format!("HEAD:refs/heads/{}", work.branch),
+        ],
+    );
+    let target = Pr {
+        number: 7,
+        url: String::new(),
+        head: head.clone(),
+        base: original.clone(),
+        merged: false,
+        closed: false,
+        draft: true,
+        merge_sha: None,
+        mergeable: Some(true),
+        checks: crate::git::Checks::Pending,
+    };
+
+    assert!(
+        controller
+            .synchronize_candidate(&repo, &work, &target, &local.head)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(work.path.join("dirty")).unwrap(),
+        "unsaved edit"
+    );
+    fs::remove_file(work.path.join("dirty")).unwrap();
+    assert!(
+        controller
+            .synchronize_candidate(&repo, &work, &target, &original)
+            .await
+            .is_err()
+    );
+    assert_eq!(git(&work.path, &["rev-parse", "HEAD"]), local.head);
+    assert_eq!(
+        fs::read_to_string(work.path.join("local-commit")).unwrap(),
+        "unpublished"
+    );
+
+    git(&work.path, &["reset", "--hard", &original]);
+    fs::write(work.path.join("scratch"), "ignored local version").unwrap();
+    assert!(
+        controller
+            .synchronize_candidate(&repo, &work, &target, &original)
+            .await
+            .is_err()
+    );
+    assert_eq!(git(&work.path, &["rev-parse", "HEAD"]), original);
+    assert_eq!(
+        fs::read_to_string(work.path.join("scratch")).unwrap(),
+        "ignored local version"
+    );
+    fs::remove_file(work.path.join("scratch")).unwrap();
+    for _ in 0..2 {
+        controller
+            .synchronize_candidate(&repo, &work, &target, &original)
+            .await
+            .unwrap();
+    }
+    assert_eq!(git(&work.path, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        fs::read_to_string(work.path.join("scratch")).unwrap(),
+        "human PR version"
+    );
 }

@@ -22,8 +22,8 @@ const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A live App Server subprocess. All threads on it share the same connection.
 pub struct CodexAppServer {
-    connection: Connection,
-    server_info: InitializeResponse,
+    pub(super) connection: Connection,
+    pub(super) server_info: InitializeResponse,
 }
 
 impl CodexAppServer {
@@ -42,14 +42,11 @@ impl CodexAppServer {
 
     /// Launch App Server in an existing sandbox and complete the handshake.
     pub async fn spawn(sandbox_name: &str) -> Result<(Self, CodexMessages), CodexError> {
-        Self::spawn_at(sandbox_name, None).await
+        Self::spawn_command(Self::command(sandbox_name, None, Path::new("sbx"))).await
     }
 
-    pub(crate) async fn spawn_at(
-        sandbox_name: &str,
-        socket: Option<&Path>,
-    ) -> Result<(Self, CodexMessages), CodexError> {
-        let mut command = Command::new("sbx");
+    pub(super) fn command(sandbox_name: &str, socket: Option<&Path>, launcher: &Path) -> Command {
+        let mut command = Command::new(launcher);
         if let Some(socket) = socket {
             command.env(
                 "DOCKER_SANDBOXES_API",
@@ -67,28 +64,14 @@ impl CodexAppServer {
             "--listen",
             "stdio://",
         ]);
-        Self::spawn_command(command).await
+        command
     }
 
     pub(super) async fn spawn_command(
-        mut command: Command,
+        command: Command,
     ) -> Result<(Self, CodexMessages), CodexError> {
-        let child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()?;
-        let (connection, messages) = Connection::new(child);
-        let server_info = timeout(INITIALIZE_TIMEOUT, async {
-            let response = connection
-                .request("initialize", InitializeParams::looma())
-                .await?;
-            connection.initialized().await?;
-            Ok::<_, CodexError>(response)
-        })
-        .await
-        .map_err(|_| CodexError::InitializeTimeout)??;
+        let (connection, messages) = Self::launch(command)?;
+        let server_info = Self::initialize(&connection).await?;
         Ok((
             Self {
                 connection,
@@ -96,6 +79,30 @@ impl CodexAppServer {
             },
             messages,
         ))
+    }
+
+    pub(super) fn launch(mut command: Command) -> Result<(Connection, CodexMessages), CodexError> {
+        let child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()?;
+        Ok(Connection::new(child))
+    }
+
+    pub(super) async fn initialize(
+        connection: &Connection,
+    ) -> Result<InitializeResponse, CodexError> {
+        timeout(INITIALIZE_TIMEOUT, async {
+            let response = connection
+                .request("initialize", InitializeParams::looma())
+                .await?;
+            connection.initialized().await?;
+            Ok::<_, CodexError>(response)
+        })
+        .await
+        .map_err(|_| CodexError::InitializeTimeout)?
     }
 
     pub fn server_info(&self) -> &InitializeResponse {

@@ -16,18 +16,52 @@ pub(super) struct Guest {
 
 impl Git {
     pub fn for_sandbox(cfg: &crate::config::Config, sandbox: Sandbox) -> Result<Self> {
+        Ok(Self::with_forge(
+            cfg,
+            sandbox,
+            Github::new(&cfg.github, &cfg.repositories)?,
+        ))
+    }
+
+    /// Use a supplied GitHub API origin and explicit local repository paths.
+    pub fn for_local_sandbox(
+        cfg: &crate::config::Config,
+        sandbox: Sandbox,
+        api: &str,
+    ) -> Result<Self> {
+        let uri = reqwest::Url::parse(api).map_err(|_| block("invalid local GitHub origin"))?;
+        ensure(
+            uri.scheme() == "http"
+                && uri.host_str() == Some("127.0.0.1")
+                && cfg.repositories.iter().all(|repo| {
+                    Path::new(&repo.clone_url).is_dir() && Path::new(&repo.clone_url).is_absolute()
+                }),
+            "expected loopback GitHub and absolute local repositories",
+        )?;
+        let pem = fs::read(&cfg.github.private_key).map_err(io_fault)?;
+        let mut git = Self::with_forge(
+            cfg,
+            sandbox,
+            Github::app(cfg.github.app_id, &pem, &cfg.repositories, api)?,
+        );
+        git.local_remote = true;
+        Ok(git)
+    }
+
+    fn with_forge(cfg: &crate::config::Config, sandbox: Sandbox, forge: Github) -> Self {
         let service = &cfg.service;
-        Ok(Self {
+        Self {
             root: service.workspace_root.clone(),
             name: service.git_name.clone(),
             email: service.git_email.clone(),
             timeout: Duration::from_secs(service.command_timeout_seconds),
-            forge: Arc::new(Github::new(&cfg.github, &cfg.repositories)?),
+            forge: Arc::new(forge),
+            local_remote: false,
             guest: Some(Guest {
                 sandbox,
                 credential: cfg.sandbox.credential.clone(),
             }),
-        })
+        }
     }
 
     #[cfg(test)]

@@ -125,6 +125,28 @@ impl LinearClient {
         .await
     }
 
+    /// Connect to explicitly supplied OAuth and GraphQL endpoints without a system proxy.
+    pub async fn with_endpoints(
+        client_id: String,
+        client_secret: String,
+        endpoint: String,
+        oauth_endpoint: String,
+    ) -> Result<Self> {
+        Self::connect(
+            Self::http_builder()
+                .no_proxy()
+                .build()
+                .map_err(|_| malformed())?,
+            endpoint,
+            OAuth {
+                endpoint: oauth_endpoint,
+                client_id,
+                client_secret,
+            },
+        )
+        .await
+    }
+
     /// Configure verification with the secret from the Linear webhook settings.
     pub fn with_webhook_secret(mut self, secret: String) -> Self {
         self.webhook_secret = Some(secret);
@@ -151,16 +173,23 @@ impl LinearClient {
     }
 
     fn http_client() -> Result<Client> {
-        Client::builder()
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
+        Self::http_builder()
             .build()
             .map_err(|_| LinearError::Block("Linear HTTP setup failed".into()))
     }
 
+    fn http_builder() -> reqwest::ClientBuilder {
+        Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+    }
+
     async fn new_at(endpoint: String, oauth: OAuth) -> Result<Self> {
-        let client = Self::http_client()?;
+        Self::connect(Self::http_client()?, endpoint, oauth).await
+    }
+
+    async fn connect(client: Client, endpoint: String, oauth: OAuth) -> Result<Self> {
         let credential = oauth.authenticate(&client).await?;
         let identity = Self::viewer(&client, &endpoint, &credential).await?;
         Ok(Self {
