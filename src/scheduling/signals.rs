@@ -43,6 +43,22 @@ pub(crate) struct Wake {
     pub github: Vec<Message>,
 }
 
+pub(crate) struct Active<'a> {
+    signals: &'a Mutex<Signals>,
+    task: &'a Dispatch,
+    pub wake: Option<Wake>,
+}
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        // A cancelled or panicking handler must also release its issue and unconsumed input.
+        self.signals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finish(self.task, self.wake.take());
+    }
+}
+
 impl Signals {
     pub fn pending(&mut self, issue: &Issue, known: bool) -> &mut Wake {
         self.pending.entry(issue.id.clone()).or_insert_with(|| {
@@ -72,16 +88,22 @@ impl Signals {
         }
     }
 
-    pub fn start(&mut self, issue: &str) -> bool {
-        let std::collections::hash_map::Entry::Vacant(active) = self.active.entry(issue.to_owned())
+    pub fn start<'a>(signals: &'a Mutex<Self>, task: &'a Dispatch) -> Option<Active<'a>> {
+        let mut state = signals.lock().unwrap();
+        let std::collections::hash_map::Entry::Vacant(active) =
+            state.active.entry(task.issue.clone())
         else {
-            return false;
+            return None;
         };
         active.insert(CancellationToken::new());
-        true
+        Some(Active {
+            signals,
+            task,
+            wake: None,
+        })
     }
 
-    pub fn finish(&mut self, task: &Dispatch, wake: Option<Wake>) {
+    fn finish(&mut self, task: &Dispatch, wake: Option<Wake>) {
         self.active.remove(&task.issue);
         self.steering.remove(&task.issue);
         let Some(mut wake) = wake else { return };

@@ -3,6 +3,9 @@ mod queue;
 mod signals;
 #[cfg(test)]
 mod testing;
+#[cfg(test)]
+mod tests;
+mod worker;
 
 pub(crate) use queue::Dispatch;
 pub use signals::order;
@@ -10,15 +13,16 @@ pub(crate) use signals::{Signals, Wake};
 
 use crate::engine::Job;
 use anyhow::Result;
-use apalis_sqlite::SqliteStorage;
 use sqlx::{
     SqlitePool, query, query_scalar,
     sqlite::{SqliteConnectOptions, SqliteJournalMode},
 };
 use std::{
     path::Path,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::Notify;
 
 pub fn now() -> i64 {
     SystemTime::now()
@@ -30,6 +34,7 @@ pub fn now() -> i64 {
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
+    ready: Arc<Notify>,
 }
 
 impl Store {
@@ -43,10 +48,10 @@ impl Store {
         )
         .await?;
         sqlx::migrate!().run(&pool).await?;
-        let mut migrations = SqliteStorage::<()>::migrations();
-        migrations.dangerous_set_table_name("_apalis_migrations");
-        migrations.run(&pool).await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            ready: Arc::default(),
+        })
     }
 
     /// Close the shared pool for all clones after stopping the controller.

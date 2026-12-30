@@ -18,7 +18,7 @@ linear_api: Linear {class: system}
 github: GitHub {class: system}
 sandbox: Docker Sandboxes {class: system}
 codex: Codex App Server {class: system}
-scheduling: "scheduling\nPending wakes · priority · active deliveries\nApalis worker · retry budgets · recovery\nCheckpoints · cooldowns · sessions" {class: module}
+scheduling: "scheduling\nPending wakes · priority · active deliveries\nTokio worker · retry budgets · recovery\nCheckpoints · cooldowns · sessions" {class: module}
 sqlite: SQLite {shape: cylinder; class: system}
 
 linear_api -> linear: "Issue / Comment / AgentSession webhooks\nCreate, change, remove / prompt or stop"
@@ -38,4 +38,4 @@ codex -> agent: "Turn started/completed · item completion\nCompleted / Interrup
 linear -> scheduling: "Restore and save issue ↔ session associations"
 engine -> scheduling: "Schedule issues · load and save state\nStart, finish or interrupt a delivery"
 scheduling -> engine: "Dispatch by issue ID"
-scheduling -> sqlite: "Controller state · checkpoints · cooldowns\nLinear sessions · Apalis queue"
+scheduling -> sqlite: "Controller state · checkpoints · cooldowns\nLinear sessions · issue deliveries"

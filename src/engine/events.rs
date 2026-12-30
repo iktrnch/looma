@@ -280,12 +280,7 @@ impl Engine {
         let period = Duration::from_secs(self.cfg.service.poll_interval_seconds);
         let mut maintenance =
             tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        // Run startup reconciliation before ordinary dispatch can spend a delivery budget.
-        let mut reconcile = true;
         loop {
-            if let Err(error) = self.schedule(reconcile).await {
-                warn!(%error, "Could not schedule issue work");
-            }
             let (maintenance, notifications) = tokio::select! {
                 _ = retry.tick() => {
                     let notifications = if !failed.is_empty()
@@ -302,7 +297,6 @@ impl Engine {
                 Some(event) = events.recv() => (false, vec![Notification::Linear(event)]),
                 Some(event) = github.recv() => (false, vec![Notification::Github(event)]),
             };
-            reconcile = maintenance;
             let mut notifications = notifications.into_iter();
             while let Some(notification) = notifications.next() {
                 let result = match &notification {
@@ -329,10 +323,13 @@ impl Engine {
                     }
                 }
             }
+            if let Err(error) = self.schedule(maintenance).await {
+                warn!(%error, "Could not schedule issue work");
+            }
         }
     }
 
-    async fn schedule(&self, maintenance: bool) -> Result<()> {
+    pub(super) async fn schedule(&self, maintenance: bool) -> Result<()> {
         let issues = if maintenance {
             Some(
                 self.store

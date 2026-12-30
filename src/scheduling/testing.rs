@@ -34,7 +34,7 @@ impl Store {
     }
 
     pub(crate) async fn delivery(&self, issue: &str) -> Option<(String, String, i64)> {
-        sqlx::query_as("SELECT id, status, attempts FROM Jobs WHERE idempotency_key=?")
+        sqlx::query_as("SELECT id, status, attempts FROM deliveries WHERE issue=?")
             .bind(issue)
             .fetch_optional(&self.pool)
             .await
@@ -42,7 +42,7 @@ impl Store {
     }
 
     pub(crate) async fn exhaust_delivery(&self, issue: &str) {
-        query("UPDATE Jobs SET status='Failed', attempts=max_attempts WHERE idempotency_key=?")
+        query("UPDATE deliveries SET status='Exhausted', attempts=max_attempts WHERE issue=?")
             .bind(issue)
             .execute(&self.pool)
             .await
@@ -50,7 +50,7 @@ impl Store {
     }
 
     pub(crate) async fn exhausted_attempts(&self, issue: &str) -> i64 {
-        query_scalar("SELECT attempts FROM Jobs WHERE idempotency_key=? AND status='Failed' AND attempts=max_attempts")
+        query_scalar("SELECT attempts FROM deliveries WHERE issue=? AND status='Exhausted' AND attempts=max_attempts")
             .bind(issue).fetch_one(&self.pool).await.unwrap()
     }
 
@@ -148,8 +148,8 @@ impl Store {
     pub(crate) async fn record_failed_attempts(&self) {
         sqlx::raw_sql(
             "CREATE TABLE failed_attempts (id TEXT, attempts INTEGER, max_attempts INTEGER);
-         CREATE TRIGGER record_failed_attempt AFTER UPDATE OF attempts ON Jobs
-         WHEN NEW.status IN ('Failed', 'Killed') BEGIN
+         CREATE TRIGGER record_failed_attempt AFTER UPDATE OF attempts ON deliveries
+         WHEN OLD.status='Running' AND NEW.status IN ('Pending', 'Exhausted') BEGIN
              INSERT INTO failed_attempts VALUES (NEW.id, NEW.attempts, NEW.max_attempts);
          END;",
         )
@@ -159,7 +159,7 @@ impl Store {
     }
 
     pub(crate) async fn reject_enqueue(&self) {
-        sqlx::query("CREATE TRIGGER reject_enqueue BEFORE INSERT ON Jobs BEGIN SELECT RAISE(ABORT, 'queue unavailable'); END")
+        sqlx::query("CREATE TRIGGER reject_enqueue BEFORE INSERT ON deliveries BEGIN SELECT RAISE(ABORT, 'queue unavailable'); END")
         .execute(&self.pool).await.unwrap();
     }
 

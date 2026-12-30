@@ -164,7 +164,9 @@ Omit `mixins` to use the pinned Codex workload alone. Docker resolves the mixins
 3. Keep any repository `key` that differs from the repository name. Leave custom statuses, credentials, models, mixins and limits in place. Values that match the defaults can be omitted.
 4. Run `docker compose pull`, then `docker compose up -d` and check the logs.
 
-For older token-based installs, replace `github.token` with the GitHub App configuration above. Saved PRs and branches are reused. The existing forward migration keeps the latest checkpoint per issue and removes the historical workflow audit and operator-control tables. Issues previously using `codex exec` start App Server threads on their next turn using the retained sandbox, checkout and workflow context. Trigger a fresh Linear event for pending issues without a checkpoint. No database reset is required. Take issues out of delegation before upgrading if they were stopped only through the old operator CLI.
+The SQLite delivery queue starts empty on the first upgrade from Apalis. Looma keeps existing checkpoints and reconciles eligible work at startup. Outstanding Apalis deliveries are not imported. Trigger a fresh Linear event for pending issues without a checkpoint.
+
+For older token-based installs, replace `github.token` with the GitHub App configuration above. Saved PRs and branches are reused. The existing forward migration keeps the latest checkpoint per issue and removes the historical workflow audit and operator-control tables. Issues previously using `codex exec` start App Server threads on their next turn using the retained sandbox, checkout and workflow context. No database reset is required. Take issues out of delegation before upgrading if they were stopped only through the old operator CLI.
 
 Remove `service.min_free_mb`, `workflow.lease_seconds` and `workflow.max_retry_backoff_seconds` from older settings if present. Active work uses Linear delegation and statuses. Legacy native checkouts remain on disk and require manual recovery before their unpublished work can be moved into a sandbox.
 

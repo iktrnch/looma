@@ -453,9 +453,7 @@ impl Harness {
             loop {
                 poll.tick().await;
                 let delivery = sqlx::query_as::<_, (String, String)>(
-                    "SELECT id, status FROM Jobs
-                     WHERE json_extract(CAST(job AS TEXT), '$.issue')=?
-                     ORDER BY rowid DESC LIMIT 1",
+                    "SELECT id, status FROM deliveries WHERE issue=?",
                 )
                 .bind(issue)
                 .fetch_optional(&self.observer)
@@ -463,14 +461,14 @@ impl Harness {
                 .unwrap();
                 if let Some((id, status)) = delivery
                     && Some(id.as_str()) != after
-                    && status == "Done"
+                    && status == "Completed"
                 {
                     return id;
                 }
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("{issue}: expected a settled Apalis delivery after {after:?}"))
+        .unwrap_or_else(|_| panic!("{issue}: expected a settled delivery after {after:?}"))
     }
 
     pub async fn wait(
@@ -547,14 +545,14 @@ impl Harness {
             );
         }
         let queue = sqlx::query_scalar::<_,String>(
-            "SELECT json_object('id',id,'issue',json_extract(CAST(job AS TEXT),'$.issue'),'status',status,'attempts',attempts,'max_attempts',max_attempts,'result',last_result) FROM Jobs ORDER BY rowid DESC LIMIT 12"
+            "SELECT json_object('id',id,'issue',issue,'status',status,'attempts',attempts,'max_attempts',max_attempts) FROM deliveries ORDER BY created_at DESC, rowid DESC LIMIT 12"
         ).fetch_all(&self.observer).await;
         let linear = self.linear.data.lock().unwrap();
         let github = self.github.data.lock().unwrap();
         let sandbox = self.sandbox.data.lock().unwrap();
         let tail = |events: &[String]| events.iter().rev().take(12).cloned().collect::<Vec<_>>();
         eprintln!(
-            "Apalis deliveries {queue:?}\nLinear transitions {:?}, comments {}, recent activities {:?}\nGitHub writes {:?}, {} comments, {} reviews\nSandboxes {:?}, lifecycle {:?}\nFixture request errors: {:?} {:?} {:?}",
+            "Issue deliveries {queue:?}\nLinear transitions {:?}, comments {}, recent activities {:?}\nGitHub writes {:?}, {} comments, {} reviews\nSandboxes {:?}, lifecycle {:?}\nFixture request errors: {:?} {:?} {:?}",
             tail(&linear.events),
             linear.comments.len(),
             linear.activities.iter().rev().take(8).collect::<Vec<_>>(),

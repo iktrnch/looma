@@ -158,15 +158,6 @@ impl Engine {
         self.store.defer("control", until).await
     }
     pub async fn run(&self, shutdown: CancellationToken) -> Result<()> {
-        let engine = self.clone();
-        let worker = self.store.run_worker(self.cfg.service.max_concurrent_issues, move |task| {
-            let engine = engine.clone();
-            async move {
-                engine.advance(&task, true).await.inspect_err(|error| {
-                    warn!(issue_id = task.issue, error = %engine.clean(&error.to_string()), "Issue delivery failed");
-                })
-            }
-        });
         let events = self
             .deliveries
             .lock()
@@ -179,23 +170,37 @@ impl Engine {
             .unwrap()
             .take()
             .context("engine already running")?;
+        let controller = async {
+            self.store.recover_deliveries().await?;
+            // Reconcile before the worker can spend a newly queued delivery's budget.
+            if let Err(error) = self.schedule(true).await {
+                warn!(%error, "Could not schedule startup reconciliation");
+            }
+            let engine = self.clone();
+            let worker = self.store.run_worker(self.cfg.service.max_concurrent_issues, move |task| async move {
+                engine.advance(&task, true).await.inspect_err(|error| {
+                    warn!(issue_id = task.issue, error = %engine.clean(&error.to_string()), "Issue delivery failed");
+                })
+            });
+            tokio::select! {
+                biased;
+                _ = self.dispatch_events(events, github) => Ok(()),
+                result = worker => result,
+            }
+        };
         // The next controller reconciles interrupted deliveries using persisted threads.
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => Ok(()),
-            _ = self.dispatch_events(events, github) => Ok(()),
-            result = worker => result,
+            result = controller => result,
         }
     }
 
     async fn advance(&self, task: &Dispatch, continuous: bool) -> Result<()> {
-        if !self.signals.lock().unwrap().start(&task.issue) {
+        let Some(mut active) = Signals::start(&self.signals, task) else {
             return Ok(());
-        }
-        let mut wake = None;
-        let result = self.advance_job(task, continuous, &mut wake).await;
-        self.signals.lock().unwrap().finish(task, wake);
-        result
+        };
+        self.advance_job(task, continuous, &mut active.wake).await
     }
 
     async fn advance_job(

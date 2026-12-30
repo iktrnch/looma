@@ -544,7 +544,7 @@ async fn sqlite_reopens_complete_checkpoints_and_keeps_issues_independent() {
 }
 
 #[tokio::test]
-async fn a_completed_apalis_delivery_can_be_scheduled_again() {
+async fn a_completed_delivery_can_be_scheduled_again() {
     let f = Fixture::new().await;
     let engine = f.start().await;
     let task = Dispatch::new("probe-redelivery".into());
@@ -555,7 +555,7 @@ async fn a_completed_apalis_delivery_can_be_scheduled_again() {
                 if f.store
                     .delivery(&task.issue)
                     .await
-                    .is_some_and(|(_, status, _)| status == "Done")
+                    .is_some_and(|(_, status, _)| status == "Completed")
                 {
                     break;
                 }
@@ -564,7 +564,7 @@ async fn a_completed_apalis_delivery_can_be_scheduled_again() {
         })
         .await
         .unwrap();
-        f.store.seed_delivery(task, 2).await;
+        engine.store.seed_delivery(task, 2).await;
         wait_for(&f, |s| {
             s.probe_calls.get("probe-redelivery") == Some(&2) && s.probe_active == 0
         })
@@ -574,7 +574,7 @@ async fn a_completed_apalis_delivery_can_be_scheduled_again() {
 }
 
 #[tokio::test]
-async fn apalis_dispatches_coalesced_issue_wakes_in_priority_order() {
+async fn scheduler_dispatches_coalesced_issue_wakes_in_priority_order() {
     let mut f = Fixture::new().await;
     f.cfg.service.max_concurrent_issues = 1;
     let engine = f.start().await;
@@ -614,7 +614,7 @@ async fn exhausted_delivery_budget_does_not_immediately_enqueue_the_same_failed_
     let ready = f.start_cycle(&engine, Phase::ReadyForHuman).await;
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    // Keep Apalis's acknowledgements even if scheduling deletes the expired row.
+    // Keep each acknowledgement even if a later wake replaces the delivery.
     f.store.record_failed_attempts().await;
     {
         let mut s = f.scenario();
@@ -664,7 +664,7 @@ async fn exhausted_delivery_budget_does_not_immediately_enqueue_the_same_failed_
         assert_eq!(f.scenario().attempt_ids.len(), 2);
         assert!(
             replacement.is_none(),
-            "exhausted Apalis delivery replaced by {replacement:?} without new input"
+            "exhausted delivery replaced by {replacement:?} without new input"
         );
 
         f.scenario().issue_unavailable = false;
@@ -728,7 +728,7 @@ async fn input_coalesced_before_execution_shares_the_queued_retry_budget() {
             loop {
                 let (id, status, attempts) = delivery().await;
                 assert_eq!(id, original);
-                if matches!(status.as_str(), "Failed" | "Killed") {
+                if status == "Exhausted" {
                     assert_eq!(attempts, 1);
                     break;
                 }
@@ -769,7 +769,7 @@ async fn new_input_during_the_last_attempt_reopens_only_its_delivery() {
     f.cfg.service.poll_interval_seconds = 60;
     let engine = f.start().await;
     let ready = f.start_cycle(&engine, Phase::ReadyForHuman).await;
-    enqueue(&f, "probe-unrelated").await;
+    enqueue(&f.store, "probe-unrelated").await;
     f.store.exhaust_delivery("probe-unrelated").await;
 
     let entered = Arc::new(tokio::sync::Notify::new());

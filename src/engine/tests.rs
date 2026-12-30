@@ -2193,12 +2193,12 @@ async fn wait_for(f: &Fixture, predicate: impl Fn(&Scenario) -> bool) {
 }
 
 #[tokio::test]
-async fn apalis_retries_failed_delivery_and_enforces_worker_capacity() {
+async fn scheduler_retries_failed_delivery_and_enforces_worker_capacity() {
     let mut f = Fixture::new().await;
     f.cfg.service.max_concurrent_issues = 2;
     let engine = f.start().await;
     for issue in ["probe-retry", "probe-first", "probe-second", "probe-third"] {
-        enqueue(&f, issue).await;
+        enqueue(&f.store, issue).await;
     }
     let stop = CancellationToken::new();
     let shutdown = stop.clone();
@@ -2215,17 +2215,22 @@ async fn apalis_retries_failed_delivery_and_enforces_worker_capacity() {
 }
 
 #[tokio::test]
-async fn apalis_recovers_orphaned_delivery_after_controller_restart() {
+async fn scheduler_recovers_orphaned_delivery_after_controller_restart() {
     let f = Fixture::new().await;
     let first = f.start().await;
     let issue = "probe-orphan";
-    enqueue(&f, issue).await;
+    enqueue(&f.store, issue).await;
 
     let crashed = tokio::spawn(async move { first.run(CancellationToken::new()).await });
     wait_for(&f, |s| s.probe_calls.get(issue) == Some(&1)).await;
     crashed.abort();
     assert!(crashed.await.unwrap_err().is_cancelled());
     f.scenario().probe_active = 0;
+
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    f.start().await.run(cancelled).await.unwrap();
+    assert_eq!(f.store.delivery(issue).await.unwrap().1, "Running");
 
     let engine = f.start().await;
     let stop = CancellationToken::new();
@@ -2247,6 +2252,7 @@ async fn clarification_wait_releases_the_worker_and_only_a_matching_event_resume
     f.scenario().developer_questions = 1;
     f.scenario().fail_reaction = true;
     let engine = f.start().await;
+    let store = engine.store.clone();
     let events = engine.event_sender();
     events.send(f.issue_event()).await.unwrap();
     let stop = CancellationToken::new();
@@ -2261,7 +2267,7 @@ async fn clarification_wait_releases_the_worker_and_only_a_matching_event_resume
             .any(|comment| comment.body.contains("Clarification required"))
     })
     .await;
-    enqueue(&f, "probe-while-waiting").await;
+    enqueue(&store, "probe-while-waiting").await;
     wait_for(&f, |scenario| {
         scenario.probe_calls.get("probe-while-waiting") == Some(&1)
     })
@@ -2330,25 +2336,25 @@ async fn clarification_wait_releases_the_worker_and_only_a_matching_event_resume
     daemon.await.unwrap().unwrap();
 }
 
-async fn enqueue(f: &Fixture, issue: &str) {
+async fn enqueue(store: &Store, issue: &str) {
     use crate::scheduling::Dispatch;
-    f.store.seed_delivery(Dispatch::new(issue.into()), 4).await;
+    store.seed_delivery(Dispatch::new(issue.into()), 4).await;
 }
 
 #[tokio::test]
-async fn repeated_scheduling_keeps_one_active_apalis_delivery() {
+async fn repeated_scheduling_keeps_one_active_delivery() {
     let mut f = Fixture::new().await;
     f.cfg.service.poll_interval_seconds = 1;
     let engine = f.start().await;
-    enqueue(&f, "probe-orphan").await;
+    enqueue(&f.store, "probe-orphan").await;
     let stop = CancellationToken::new();
     let daemon = tokio::spawn({
         let stop = stop.clone();
         async move { engine.run(stop).await }
     });
     wait_for(&f, |s| s.probe_calls.get("probe-orphan") == Some(&1)).await;
-    enqueue(&f, "probe-orphan").await;
-    enqueue(&f, "probe-orphan").await;
+    enqueue(&f.store, "probe-orphan").await;
+    enqueue(&f.store, "probe-orphan").await;
     sleep(Duration::from_millis(500)).await;
     assert_eq!(f.scenario().probe_calls["probe-orphan"], 1);
     daemon.abort();

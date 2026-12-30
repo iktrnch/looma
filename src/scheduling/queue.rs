@@ -1,19 +1,12 @@
-//! Apalis transport and delivery ownership.
+//! Durable ownership and retry accounting for one delivery per issue.
 use super::Store;
 use anyhow::Result;
-use apalis::prelude::{BackendExt, TaskBuilder, WorkerBuilder, WorkerBuilderExt};
-use apalis_sqlite::{Config, SqliteStorage};
-use serde::{Deserialize, Serialize};
 use sqlx::query;
-use std::time::Duration;
 use uuid::Uuid;
 
-const QUEUE: &str = "looma-issues-v3";
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub(crate) struct Dispatch {
     pub issue: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     wake_id: String,
 }
 
@@ -30,34 +23,13 @@ impl Dispatch {
     }
 }
 
+pub(super) struct Claim {
+    id: String,
+    attempts: i64,
+    pub task: Dispatch,
+}
+
 impl Store {
-    pub(crate) async fn run_worker<F, Fut>(&self, concurrency: usize, handle: F) -> Result<()>
-    where
-        F: Fn(Dispatch) -> Fut + Clone + Send + Sync + 'static,
-        Fut: Future<Output = Result<()>> + Send + 'static,
-    {
-        WorkerBuilder::new(format!("looma-{}", Uuid::new_v4()))
-            .backend(self.queue().poll_with_interval(Duration::from_millis(250)))
-            .concurrency(concurrency)
-            .build(move |task: Dispatch| {
-                let result = handle(task);
-                async move { result.await.map_err(std::io::Error::other) }
-            })
-            .run()
-            .await?;
-        Ok(())
-    }
-
-    fn queue(&self) -> SqliteStorage<Dispatch> {
-        SqliteStorage::new(&self.pool).with_config(
-            Config::default()
-                .queue(QUEUE)
-                .batch_size(1)
-                .heartbeat_interval(Duration::from_secs(2))
-                .missed_heartbeats(3),
-        )
-    }
-
     pub(super) async fn enqueue(
         &self,
         due: impl FnOnce() -> Vec<Dispatch>,
@@ -67,41 +39,72 @@ impl Store {
         // An acknowledgement must not exhaust a row after we snapshot its wake.
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let dispatches = due();
-        if dispatches.is_empty() {
-            tx.rollback().await?;
-            return Ok(());
-        }
-        let tasks = dispatches
-            .iter()
-            .enumerate()
-            .map(|(index, task)| {
-                Ok(TaskBuilder::new(serde_json::to_vec(task)?)
-                    .idempotency_key(task.issue.clone())
-                    .priority(dispatches.len() - index)
-                    .max_attempts(attempts)
-                    .build())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        query("DELETE FROM Jobs WHERE job_type=? AND status='Done'")
-            .bind(QUEUE)
-            .execute(&mut *tx)
-            .await?;
-        for (dispatch, task) in dispatches.iter().zip(&tasks) {
-            // A restored wake carries the same payload as its exhausted delivery.
-            query(
-                "DELETE FROM Jobs WHERE job_type=? AND idempotency_key=? AND
-                (status='Killed' OR (status='Failed' AND attempts>=max_attempts))
-                AND (? OR job<>?)",
+        let mut changed = false;
+        for (index, task) in dispatches.iter().enumerate() {
+            let result = query(
+                "INSERT INTO deliveries(issue, id, wake_id, priority, max_attempts)
+                 VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT(issue) DO UPDATE SET
+                    id=excluded.id, wake_id=excluded.wake_id, priority=excluded.priority,
+                    status='Pending', attempts=0, max_attempts=excluded.max_attempts,
+                    created_at=excluded.created_at
+                 WHERE status='Completed' OR
+                    (status='Exhausted' AND (? OR wake_id<>excluded.wake_id))",
             )
-            .bind(QUEUE)
-            .bind(&dispatch.issue)
+            .bind(&task.issue)
+            .bind(Uuid::new_v4().to_string())
+            .bind(&task.wake_id)
+            .bind((dispatches.len() - index) as i64)
+            .bind(attempts as i64)
             .bind(maintenance)
-            .bind(&task.args)
             .execute(&mut *tx)
             .await?;
+            changed |= result.rows_affected() != 0;
         }
-        apalis_sqlite::queries::push_tasks(&mut tx, QUEUE, &tasks).await?;
         tx.commit().await?;
+        if changed {
+            self.ready.notify_one();
+        }
+        Ok(())
+    }
+
+    pub(super) async fn claim(&self) -> Result<Option<Claim>> {
+        let row = sqlx::query_as::<_, (String, i64, String, String)>(
+            "UPDATE deliveries SET status='Running'
+             WHERE issue=(SELECT issue FROM deliveries WHERE status='Pending'
+                          ORDER BY priority DESC, created_at, id LIMIT 1)
+             RETURNING id, attempts, issue, wake_id",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(id, attempts, issue, wake_id)| Claim {
+            id,
+            attempts,
+            task: Dispatch { issue, wake_id },
+        }))
+    }
+
+    pub(super) async fn acknowledge(&self, claim: &Claim, success: bool) -> Result<()> {
+        query(
+            "UPDATE deliveries SET attempts=attempts+1,
+                status=CASE WHEN ? THEN 'Completed'
+                            WHEN attempts+1 >= max_attempts THEN 'Exhausted'
+                            ELSE 'Pending' END
+             WHERE id=? AND status='Running' AND attempts=?",
+        )
+        .bind(success)
+        .bind(&claim.id)
+        .bind(claim.attempts)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    // Only the controller holding the daemon lock can reclaim unacknowledged work.
+    pub(crate) async fn recover_deliveries(&self) -> Result<()> {
+        query("UPDATE deliveries SET status='Pending' WHERE status='Running'")
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 }
