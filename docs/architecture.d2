@@ -18,6 +18,7 @@ linear_api: Linear {class: system}
 github: GitHub {class: system}
 sandbox: Docker Sandboxes {class: system}
 codex: Codex App Server {class: system}
+scheduling: "scheduling\nPending wakes · priority · active deliveries\nTokio worker · retry budgets · recovery\nCheckpoints · cooldowns · sessions" {class: module}
 sqlite: SQLite {shape: cylinder; class: system}
 
 linear_api -> linear: "Issue / Comment / AgentSession webhooks\nCreate, change, remove / prompt or stop"
@@ -34,5 +35,7 @@ git -> agent: "Sandbox lifecycle · Exec · file transfer"
 agent -> sandbox: "Lifecycle / operations · command · file transfer\n→ status, Exec, bytes or Fault"
 agent -> codex: "Thread start/resume/read · turn start/steer\nTool response · session close"
 codex -> agent: "Turn started/completed · item completion\nCompleted / Interrupted / Failed / InProgress\nTool request · quota · protocol fault"
-linear -> sqlite: "Read/write issue ↔ session association"
-engine -> sqlite: "Read/write checkpoint and cooldown\nApalis issue delivery and acknowledgement"
+linear -> scheduling: "Restore and save issue ↔ session associations"
+engine -> scheduling: "Schedule issues · load and save state\nStart, finish or interrupt a delivery"
+scheduling -> engine: "Dispatch by issue ID"
+scheduling -> sqlite: "Controller state · checkpoints · cooldowns\nLinear sessions · issue deliveries"

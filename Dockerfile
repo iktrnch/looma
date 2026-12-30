@@ -14,6 +14,7 @@ RUN apt-get update \
     && install -d -m 0755 /etc/looma /run/looma/sandboxes
 COPY --from=build /build/target/release/looma /usr/local/bin/looma
 USER 1000:1000
-WORKDIR /var/lib/looma
+WORKDIR /etc/looma
+EXPOSE 5661
 ENTRYPOINT ["/bin/sh", "-c", "umask 077; exec /usr/local/bin/looma \"$@\"", "looma"]
-CMD ["--config", "/etc/looma/settings.toml", "run"]
+CMD ["run"]

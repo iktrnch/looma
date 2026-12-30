@@ -17,7 +17,7 @@ async fn e2e_08_restart_resumes_ci_and_original_linear_session() {
         let session = sqlx::query_scalar::<_, String>(
             "SELECT session_id FROM linear_sessions WHERE issue_id='one'",
         )
-        .fetch_one(h.store.pool())
+        .fetch_one(&h.observer)
         .await
         .unwrap();
         assert_eq!(session, "session-one");

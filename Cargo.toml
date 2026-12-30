@@ -32,8 +32,6 @@ toml = "1"
 tracing = "0.1"
 tracing-subscriber = {version="0.3",features=["json","env-filter"]}
 uuid = {version="1",features=["v4"]}
-apalis = { version = "1", default-features = false, features = ["limit"] }
-apalis-sqlite = { version = "1.4", default-features = false, features = ["json", "migrate"] }
 
 [dev-dependencies]
 wiremock = "0.6"

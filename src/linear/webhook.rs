@@ -333,16 +333,17 @@ impl LinearClient {
 
 impl LinearClient {
     async fn save_session(&self, issue: &str, session: &str) -> super::Result<()> {
-        let pool = self
+        let store = self
             .session_store
             .as_ref()
             .ok_or_else(|| LinearError::Block("Linear session store is unavailable".into()))?;
-        sqlx::query("INSERT INTO linear_sessions(issue_id,session_id) VALUES(?,?) ON CONFLICT(issue_id) DO UPDATE SET session_id=excluded.session_id")
-            .bind(issue).bind(session).execute(pool).await.map_err(|error| {
+        store
+            .save_linear_session(issue, session)
+            .await
+            .map_err(|error| {
                 tracing::warn!(issue_id = issue, session_id = session, %error, "Could not persist Linear session");
                 LinearError::Retry("Could not persist Linear session".into(), None)
-            })?;
-        Ok(())
+            })
     }
 
     pub(crate) async fn recover_session(&self, issue: &str, session: &str) -> super::Result<bool> {

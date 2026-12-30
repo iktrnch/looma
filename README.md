@@ -4,13 +4,24 @@ Looma works through Linear as an assignable software developer. Delegate a Todo 
 
 ## Deploy
 
-### 1. Prepare the Linux host
+Looma runs as one Docker Compose service. Keep three files together on the controller host.
 
-Use an x86-64 host with hardware virtualization enabled, available `/dev/kvm`, Docker Engine and Docker Compose. Run the Docker Sandboxes daemon under a dedicated host user with access to KVM. Docker documents support for Ubuntu 24.04 and newer. Looma's prebuilt controller targets `linux/amd64`. [Install Docker Sandboxes](https://docs.docker.com/sandboxes-cli/install/)
+| File | Purpose |
+| --- | --- |
+| [`compose.yml`](compose.yml) | Runs the controller and persists its state. |
+| `settings.toml` | Holds app credentials and maps Linear issues to GitHub repositories. Start from [`looma.example.toml`](looma.example.toml). |
+| `github-app.pem` | Contains the GitHub App private key. Compose mounts it read-only. |
 
-Pin the host's `docker-sbx` package to [`v0.57.0`](https://github.com/docker/sbx-releases/releases/tag/v0.57.0), revision `9d19048e5ee8fb0caeefbb564ec858260a6ce6dc`. Looma uses the local lifecycle and file transfer APIs and runs Codex App Server over `sbx exec -i`. This was tested against the Ubuntu 24.04 amd64 release artifact. See [acceptance evidence](ACCEPTANCE.md) for the verified operations and environment.
+> [!IMPORTANT]
+> If Looma is already running, follow [Upgrade an existing controller](#upgrade-an-existing-controller) first. Keep your existing settings, key and state volume.
 
-Run the following as the user who will own the sandbox daemon.
+### 1. Prepare Docker Sandboxes
+
+Use an x86-64 Linux host with hardware virtualization, `/dev/kvm`, Docker Engine and Docker Compose. The published image targets `linux/amd64`. Run the sandbox daemon as a dedicated user with KVM access.
+
+[Install Docker Sandboxes](https://docs.docker.com/sandboxes-cli/install/) and pin `docker-sbx` to [v0.57.0](https://github.com/docker/sbx-releases/releases/tag/v0.57.0). Looma uses the experimental local API and `sbx exec -i`. See [acceptance evidence](ACCEPTANCE.md) for the tested Ubuntu 24.04 build.
+
+Run these commands as the daemon user on a new host.
 
 ```sh
 sbx login
@@ -21,64 +32,112 @@ sbx settings set skills.defaultMode off
 sbx daemon restart
 sbx daemon status --json
 sbx policy init balanced
-```
-
-Complete Docker's network policy setup if it prompts you. The compatibility run used the Balanced preset. The `v0.57.0` pin exposes the public API with the experimental runtime enabled. Check the daemon's own documentation before changing the runtime version. [Docker local API setup](https://docs.docker.com/sandboxes-api/connect/) · [Docker Sandboxes host access settings](https://docs.docker.com/sandboxes-cli/configuration/settings/)
-
-Store the Codex credential in the host daemon's secret store. Choose OpenAI OAuth for a supported ChatGPT login or enter an API key with `sbx secret set openai`. Complete any Docker kit domain approvals for the OpenAI service. If Docker reports a credential ID other than `openai`, put the ID returned by the local REST `GET /v0/secrets` in `settings.toml` under `sandbox.credential`. [Docker Codex authentication](https://docs.docker.com/sandboxes-cli/agents/codex/) · [Docker API secret bindings](https://docs.docker.com/sandboxes-api/go-sdk/secrets/)
-
-```sh
 sbx secret set openai --oauth
 ```
 
-### 2. Register Looma in Linear
+Check that the client and daemon both report v0.57.0. Complete the network policy prompts and approve the OpenAI domains requested by the kit. For an API key, use `sbx secret set openai` in place of the OAuth command. If the daemon assigns a different secret ID, set `sandbox.credential` to that ID. Keep the credential itself in Docker Sandboxes. [Docker Codex authentication](https://docs.docker.com/sandboxes-cli/agents/codex/) · [Local API setup](https://docs.docker.com/sandboxes-api/connect/)
 
-1. As a workspace admin, create an OAuth application named Looma in the workspace that will use it and enable **Client credentials tokens**.
-2. Set `linear.client_id` and `linear.client_secret` in `settings.toml`. On startup, Looma exchanges these credentials for an app-actor token and renews it automatically.
-3. Looma requests `read`, `write`, `app:assignable` and `app:mentionable`. The `write` scope enables session activity publishing. The app can initially access public teams. Configure any additional team access on the application's details page and verify that Looma appears in the assignment menu.
-4. Set `linear.webhook_secret` to the Linear signing secret. Configure the app to send issue, issue comment and agent session events to `https://<your-host>/webhooks/linear`. Point an HTTPS reverse proxy at the Compose port, which defaults to `127.0.0.1:8080` on the host. `service.listen` sets the controller address and port inside the container. If you change the port, set `LOOMA_WEBHOOK_CONTAINER_PORT` to the same value. `LOOMA_WEBHOOK_HOST` and `LOOMA_WEBHOOK_PORT` set the host bind address and port. [Linear webhook setup](https://linear.app/developers/webhooks)
-5. Set the workflow status names in `settings.toml` to the exact names in each configured team. Mark the completion and cancellation statuses in `terminal_states` in that order.
+### 2. Connect Linear and GitHub
 
-Client credentials create an app user for the workspace without an extra Linear seat. When you select Looma from the assignment menu, Linear sets its **delegate** and preserves the human assignee. Keep an active human assignee on the issue so Looma knows whose clarification replies to accept. [Linear application agents](https://linear.app/developers/agents) · [Client credentials](https://linear.app/developers/oauth-2-0-authentication#client-credentials-tokens)
+Route both webhook paths through an HTTPS reverse proxy. Use `http://127.0.0.1:5661` from the host or `http://looma:5661` from a proxy on the same Compose network. Preserve the request body and signature headers.
 
-### 3. Give the controller access to GitHub
+| App | Public webhook URL | Subscribe to |
+| --- | --- | --- |
+| Linear | `https://<your-host>/webhooks/linear` | Issues, issue comments and agent sessions |
+| GitHub | `https://<your-host>/webhooks/github` | Issue comment, pull request review comment, pull request review, pull request, check run, check suite and status |
 
-Create a GitHub App and generate a private key. Set `github.app_id` to the numeric App ID and `github.private_key` to the absolute path of the PEM in the controller. Install the App on every configured owner or organization, select the repositories Looma will use, and set each repository's `installation_id` to the numeric ID in that installation's settings URL. A single App can have multiple installations. Installations on other owners require an App that those owners can install. [GitHub App installation authentication](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)
+**Linear.** As a workspace admin, create an OAuth application named Looma and enable **Client credentials tokens**. Give the app access to each target team. Looma requests `read`, `write`, `app:assignable` and `app:mentionable` and renews its own app token. Save the client ID, client secret and webhook signing secret. Verify that Looma appears in the assignment menu. [Linear agents](https://linear.app/developers/agents) · [Client credentials](https://linear.app/developers/oauth-2-0-authentication#client-credentials-tokens) · [Webhooks](https://linear.app/developers/webhooks)
 
-Grant these repository permissions.
+**GitHub.** Create a GitHub App, choose a webhook secret and generate a private key. Save the key as `github-app.pem`. Grant **read and write** access to Contents, Pull requests and Issues. Grant **read** access to Checks and Commit statuses. GitHub grants Metadata read access automatically. Install the app on each target owner and select the repositories. Record the numeric App ID and the installation ID from each installation's settings URL. [App permissions](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/choosing-permissions-for-a-github-app) · [Installations](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)
 
-| Permission | Access |
-| --- | --- |
-| Contents | Read and write |
-| Pull requests | Read and write |
-| Issues | Read and write for PR conversation and reactions |
-| Checks | Read |
-| Commit statuses | Read |
-| Metadata | Read, granted automatically |
+### 3. Configure the controller
 
-Enable the App webhook and set its payload URL to `https://<your-host>/webhooks/github`. Set the same secret in `github.webhook_secret` and route the endpoint through the HTTPS proxy used for Linear. Subscribe to **Issue comment**, **Pull request review comment**, **Pull request review**, **Pull request**, **Check run**, **Check suite**, and **Status**. Accept any updated installation permissions in GitHub. Leaving the secret empty disables GitHub webhooks. [GitHub webhook events and permissions](https://docs.github.com/en/webhooks/webhook-events-and-payloads)
-
-Use Linear issue discussion for requirements and clarifications and GitHub PR discussion for implementation questions, code review and feedback. Linear’s agent sidebar reports workflow progress. Looma accepts instructions on managed PRs from collaborators with effective write access or higher and replies inline when the thread supports it. Changes from collaborators go through CI and independent review. Conversation that leaves the commit unchanged preserves readiness. [GitHub collaborator permissions](https://docs.github.com/en/rest/collaborators/collaborators#get-repository-permissions-for-a-user)
-
-Configure branch protection and list the required check names under each repository's `required_checks`. CI must publish those checks for the PR head while the PR is still in draft, including on branch updates. GitHub must support draft PRs for the configured repositories. Keep a human responsible for merging. [GitHub App permissions](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/choosing-permissions-for-a-github-app) · [GitHub Actions triggers](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
-
-### 4. Start the controller
-
-Put [`compose.yml`](compose.yml) and a private copy of [`looma.example.toml`](looma.example.toml) named `settings.toml` in the deployment directory. Fill in the Linear IDs, GitHub repositories and credentials. Omit `linear_project_id` for a team-wide mapping. The same team can have distinct project mappings or one team-wide mapping.
-
-Compose mounts the dedicated directory containing the daemon socket at `/run/looma/sandboxes`. Use the parent directory of the `socket` path from `sbx daemon status --json`. Set `LOOMA_SANDBOX_SOCKET_DIR` in the shell or edit the bind source in `compose.yml` if it differs from the default. If the socket filename differs, update `sandbox.socket` to the corresponding container path. Compose also mounts the host `sbx` executable read-only. Set `LOOMA_SBX_BINARY` to its absolute path if it is installed outside `/usr/bin/sbx`. Native controller runs resolve `sbx` from `PATH`. The container runs with UID 1000 by default. For another daemon user, set `LOOMA_UID` to the daemon socket's numeric owner and ensure that UID can read `settings.toml`. Keep its permissions at `0600` and use a stable UID for an existing state volume.
-
-Save the PEM as `github-app.pem` beside `compose.yml`, or set `LOOMA_GITHUB_PRIVATE_KEY` to its host path. Compose mounts it as a read-only secret at `/run/secrets/looma-github-app.pem`. Ensure the container UID can read the host file. Keep the PEM and settings out of source control.
+Copy the example once and restrict both files to the controller user.
 
 ```sh
+cp -n looma.example.toml settings.toml
 chmod 600 settings.toml github-app.pem
+```
+
+Fill in `settings.toml`. Keep both private files out of source control.
+
+```toml
+[linear]
+client_id = "REPLACE_WITH_LINEAR_CLIENT_ID"
+client_secret = "REPLACE_WITH_LINEAR_CLIENT_SECRET"
+webhook_secret = "REPLACE_WITH_LINEAR_SIGNING_SECRET"
+
+[github]
+app_id = 123456
+webhook_secret = "REPLACE_WITH_GITHUB_WEBHOOK_SECRET"
+
+[[repositories]]
+linear_team_id = "REPLACE_WITH_LINEAR_TEAM_ID"
+linear_project_id = "REPLACE_WITH_LINEAR_PROJECT_ID"
+github_repo = "your-org/your-repository"
+installation_id = 12345678
+required_checks = ["test"]
+```
+
+- Add one `[[repositories]]` entry per mapping. Omit `linear_project_id` only if Looma should handle the entire team. A team can have one team-wide mapping or several distinct project mappings.
+- Set `required_checks` to the exact GitHub check names. Enable draft PRs and configure CI to publish those checks on each draft PR head. Configure branch protection and leave merging to a human.
+- The Linear webhook secret is required. Leaving the GitHub webhook secret empty disables GitHub notifications, including PR discussion events. Polling still checks tracked PRs for changes.
+
+### 4. Start Looma
+
+Use an image built from the same version as your Compose file. To deploy from a checkout before publication, run `docker build -t looma:local .` and set `LOOMA_IMAGE=looma:local` in `.env`.
+
+```sh
 docker compose up -d
 docker compose logs -f looma
 ```
 
-Startup validates settings and checks Linear, GitHub and the local Sandboxes API. The Compose volume keeps SQLite and the controller's bare Git repositories across container replacement. Run `docker compose run --rm looma --config /etc/looma/settings.toml doctor` to check setup without dispatching work.
+Every startup runs the `doctor` checks before opening port 5661 or processing issues. Looma checks its configuration, database, sandbox daemon and credential, Linear mappings and GitHub access. A failed check exits the controller. Compose retries under its `unless-stopped` policy. Look for `Listening for webhooks` in the logs.
 
-Linear webhooks start eligible Todo issues and wake issue changes and clarification replies. Apalis runs issue steps from its SQLite queue, coalesces active deliveries by issue ID and enforces the configured concurrency. GitHub notifications wake the same issue deliveries. Polling continues as recovery for missed CI, revision and merge notifications. Keep both webhook endpoints reachable while Looma runs. Looma moves a merged issue to Done and cleans up its worker without requiring Linear’s GitHub status automation. For already delegated issues missing a delivery, move them into Todo to send a fresh event. Review and CI budgets are tracked per issue. Codex usage limits pause new turns until the saved cooldown expires.
+To check the deployment separately without dispatching work, run `docker compose run --rm looma doctor`. This command opens the state database and can apply migrations.
+
+Delegate a Todo issue with a human assignee to Looma. Verify that it starts a Linear session. If an eligible issue missed its initial webhook, move it out of Todo and back into Todo.
+
+### Optional settings
+
+Only set values that differ from these defaults. Restart Looma after changing settings. Recreate the container after changing Compose mounts or environment variables.
+
+| Setting | Default |
+| --- | --- |
+| `linear.todo_state`, `development_state`, `review_state`, `blocked_state` | `Todo`, `In Progress`, `In Review`, `Blocked` |
+| `linear.terminal_states` | `["Done", "Canceled"]`, in completion and cancellation order |
+| Repository `key`, `base_branch` | The name after `/` in `github_repo`, and `main` |
+| `github.private_key` | `/run/secrets/looma-github-app.pem` |
+| `sandbox.socket`, `sandbox.credential` | `/run/looma/sandboxes/sandboxd.sock`, `openai` |
+| `service.listen`, `service.max_concurrent_issues` | `0.0.0.0:5661`, `2` |
+| `service.poll_interval_seconds` | `30` seconds for recovery of tracked jobs and the fallback delay for API rate limits |
+| `workflow.max_review_rounds`, `max_ci_rework_rounds`, `max_transient_retries` | `5`, `3`, `3` |
+
+Status names must match every configured Linear team exactly. Give repositories with the same name distinct `key` values. Keep each key stable across upgrades and repository renames to preserve saved work.
+
+For example, to override just the sandbox credential ID and the review status, edit the existing `[linear]` section and add a `[sandbox]` section.
+
+```toml
+[linear]
+# Keep the existing credentials here.
+review_state = "Code Review"
+
+[sandbox]
+credential = "my-openai-credential-id"
+```
+
+### Host overrides
+
+Set these in the deployment directory's `.env` or the shell used to run Compose.
+
+| Variable | When to set it |
+| --- | --- |
+| `LOOMA_UID` | The daemon socket owner differs from UID 1000. Use its numeric UID and give it read access to the settings and PEM. Keep the UID stable for the state volume. |
+| `LOOMA_SANDBOX_SOCKET_DIR` | The socket directory from `sbx daemon status --json` differs from `$HOME/.local/state/sandboxes/sandboxes/sandboxd`. Mount the directory so Looma can reconnect after socket replacement. If the filename differs, also set `sandbox.socket` to the container path. |
+| `LOOMA_SBX_BINARY` | The host executable is outside `/usr/bin/sbx`. Use its absolute path. |
+| `LOOMA_GITHUB_PRIVATE_KEY` | The host key is outside `./github-app.pem`. The container path stays the same. |
+| `LOOMA_WEBHOOK_HOST`, `LOOMA_WEBHOOK_PORT` | The proxy needs a different host binding from `127.0.0.1:5661`. If you override the internal listener port, match it with `LOOMA_WEBHOOK_CONTAINER_PORT`. |
+| `LOOMA_IMAGE` | Use a versioned tag, digest or local image in place of `ghcr.io/iktrnch/looma:latest`. |
 
 ### Add repository mixins
 
@@ -100,21 +159,25 @@ Omit `mixins` to use the pinned Codex workload alone. Docker resolves the mixins
 
 ### Upgrade an existing controller
 
-Stop the controller and back up its Compose state volume before starting this version. Replace the old `github.token` setting with the App ID, key file path and per-repository installation IDs above. Saved PRs and branches are reused. The existing forward migration keeps the latest checkpoint per issue and removes the historical workflow audit and operator-control tables. Issues previously using `codex exec` start App Server threads on their next turn using the retained sandbox, checkout and workflow context. Old pending queue deliveries without a checkpoint are discovered again through Linear Todo. No database reset is required. Take issues out of delegation before upgrading if they were stopped only through the old operator CLI.
+1. Stop the controller and back up the `looma-state` volume before running `doctor` or starting the new image. This volume holds SQLite and bare Git repositories. Keep the same Compose project name.
+2. Update `compose.yml` and the image together. Remove the old `service.listen` entry to use port 5661 and update your reverse proxy. Clear old `LOOMA_WEBHOOK_PORT` and `LOOMA_WEBHOOK_CONTAINER_PORT` overrides unless you need them.
+3. Keep any repository `key` that differs from the repository name. Leave custom statuses, credentials, models, mixins and limits in place. Values that match the defaults can be omitted.
+4. Run `docker compose pull`, then `docker compose up -d` and check the logs.
+
+The SQLite delivery queue starts empty on the first upgrade from Apalis. Looma keeps existing checkpoints and reconciles eligible work at startup. Outstanding Apalis deliveries are not imported. Trigger a fresh Linear event for pending issues without a checkpoint.
+
+For older token-based installs, replace `github.token` with the GitHub App configuration above. Saved PRs and branches are reused. The existing forward migration keeps the latest checkpoint per issue and removes the historical workflow audit and operator-control tables. Issues previously using `codex exec` start App Server threads on their next turn using the retained sandbox, checkout and workflow context. No database reset is required. Take issues out of delegation before upgrading if they were stopped only through the old operator CLI.
 
 Remove `service.min_free_mb`, `workflow.lease_seconds` and `workflow.max_retry_backoff_seconds` from older settings if present. Active work uses Linear delegation and statuses. Legacy native checkouts remain on disk and require manual recovery before their unpublished work can be moved into a sandbox.
 
-The [publish workflow](.github/workflows/publish.yml) builds `ghcr.io/iktrnch/looma` and tags the default branch `latest`. Its first successful run publishes the package. A package administrator must set visibility to public for anonymous pulls. Set `LOOMA_IMAGE` to use a versioned tag, an image digest or an image from another namespace. [GHCR access and visibility](https://docs.github.com/en/packages/learn-github-packages/about-permissions-for-github-packages)
-
-### Daemon reconnection
-
-The registered socket path is opened on reconnect. Mount the dedicated daemon directory so socket replacement inside it is visible to the controller. If the daemon itself moves that directory, update the bind source and recreate the controller. The named state volume and issue workers persist across controller replacement.
+The [publish workflow](.github/workflows/publish.yml) runs on version tags or manual dispatch. If you build locally, rebuild the image and skip the pull.
 
 ## Use Looma in Linear
 
 - Add the desired outcome, acceptance criteria and relevant testing instructions to an issue. Give it a human assignee, delegate it to Looma, and move it to Todo when its blockers are complete.
 - When Looma asks a question, reply directly to that Linear comment as the current issue assignee. Both agents receive the saved answer.
 - Raise requirements in Linear and discuss implementation on the GitHub PR. The Linear agent sidebar shows progress and has a stop control.
+- Collaborators with write access or higher can give instructions on managed PRs. Looma replies inline where possible and runs changed code through CI and independent review.
 - Review and merge the PR linked from Linear in GitHub. Looma reuses the issue's sandbox, branch and PR for rework.
 - Move the issue to Canceled or remove its Looma delegation to stop execution and retain its work. A completed issue with a confirmed merged PR is eligible for automatic sandbox deletion. A manually completed issue with no merged PR retains its work.
 

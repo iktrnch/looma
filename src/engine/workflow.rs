@@ -1,8 +1,4 @@
-use super::{
-    events::{STOPPED, Wake},
-    tracker::Comment,
-    *,
-};
+use super::{events::STOPPED, tracker::Comment, *};
 
 fn block(reason: impl Into<String>) -> anyhow::Error {
     Fault::Block(reason.into()).into()

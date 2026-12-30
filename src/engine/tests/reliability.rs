@@ -1,6 +1,6 @@
 //! One delivery at a time, with explicit input at the boundary.
 use super::*;
-use crate::engine::{job::spec, store::Dispatch};
+use crate::{engine::job::spec, scheduling::Dispatch};
 
 impl Fixture {
     pub(super) async fn deliver(&self, engine: &Engine) -> anyhow::Result<()> {
@@ -11,6 +11,7 @@ impl Fixture {
         )
         .await
         .expect("issue delivery stalled")
+        .map(drop)
     }
 
     pub(super) async fn start_cycle(&self, engine: &Engine, phase: Phase) -> Job {
@@ -458,18 +459,14 @@ async fn execution_faults_preserve_only_the_retryable_attempt_and_thread() {
 async fn a_failed_thread_checkpoint_cannot_acknowledge_the_thread_or_start_work() {
     let f = Fixture::new().await;
     let engine = f.start().await;
-    sqlx::query("CREATE TRIGGER reject_thread BEFORE UPDATE ON checkpoints WHEN json_extract(NEW.data, '$.session') IS NOT NULL BEGIN SELECT RAISE(ABORT, 'disk write failed'); END")
-        .execute(f.store.pool()).await.unwrap();
+    f.store.reject_thread().await;
     engine.route(f.issue_event()).await.unwrap();
     assert!(f.deliver(&engine).await.is_err());
     let job = f.job().await;
     assert!(job.session.is_none() && job.attempt.is_some());
     assert!(f.scenario().attempt_ids.is_empty() && !job.work.path.join("change").exists());
 
-    sqlx::query("DROP TRIGGER reject_thread")
-        .execute(f.store.pool())
-        .await
-        .unwrap();
+    f.store.allow_thread().await;
     f.deliver(&engine).await.unwrap();
     let job = f.job().await;
     assert_eq!(job.phase, Phase::Publishing);
@@ -831,8 +828,7 @@ async fn committed_remote_pr_is_recovered_when_saving_the_publication_checkpoint
     let f = Fixture::new().await;
     let engine = f.start().await;
     let publishing = f.start_cycle(&engine, Phase::Publishing).await;
-    sqlx::query("CREATE TRIGGER reject_published BEFORE UPDATE ON checkpoints WHEN json_extract(NEW.data, '$.phase')='AwaitingCI' BEGIN SELECT RAISE(ABORT, 'checkpoint failed'); END")
-        .execute(f.store.pool()).await.unwrap();
+    f.store.reject_published().await;
     assert!(f.deliver(&engine).await.is_err());
     let saved = f.job().await;
     assert!(saved.pr.is_none() && saved.published_attempt);
@@ -840,10 +836,7 @@ async fn committed_remote_pr_is_recovered_when_saving_the_publication_checkpoint
     assert!(f.scenario().pr.as_ref().unwrap().draft);
     drop(engine);
 
-    sqlx::query("DROP TRIGGER reject_published")
-        .execute(f.store.pool())
-        .await
-        .unwrap();
+    f.store.allow_published().await;
     let engine = f.start().await;
     f.deliver(&engine).await.unwrap();
     let recovered = f.job().await;

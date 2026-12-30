@@ -1,7 +1,4 @@
-use looma::{
-    config::Config,
-    engine::{order, tracker::Issue},
-};
+use looma::{config::Config, engine::tracker::Issue, scheduling::order};
 #[test]
 fn deterministic_dispatch() {
     let issue = |priority, created: &str, id: &str| Issue {

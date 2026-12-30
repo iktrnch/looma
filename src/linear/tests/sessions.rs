@@ -3,37 +3,12 @@ use super::*;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-pub(super) async fn session_pool(db: &tempfile::TempDir) -> sqlx::SqlitePool {
-    crate::engine::store::Store::open(&db.path().join("looma.db"))
-        .await
-        .unwrap()
-        .pool()
-        .clone()
+pub(super) async fn session_store(db: &tempfile::TempDir) -> Store {
+    Store::open(&db.path().join("looma.db")).await.unwrap()
 }
 
-pub(super) async fn persisted(pool: &sqlx::SqlitePool, issue: &str) -> Option<String> {
-    sqlx::query_scalar("SELECT session_id FROM linear_sessions WHERE issue_id = ?")
-        .bind(issue)
-        .fetch_optional(pool)
-        .await
-        .unwrap()
-}
-
-async fn stop_session_writes(pool: &sqlx::SqlitePool) {
-    sqlx::query(
-        "CREATE TRIGGER unavailable BEFORE INSERT ON linear_sessions
-         BEGIN SELECT RAISE(ABORT, 'session writes unavailable'); END",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
-}
-
-async fn resume_session_writes(pool: &sqlx::SqlitePool) {
-    sqlx::query("DROP TRIGGER unavailable")
-        .execute(pool)
-        .await
-        .unwrap();
+pub(super) async fn persisted(store: &Store, issue: &str) -> Option<String> {
+    store.stored_session(issue).await.unwrap()
 }
 
 pub(super) async fn activity(api: &LinearClient) -> Option<bool> {
@@ -51,23 +26,23 @@ fn progress(session: &str) -> MockBuilder {
 async fn session_recovery_persists_missing_association_and_preserves_existing_one() {
     let server = MockServer::start().await;
     let db = tempfile::tempdir().unwrap();
-    let pool = session_pool(&db).await;
+    let store = session_store(&db).await;
     let api = client(&server)
-        .with_session_store(pool.clone())
+        .with_session_store(store.clone())
         .await
         .unwrap();
-    assert_eq!(persisted(&pool, "issue").await, None);
+    assert_eq!(persisted(&store, "issue").await, None);
     assert!(api.recover_session("issue", "recovered").await.unwrap());
     assert_eq!(
-        persisted(&pool, "issue").await.as_deref(),
+        persisted(&store, "issue").await.as_deref(),
         Some("recovered")
     );
 
-    stop_session_writes(&pool).await;
+    store.stop_session_writes().await;
     assert!(api.recover_session("issue", "recovered").await.unwrap());
     assert!(!api.recover_session("issue", "conflict").await.unwrap());
     assert_eq!(
-        persisted(&pool, "issue").await.as_deref(),
+        persisted(&store, "issue").await.as_deref(),
         Some("recovered")
     );
     progress("recovered")
@@ -78,9 +53,9 @@ async fn session_recovery_persists_missing_association_and_preserves_existing_on
     assert_eq!(activity(&api).await, Some(true));
 
     drop(api);
-    pool.close().await;
+    store.close().await;
     let restored = client(&server)
-        .with_session_store(session_pool(&db).await)
+        .with_session_store(session_store(&db).await)
         .await
         .unwrap();
     assert_eq!(activity(&restored).await, Some(true));
@@ -103,22 +78,22 @@ async fn session_recovery_reports_unconfigured_storage_without_enabling_activity
 async fn session_recovery_retries_failed_persistence_without_installing_in_memory() {
     let server = MockServer::start().await;
     let db = tempfile::tempdir().unwrap();
-    let pool = session_pool(&db).await;
+    let store = session_store(&db).await;
     let api = client(&server)
-        .with_session_store(pool.clone())
+        .with_session_store(store.clone())
         .await
         .unwrap();
-    stop_session_writes(&pool).await;
+    store.stop_session_writes().await;
     assert!(matches!(
         api.recover_session("issue", "session").await,
         Err(LinearError::Retry(..))
     ));
     assert_eq!(activity(&api).await, None);
-    assert_eq!(persisted(&pool, "issue").await, None);
+    assert_eq!(persisted(&store, "issue").await, None);
     assert!(server.received_requests().await.unwrap().is_empty());
-    resume_session_writes(&pool).await;
+    store.resume_session_writes().await;
     assert!(api.recover_session("issue", "session").await.unwrap());
-    assert_eq!(persisted(&pool, "issue").await.as_deref(), Some("session"));
+    assert_eq!(persisted(&store, "issue").await.as_deref(), Some("session"));
     progress("session")
         .respond_with(accepted_mutation("progress"))
         .expect(1)
@@ -131,10 +106,10 @@ async fn session_recovery_retries_failed_persistence_without_installing_in_memor
 async fn session_webhook_retries_after_failed_write_and_restores_replacement_after_restart() {
     let server = MockServer::start().await;
     let db = tempfile::tempdir().unwrap();
-    let pool = session_pool(&db).await;
+    let store = session_store(&db).await;
     let api = Arc::new(
         webhook_client(&server)
-            .with_session_store(pool.clone())
+            .with_session_store(store.clone())
             .await
             .unwrap(),
     );
@@ -161,7 +136,7 @@ async fn session_webhook_retries_after_failed_write_and_restores_replacement_aft
         .mount(&server)
         .await;
 
-    stop_session_writes(&pool).await;
+    store.stop_session_writes().await;
     let first = created("first");
     assert_eq!(route.deliver(&first, "first").await, 503);
     assert!(matches!(
@@ -169,9 +144,9 @@ async fn session_webhook_retries_after_failed_write_and_restores_replacement_aft
         Err(mpsc::error::TryRecvError::Empty)
     ));
     assert_eq!(activity(&api).await, None);
-    assert_eq!(persisted(&pool, "issue").await, None);
+    assert_eq!(persisted(&store, "issue").await, None);
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
-    resume_session_writes(&pool).await;
+    store.resume_session_writes().await;
     for (payload, delivery, session) in [
         (first, "first", "first"),
         (created("replacement"), "replace", "replacement"),
@@ -180,15 +155,15 @@ async fn session_webhook_retries_after_failed_write_and_restores_replacement_aft
         assert!(
             matches!(received.try_recv().unwrap(), IssueNotification::SessionCreated { issue_id } if issue_id == "issue")
         );
-        assert_eq!(persisted(&pool, "issue").await.as_deref(), Some(session));
+        assert_eq!(persisted(&store, "issue").await.as_deref(), Some(session));
         assert_eq!(activity(&api).await, Some(true));
     }
 
     drop(route);
     drop(api);
-    pool.close().await;
+    store.close().await;
     let restored = webhook_client(&server)
-        .with_session_store(session_pool(&db).await)
+        .with_session_store(session_store(&db).await)
         .await
         .unwrap();
     assert_eq!(activity(&restored).await, Some(true));
@@ -200,7 +175,7 @@ async fn activity_distinguishes_absence_and_failure_and_recovers_after_timeout()
     let server = MockServer::start().await;
     let db = tempfile::tempdir().unwrap();
     let api = client(&server)
-        .with_session_store(session_pool(&db).await)
+        .with_session_store(session_store(&db).await)
         .await
         .unwrap();
     assert_eq!(activity(&api).await, None);
@@ -236,7 +211,7 @@ async fn publishes_the_supported_agent_activity_types() {
     let server = MockServer::start().await;
     let db = tempfile::tempdir().unwrap();
     let api = client(&server)
-        .with_session_store(session_pool(&db).await)
+        .with_session_store(session_store(&db).await)
         .await
         .unwrap();
     assert!(api.recover_session("issue", "session").await.unwrap());

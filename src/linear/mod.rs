@@ -11,6 +11,7 @@ pub use endpoint::webhook_router;
 pub use types::*;
 pub use webhook::*;
 
+use crate::scheduling::Store;
 use reqwest::{Client, Response, header::HeaderValue};
 use serde::Deserialize;
 use std::{
@@ -41,7 +42,7 @@ pub struct LinearClient {
     identity: AppIdentity,
     webhook_secret: Option<String>,
     sessions: Mutex<HashMap<String, String>>,
-    session_store: Option<sqlx::SqlitePool>,
+    session_store: Option<Store>,
 }
 
 struct OAuth {
@@ -153,18 +154,16 @@ impl LinearClient {
         self
     }
 
-    pub async fn with_session_store(mut self, pool: sqlx::SqlitePool) -> anyhow::Result<Self> {
-        *self.sessions.get_mut() = sqlx::query_as::<_, (String, String)>(
-            "SELECT issue_id, session_id FROM linear_sessions",
-        )
-        .fetch_all(&pool)
-        .await?
-        .into_iter()
-        .inspect(|(issue_id, session_id)| {
-            tracing::info!(issue_id, session_id, "Linear session restored");
-        })
-        .collect();
-        self.session_store = Some(pool);
+    pub async fn with_session_store(mut self, store: Store) -> anyhow::Result<Self> {
+        *self.sessions.get_mut() = store
+            .linear_sessions()
+            .await?
+            .into_iter()
+            .inspect(|(issue_id, session_id)| {
+                tracing::info!(issue_id, session_id, "Linear session restored");
+            })
+            .collect();
+        self.session_store = Some(store);
         Ok(self)
     }
 

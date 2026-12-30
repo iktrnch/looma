@@ -1,59 +1,15 @@
-# Copy to settings.toml. Keep the real file private to the controller UID.
-
 [linear]
-# Signing secret from the Linear application webhook settings.
-webhook_secret = ""
 client_id = "REPLACE_WITH_LINEAR_CLIENT_ID"
 client_secret = "REPLACE_WITH_LINEAR_CLIENT_SECRET"
-todo_state = "Todo"
-development_state = "In Progress"
-review_state = "In Review"
-blocked_state = "Blocked"
-# The first status means completed. The second means canceled.
-terminal_states = ["Done", "Canceled"]
+webhook_secret = ""
 
 [github]
 app_id = 123456
-# Match the secret in the App's webhook settings. Leave empty for polling only.
 webhook_secret = ""
-# Read-only Compose secret. For native runs use the absolute path to the PEM.
-private_key = "/run/secrets/looma-github-app.pem"
-
-[sandbox]
-# This is the container path. Configure the host source in compose.yml.
-socket = "/run/looma/sandboxes/sandboxd.sock"
-# Host-managed Docker Sandboxes secret ID for the openai service.
-credential = "openai"
-
-# [codex]
-# model = "REPLACE_WITH_MODEL"
-# reasoning_effort = "medium"
-
-# [codex.developer]
-# model = "REPLACE_WITH_DEVELOPER_MODEL"
-
-# [codex.reviewer]
-# model = "REPLACE_WITH_REVIEWER_MODEL"
-# reasoning_effort = "high"
-
-[service]
-listen = "0.0.0.0:8080"
-poll_interval_seconds = 30
-max_concurrent_issues = 2
-
-[workflow]
-max_review_rounds = 5
-max_ci_rework_rounds = 3
-max_transient_retries = 3
 
 [[repositories]]
-key = "example"
 linear_team_id = "REPLACE_WITH_LINEAR_TEAM_ID"
-# Omit linear_project_id to match the entire team.
 linear_project_id = "REPLACE_WITH_LINEAR_PROJECT_ID"
 github_repo = "your-org/your-repository"
 installation_id = 12345678
-base_branch = "main"
 required_checks = ["test"]
-# Optional published Docker Sandbox v3 mixins for new issue sandboxes.
-# mixins = ["docker.io/your-namespace/rust-mixin:1.0.0"]

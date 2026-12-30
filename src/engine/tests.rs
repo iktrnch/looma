@@ -1,9 +1,8 @@
 //! Exercise issue events, workflow steps and restart against real Git and SQLite. The three
 //! external services are deterministic and observe the same published refs.
 use super::{
-    Engine,
+    Engine, Store,
     job::{Job, Phase},
-    store::Store,
     types::{Fault, Result, Review},
 };
 use crate::{
@@ -1218,10 +1217,8 @@ async fn after_restart_ci_completes_the_original_linear_session() {
     let f = Fixture::new().await;
     f.scenario().pending_ci = true;
     let issue_id = f.scenario().issue.id.clone();
-    sqlx::query("INSERT INTO linear_sessions VALUES(?, ?)")
-        .bind(&issue_id)
-        .bind("original-session")
-        .execute(f.store.pool())
+    f.store
+        .save_linear_session(&issue_id, "original-session")
         .await
         .unwrap();
     let engine = f.start().await;
@@ -1246,7 +1243,7 @@ async fn after_restart_ci_completes_the_original_linear_session() {
     let restarted_store = Store::open(&f.cfg.service.database).await.unwrap();
     f.scenario().linear = Some(Arc::new(
         crate::linear::tests::client(&server)
-            .with_session_store(restarted_store.pool().clone())
+            .with_session_store(restarted_store)
             .await
             .unwrap(),
     ));
@@ -1293,15 +1290,11 @@ async fn sidebar_recovers_only_an_authorised_missing_association() {
     }
     f.scenario().linear = Some(Arc::new(
         crate::linear::tests::client(&server)
-            .with_session_store(f.store.pool().clone())
+            .with_session_store(f.store.clone())
             .await
             .unwrap(),
     ));
-    let session = || {
-        sqlx::query_scalar::<_, String>("SELECT session_id FROM linear_sessions WHERE issue_id=?")
-            .bind(&ready.issue.id)
-            .fetch_optional(f.store.pool())
-    };
+    let session = || f.store.stored_session(&ready.issue.id);
 
     engine
         .route(f.sidebar("unauthorised", "teammate"))
@@ -1688,12 +1681,9 @@ async fn recover_approved_review_before_readiness_without_rerunning() {
         );
     }
     checkpoint["pending_review"]["review"]["verdict"] = json!("approved");
-    sqlx::query("UPDATE checkpoints SET data=? WHERE issue=?")
-        .bind(checkpoint.to_string())
-        .bind(&reviewed.issue.id)
-        .execute(f.store.pool())
-        .await
-        .unwrap();
+    f.store
+        .replace_checkpoint(&reviewed.issue.id, checkpoint)
+        .await;
     let engine = f.start().await;
     f.until(&engine, Phase::ReadyForHuman).await;
     let s = f.scenario();
@@ -2203,12 +2193,12 @@ async fn wait_for(f: &Fixture, predicate: impl Fn(&Scenario) -> bool) {
 }
 
 #[tokio::test]
-async fn apalis_retries_failed_delivery_and_enforces_worker_capacity() {
+async fn scheduler_retries_failed_delivery_and_enforces_worker_capacity() {
     let mut f = Fixture::new().await;
     f.cfg.service.max_concurrent_issues = 2;
     let engine = f.start().await;
     for issue in ["probe-retry", "probe-first", "probe-second", "probe-third"] {
-        enqueue(&f, issue).await;
+        enqueue(&f.store, issue).await;
     }
     let stop = CancellationToken::new();
     let shutdown = stop.clone();
@@ -2225,17 +2215,22 @@ async fn apalis_retries_failed_delivery_and_enforces_worker_capacity() {
 }
 
 #[tokio::test]
-async fn apalis_recovers_orphaned_delivery_after_controller_restart() {
+async fn scheduler_recovers_orphaned_delivery_after_controller_restart() {
     let f = Fixture::new().await;
     let first = f.start().await;
     let issue = "probe-orphan";
-    enqueue(&f, issue).await;
+    enqueue(&f.store, issue).await;
 
     let crashed = tokio::spawn(async move { first.run(CancellationToken::new()).await });
     wait_for(&f, |s| s.probe_calls.get(issue) == Some(&1)).await;
     crashed.abort();
     assert!(crashed.await.unwrap_err().is_cancelled());
     f.scenario().probe_active = 0;
+
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    f.start().await.run(cancelled).await.unwrap();
+    assert_eq!(f.store.delivery(issue).await.unwrap().1, "Running");
 
     let engine = f.start().await;
     let stop = CancellationToken::new();
@@ -2257,6 +2252,7 @@ async fn clarification_wait_releases_the_worker_and_only_a_matching_event_resume
     f.scenario().developer_questions = 1;
     f.scenario().fail_reaction = true;
     let engine = f.start().await;
+    let store = engine.store.clone();
     let events = engine.event_sender();
     events.send(f.issue_event()).await.unwrap();
     let stop = CancellationToken::new();
@@ -2271,7 +2267,7 @@ async fn clarification_wait_releases_the_worker_and_only_a_matching_event_resume
             .any(|comment| comment.body.contains("Clarification required"))
     })
     .await;
-    enqueue(&f, "probe-while-waiting").await;
+    enqueue(&store, "probe-while-waiting").await;
     wait_for(&f, |scenario| {
         scenario.probe_calls.get("probe-while-waiting") == Some(&1)
     })
@@ -2340,30 +2336,30 @@ async fn clarification_wait_releases_the_worker_and_only_a_matching_event_resume
     daemon.await.unwrap().unwrap();
 }
 
-async fn enqueue(f: &Fixture, issue: &str) {
-    use super::store::Dispatch;
-    f.store
-        .enqueue(|| vec![Dispatch::new(issue.into())], 4, false)
-        .await
-        .unwrap();
+async fn enqueue(store: &Store, issue: &str) {
+    use crate::scheduling::Dispatch;
+    store.seed_delivery(Dispatch::new(issue.into()), 4).await;
 }
 
 #[tokio::test]
-async fn repeated_scheduling_keeps_one_active_apalis_delivery() {
+async fn repeated_scheduling_keeps_one_active_delivery() {
     let mut f = Fixture::new().await;
     f.cfg.service.poll_interval_seconds = 1;
     let engine = f.start().await;
-    enqueue(&f, "probe-orphan").await;
-    let stop = CancellationToken::new();
-    let daemon = tokio::spawn({
-        let stop = stop.clone();
-        async move { engine.run(stop).await }
-    });
-    wait_for(&f, |s| s.probe_calls.get("probe-orphan") == Some(&1)).await;
-    enqueue(&f, "probe-orphan").await;
-    enqueue(&f, "probe-orphan").await;
+    let store = engine.store.clone();
+    let issue = "probe-orphan";
+    enqueue(&store, issue).await;
+    let daemon = tokio::spawn(async move { engine.run(CancellationToken::new()).await });
+    wait_for(&f, |s| s.probe_calls.get(issue) == Some(&1)).await;
+    let original = f.store.delivery(issue).await.unwrap();
+    assert_eq!((original.1.as_str(), original.2), ("Running", 0));
+    for _ in 0..2 {
+        enqueue(&store, issue).await;
+        assert_eq!(f.store.delivery(issue).await.unwrap(), original);
+    }
     sleep(Duration::from_millis(500)).await;
-    assert_eq!(f.scenario().probe_calls["probe-orphan"], 1);
+    assert_eq!(f.store.delivery(issue).await.unwrap(), original);
+    assert_eq!(f.scenario().probe_calls[issue], 1);
     daemon.abort();
     let _ = daemon.await;
 }
@@ -2450,31 +2446,10 @@ async fn restart_during_development(graceful: bool) {
 
 #[tokio::test]
 async fn migrates_latest_active_checkpoint_with_sandbox_and_session() {
-    use sqlx::sqlite::SqliteConnectOptions;
     let fixture = Fixture::new().await;
     let engine = fixture.start().await;
     let job = fixture.until(&engine, Phase::ReadyForHuman).await;
-    let migrations = tempfile::tempdir().unwrap();
-    for file in fs::read_dir("migrations").unwrap() {
-        let file = file.unwrap();
-        if !file.file_name().to_string_lossy().starts_with("0008") {
-            fs::copy(file.path(), migrations.path().join(file.file_name())).unwrap();
-        }
-    }
     let db = fixture._dir.path().join("old.sqlite");
-    let pool = sqlx::SqlitePool::connect_with(
-        SqliteConnectOptions::new()
-            .filename(&db)
-            .create_if_missing(true),
-    )
-    .await
-    .unwrap();
-    sqlx::migrate::Migrator::new(migrations.path())
-        .await
-        .unwrap()
-        .run(&pool)
-        .await
-        .unwrap();
     let mut data = serde_json::to_value(&job).unwrap();
     data["session"] = json!(["codex", SESSION]);
     let (head, base) = (job.head.as_deref().unwrap(), job.base.as_deref().unwrap());
@@ -2482,16 +2457,7 @@ async fn migrates_latest_active_checkpoint_with_sandbox_and_session() {
         "review":{"verdict":"approved","head_sha":head,"base_sha":base}});
     data["ready"] = json!([format!("{head}:{base}")]);
 
-    for generation in [1, 2] {
-        data["work"]["sandbox"] = json!(format!("worker-{generation}"));
-        sqlx::query("INSERT INTO issue_jobs VALUES(?,?,?)")
-            .bind(&job.issue.id)
-            .bind(generation)
-            .bind(data.to_string())
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
+    Store::seed_legacy_jobs(&db, &job.issue.id, data).await;
     let store = Store::open(&db).await.unwrap();
     let migrated = store.checkpoint(&job.issue.id).await.unwrap().unwrap();
     assert_eq!(migrated.work.sandbox.as_deref(), Some("worker-2"));

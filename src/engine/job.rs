@@ -200,7 +200,7 @@ impl Job {
     }
     pub fn await_ci(&mut self) {
         self.phase = Phase::AwaitingCI;
-        self.since = super::store::now();
+        self.since = super::now();
     }
     pub fn queue_github(&mut self, messages: impl IntoIterator<Item = Message>) {
         for message in messages {
