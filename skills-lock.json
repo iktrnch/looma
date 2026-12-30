@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "github-actions-cicd": {
+      "commit": "abe75ed416f1e3bae435e55d5c5d9babb87f7801",
+      "computedHash": "a49c5c05b42bb7363f158f78c4411b3a8f7533fac5b9056a9d913eddb841d478",
+      "skillPath": "skills/gh-actions-cicd/SKILL.md",
+      "source": "iktrnch/skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
