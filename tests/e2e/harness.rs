@@ -6,9 +6,10 @@ use hmac::{Hmac, KeyInit, Mac};
 use looma::{
     agent::{Codex, Runner, sandbox::Sandbox},
     config::Config,
-    engine::{Engine, store::Store},
+    engine::Engine,
     git::{Git, github_webhook_router},
     linear::{LinearClient, webhook_router},
+    scheduling::Store,
 };
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -33,7 +34,8 @@ pub struct Harness {
     pub github: Github,
     pub sandbox: Daemon,
     pub cfg: Config,
-    pub store: Store,
+    store: Store,
+    pub observer: sqlx::SqlitePool,
     pub client: reqwest::Client,
     pub tmp: TempDir,
 }
@@ -149,6 +151,13 @@ impl Harness {
             github,
             sandbox,
             store: Store::open(&cfg.service.database).await.unwrap(),
+            observer: sqlx::SqlitePool::connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&cfg.service.database)
+                    .read_only(true),
+            )
+            .await
+            .unwrap(),
             cfg,
             client: reqwest::Client::builder()
                 .no_proxy()
@@ -181,7 +190,7 @@ impl Harness {
             .await
             .unwrap()
             .with_webhook_secret(cfg.linear.webhook_secret.clone())
-            .with_session_store(self.store.pool().clone())
+            .with_session_store(self.store.clone())
             .await
             .unwrap(),
         );
@@ -245,7 +254,7 @@ impl Harness {
 
     pub async fn restart(&mut self) {
         self.stop().await;
-        self.store.pool().close().await;
+        self.store.close().await;
         self.store = Store::open(&self.cfg.service.database).await.unwrap();
         self.start().await;
     }
@@ -432,7 +441,7 @@ impl Harness {
     pub async fn checkpoint(&self, issue: &str) -> Value {
         sqlx::query_scalar::<_, String>("SELECT data FROM checkpoints WHERE issue=?")
             .bind(issue)
-            .fetch_optional(self.store.pool())
+            .fetch_optional(&self.observer)
             .await
             .unwrap()
             .map_or(Value::Null, |s| serde_json::from_str(&s).unwrap())
@@ -449,7 +458,7 @@ impl Harness {
                      ORDER BY rowid DESC LIMIT 1",
                 )
                 .bind(issue)
-                .fetch_optional(self.store.pool())
+                .fetch_optional(&self.observer)
                 .await
                 .unwrap();
                 if let Some((id, status)) = delivery
@@ -522,7 +531,7 @@ impl Harness {
 
     async fn diagnostics(&self) {
         let jobs = sqlx::query_scalar::<_, String>("SELECT data FROM checkpoints ORDER BY issue")
-            .fetch_all(self.store.pool())
+            .fetch_all(&self.observer)
             .await
             .unwrap();
         for job in jobs {
@@ -539,7 +548,7 @@ impl Harness {
         }
         let queue = sqlx::query_scalar::<_,String>(
             "SELECT json_object('id',id,'issue',json_extract(CAST(job AS TEXT),'$.issue'),'status',status,'attempts',attempts,'max_attempts',max_attempts,'result',last_result) FROM Jobs ORDER BY rowid DESC LIMIT 12"
-        ).fetch_all(self.store.pool()).await;
+        ).fetch_all(&self.observer).await;
         let linear = self.linear.data.lock().unwrap();
         let github = self.github.data.lock().unwrap();
         let sandbox = self.sandbox.data.lock().unwrap();

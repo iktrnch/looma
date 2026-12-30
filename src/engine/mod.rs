@@ -6,18 +6,17 @@ use crate::{
     config::{Config, Repo, States},
     git::{Candidate, Checks, Git, GithubNotification},
     linear::{ActivityContent, IssueNotification},
+    scheduling::{Dispatch, Signals, Store, Wake, now},
 };
 use anyhow::{Context, Result};
-use apalis::prelude::{BackendExt, WorkerBuilder, WorkerBuilderExt};
-use events::{Signals, Wake};
-use job::{Clarification, Job, Phase::*, spec};
+pub(crate) use job::Job;
+use job::{Clarification, Phase::*, spec};
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
-use store::{Dispatch, Store, now};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -29,25 +28,12 @@ mod events;
 mod execution;
 pub mod guard;
 mod job;
-pub mod store;
 #[cfg(test)]
 mod tests;
 pub mod tracker;
 pub mod types;
 mod workflow;
 
-pub fn order(i: &Issue, resume: bool) -> (u32, bool, String, String) {
-    (
-        if i.priority == 0 {
-            u32::MAX
-        } else {
-            i.priority
-        },
-        !resume,
-        i.created.clone(),
-        i.id.clone(),
-    )
-}
 #[derive(Clone)]
 pub struct Engine {
     cfg: Arc<Config>,
@@ -172,16 +158,15 @@ impl Engine {
         self.store.defer("control", until).await
     }
     pub async fn run(&self, shutdown: CancellationToken) -> Result<()> {
-        let worker = WorkerBuilder::new(format!("looma-{}", Uuid::new_v4()))
-            .backend(
-                self.store
-                    .queue()
-                    .poll_with_interval(Duration::from_millis(250)),
-            )
-            .concurrency(self.cfg.service.max_concurrent_issues)
-            .data(self.clone())
-            .build(run_issue)
-            .run();
+        let engine = self.clone();
+        let worker = self.store.run_worker(self.cfg.service.max_concurrent_issues, move |task| {
+            let engine = engine.clone();
+            async move {
+                engine.advance(&task, true).await.inspect_err(|error| {
+                    warn!(issue_id = task.issue, error = %engine.clean(&error.to_string()), "Issue delivery failed");
+                })
+            }
+        });
         let events = self
             .deliveries
             .lock()
@@ -199,30 +184,17 @@ impl Engine {
             biased;
             _ = shutdown.cancelled() => Ok(()),
             _ = self.dispatch_events(events, github) => Ok(()),
-            result = worker => Ok(result?),
+            result = worker => result,
         }
     }
 
     async fn advance(&self, task: &Dispatch, continuous: bool) -> Result<()> {
-        {
-            let mut signals = self.signals.lock().unwrap();
-            let std::collections::hash_map::Entry::Vacant(active) =
-                signals.active.entry(task.issue.clone())
-            else {
-                return Ok(());
-            };
-            active.insert(CancellationToken::new());
+        if !self.signals.lock().unwrap().start(&task.issue) {
+            return Ok(());
         }
         let mut wake = None;
         let result = self.advance_job(task, continuous, &mut wake).await;
-        let mut signals = self.signals.lock().unwrap();
-        signals.active.remove(&task.issue);
-        signals.steering.remove(&task.issue);
-        if let Some(mut wake) = wake {
-            // Apalis spent this delivery's budget on the wake it took.
-            wake.task = task.clone();
-            signals.restore(wake);
-        }
+        self.signals.lock().unwrap().finish(task, wake);
         result
     }
 
@@ -352,11 +324,4 @@ impl Engine {
         job.desired = Some(states.blocked.clone());
         self.flush(job, repo).await
     }
-}
-
-async fn run_issue(task: Dispatch, engine: apalis::prelude::Data<Engine>) -> std::io::Result<()> {
-    engine.advance(&task, true).await.map_err(|error| {
-        warn!(issue_id = task.issue, error = %engine.clean(&error.to_string()), "Issue delivery failed");
-        std::io::Error::other(error)
-    })
 }

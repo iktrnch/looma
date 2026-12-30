@@ -1,9 +1,8 @@
 //! Exercise issue events, workflow steps and restart against real Git and SQLite. The three
 //! external services are deterministic and observe the same published refs.
 use super::{
-    Engine,
+    Engine, Store,
     job::{Job, Phase},
-    store::Store,
     types::{Fault, Result, Review},
 };
 use crate::{
@@ -1218,10 +1217,8 @@ async fn after_restart_ci_completes_the_original_linear_session() {
     let f = Fixture::new().await;
     f.scenario().pending_ci = true;
     let issue_id = f.scenario().issue.id.clone();
-    sqlx::query("INSERT INTO linear_sessions VALUES(?, ?)")
-        .bind(&issue_id)
-        .bind("original-session")
-        .execute(f.store.pool())
+    f.store
+        .save_linear_session(&issue_id, "original-session")
         .await
         .unwrap();
     let engine = f.start().await;
@@ -1246,7 +1243,7 @@ async fn after_restart_ci_completes_the_original_linear_session() {
     let restarted_store = Store::open(&f.cfg.service.database).await.unwrap();
     f.scenario().linear = Some(Arc::new(
         crate::linear::tests::client(&server)
-            .with_session_store(restarted_store.pool().clone())
+            .with_session_store(restarted_store)
             .await
             .unwrap(),
     ));
@@ -1293,15 +1290,11 @@ async fn sidebar_recovers_only_an_authorised_missing_association() {
     }
     f.scenario().linear = Some(Arc::new(
         crate::linear::tests::client(&server)
-            .with_session_store(f.store.pool().clone())
+            .with_session_store(f.store.clone())
             .await
             .unwrap(),
     ));
-    let session = || {
-        sqlx::query_scalar::<_, String>("SELECT session_id FROM linear_sessions WHERE issue_id=?")
-            .bind(&ready.issue.id)
-            .fetch_optional(f.store.pool())
-    };
+    let session = || f.store.stored_session(&ready.issue.id);
 
     engine
         .route(f.sidebar("unauthorised", "teammate"))
@@ -1688,12 +1681,9 @@ async fn recover_approved_review_before_readiness_without_rerunning() {
         );
     }
     checkpoint["pending_review"]["review"]["verdict"] = json!("approved");
-    sqlx::query("UPDATE checkpoints SET data=? WHERE issue=?")
-        .bind(checkpoint.to_string())
-        .bind(&reviewed.issue.id)
-        .execute(f.store.pool())
-        .await
-        .unwrap();
+    f.store
+        .replace_checkpoint(&reviewed.issue.id, checkpoint)
+        .await;
     let engine = f.start().await;
     f.until(&engine, Phase::ReadyForHuman).await;
     let s = f.scenario();
@@ -2341,11 +2331,8 @@ async fn clarification_wait_releases_the_worker_and_only_a_matching_event_resume
 }
 
 async fn enqueue(f: &Fixture, issue: &str) {
-    use super::store::Dispatch;
-    f.store
-        .enqueue(|| vec![Dispatch::new(issue.into())], 4, false)
-        .await
-        .unwrap();
+    use crate::scheduling::Dispatch;
+    f.store.seed_delivery(Dispatch::new(issue.into()), 4).await;
 }
 
 #[tokio::test]
@@ -2450,31 +2437,10 @@ async fn restart_during_development(graceful: bool) {
 
 #[tokio::test]
 async fn migrates_latest_active_checkpoint_with_sandbox_and_session() {
-    use sqlx::sqlite::SqliteConnectOptions;
     let fixture = Fixture::new().await;
     let engine = fixture.start().await;
     let job = fixture.until(&engine, Phase::ReadyForHuman).await;
-    let migrations = tempfile::tempdir().unwrap();
-    for file in fs::read_dir("migrations").unwrap() {
-        let file = file.unwrap();
-        if !file.file_name().to_string_lossy().starts_with("0008") {
-            fs::copy(file.path(), migrations.path().join(file.file_name())).unwrap();
-        }
-    }
     let db = fixture._dir.path().join("old.sqlite");
-    let pool = sqlx::SqlitePool::connect_with(
-        SqliteConnectOptions::new()
-            .filename(&db)
-            .create_if_missing(true),
-    )
-    .await
-    .unwrap();
-    sqlx::migrate::Migrator::new(migrations.path())
-        .await
-        .unwrap()
-        .run(&pool)
-        .await
-        .unwrap();
     let mut data = serde_json::to_value(&job).unwrap();
     data["session"] = json!(["codex", SESSION]);
     let (head, base) = (job.head.as_deref().unwrap(), job.base.as_deref().unwrap());
@@ -2482,16 +2448,7 @@ async fn migrates_latest_active_checkpoint_with_sandbox_and_session() {
         "review":{"verdict":"approved","head_sha":head,"base_sha":base}});
     data["ready"] = json!([format!("{head}:{base}")]);
 
-    for generation in [1, 2] {
-        data["work"]["sandbox"] = json!(format!("worker-{generation}"));
-        sqlx::query("INSERT INTO issue_jobs VALUES(?,?,?)")
-            .bind(&job.issue.id)
-            .bind(generation)
-            .bind(data.to_string())
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
+    Store::seed_legacy_jobs(&db, &job.issue.id, data).await;
     let store = Store::open(&db).await.unwrap();
     let migrated = store.checkpoint(&job.issue.id).await.unwrap().unwrap();
     assert_eq!(migrated.work.sandbox.as_deref(), Some("worker-2"));

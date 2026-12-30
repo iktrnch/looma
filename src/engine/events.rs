@@ -1,80 +1,6 @@
 use super::*;
-use crate::{
-    agent::Steering,
-    git::{Event, Message},
-};
+use crate::{agent::Steering, git::Event};
 use std::borrow::Borrow;
-
-#[derive(Default)]
-pub(super) struct Signals {
-    pub pending: HashMap<String, Wake>,
-    pub active: HashMap<String, CancellationToken>,
-    pub steering: HashMap<String, mpsc::Sender<Steering>>,
-    pub stopped: HashSet<String>,
-}
-
-// Coalesce changes while Apalis owns the issue's delivery. Comment bodies
-// come from Linear at the turn boundary.
-pub(super) struct Wake {
-    pub task: Dispatch,
-    order: (u32, bool, String, String),
-    reconcile: bool,
-    pub requeue: bool,
-    pub session_created: bool,
-    pub comments: HashSet<(Option<String>, String, String)>,
-    pub github: Vec<Message>,
-}
-
-impl Signals {
-    fn pending(&mut self, issue: &Issue, known: bool) -> &mut Wake {
-        self.pending.entry(issue.id.clone()).or_insert_with(|| {
-            info!(issue = %issue.identifier, issue_id = %issue.id, "Issue queued for delivery");
-            Wake {
-                task: Dispatch::new(issue.id.clone()),
-                order: order(issue, known),
-                reconcile: false,
-                requeue: false,
-                session_created: false,
-                comments: HashSet::new(),
-                github: Vec::new(),
-            }
-        })
-    }
-
-    fn wake(&mut self, issue: &Issue, known: bool) -> &mut Wake {
-        let wake = self.pending(issue, known);
-        wake.task.refresh();
-        wake.reconcile = true;
-        wake
-    }
-
-    fn interrupt(&self, issue: &str) {
-        if let Some(turn) = self.active.get(issue) {
-            turn.cancel();
-        }
-    }
-
-    pub fn restore(&mut self, wake: Wake) {
-        if let Some(pending) = self.pending.get_mut(&wake.task.issue) {
-            let mut seen: HashSet<_> = wake.github.iter().map(|m| m.id.clone()).collect();
-            pending.github.retain(|m| seen.insert(m.id.clone()));
-            if !pending.reconcile
-                && pending.github.is_empty()
-                && pending.comments.is_subset(&wake.comments)
-                && !pending.session_created
-            {
-                pending.task = wake.task;
-            }
-            pending.reconcile |= wake.reconcile;
-            pending.requeue |= wake.requeue;
-            pending.comments.extend(wake.comments);
-            pending.github.splice(..0, wake.github);
-            pending.session_created |= wake.session_created;
-        } else {
-            self.pending.insert(wake.task.issue.clone(), wake);
-        }
-    }
-}
 
 pub(super) const STOPPED: &str =
     "Stopped. Move the delegated issue to the configured queue state to start again.";
@@ -349,7 +275,7 @@ impl Engine {
         }
         let mut failed = Vec::new();
         let mut unsaved_cooldown = 0;
-        // A wake can arrive before Apalis releases the previous delivery key.
+        // A wake can arrive before the previous delivery releases its key.
         let mut retry = tokio::time::interval(Duration::from_millis(250));
         let period = Duration::from_secs(self.cfg.service.poll_interval_seconds);
         let mut maintenance =
@@ -407,51 +333,33 @@ impl Engine {
     }
 
     async fn schedule(&self, maintenance: bool) -> Result<()> {
-        let mut due = HashMap::new();
-        if maintenance {
-            for job in self.store.jobs().await? {
-                if !job.cleaned
-                    && (job.pr.is_some()
-                        || job.published_attempt
-                        || matches!(
-                            job.phase,
-                            Claimed | Developing | Reviewing | Publishing | Merged
-                        )
-                        || job.pending.is_some()
-                        || job.desired.is_some())
-                {
-                    due.insert(
-                        job.issue.id.clone(),
-                        (order(&job.issue, true), Dispatch::new(job.issue.id)),
-                    );
-                }
-            }
-        }
-        if due.is_empty() && self.signals.lock().unwrap().pending.is_empty()
-            || self.store.cooldown("control").await?.is_some()
-        {
-            return Ok(());
-        }
+        let issues = if maintenance {
+            Some(
+                self.store
+                    .jobs()
+                    .await?
+                    .into_iter()
+                    .filter(|job| {
+                        !job.cleaned
+                            && (job.pr.is_some()
+                                || job.published_attempt
+                                || matches!(
+                                    job.phase,
+                                    Claimed | Developing | Reviewing | Publishing | Merged
+                                )
+                                || job.pending.is_some()
+                                || job.desired.is_some())
+                    })
+                    .map(|job| job.issue),
+            )
+        } else {
+            None
+        };
         self.store
-            .enqueue(
-                || {
-                    let signals = self.signals.lock().unwrap();
-                    due.extend(
-                        signals
-                            .pending
-                            .iter()
-                            .filter(|(id, _)| !signals.active.contains_key(*id))
-                            .map(|(id, wake)| {
-                                (id.clone(), (wake.order.clone(), wake.task.clone()))
-                            }),
-                    );
-                    drop(signals);
-                    let mut due: Vec<_> = due.into_values().collect();
-                    due.sort_by(|(rank, _), (other, _)| rank.cmp(other));
-                    due.into_iter().map(|(_, task)| task).collect()
-                },
-                self.cfg.workflow.max_transient_retries as usize + 1,
-                maintenance,
+            .schedule(
+                &self.signals,
+                issues,
+                self.cfg.workflow.max_transient_retries,
             )
             .await
     }

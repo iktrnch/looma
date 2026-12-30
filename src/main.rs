@@ -1,6 +1,6 @@
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use looma::engine::{guard, store::Store};
+use looma::{engine::guard, scheduling::Store};
 use std::{io::IsTerminal, path::PathBuf};
 
 #[derive(Parser)]
@@ -106,7 +106,7 @@ async fn doctor(
         )
         .await?
         .with_webhook_secret(cfg.linear.webhook_secret.clone())
-        .with_session_store(store.pool().clone())
+        .with_session_store(store.clone())
         .await?,
     );
     for r in &cfg.repositories {

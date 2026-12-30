@@ -1,5 +1,5 @@
 use super::{
-    sessions::{activity, persisted, session_pool},
+    sessions::{activity, persisted, session_store},
     *,
 };
 use std::sync::Arc;
@@ -238,10 +238,10 @@ async fn webhook_reports_exact_issue_routing_flags() {
 async fn webhook_delivers_comment_and_session_notifications_and_ignores_irrelevant_payloads() {
     let server = MockServer::start().await;
     let db = tempfile::tempdir().unwrap();
-    let pool = session_pool(&db).await;
+    let store = session_store(&db).await;
     let api = Arc::new(
         webhook_client(&server)
-            .with_session_store(pool.clone())
+            .with_session_store(store.clone())
             .await
             .unwrap(),
     );
@@ -324,7 +324,7 @@ async fn webhook_delivers_comment_and_session_notifications_and_ignores_irreleva
     recovery_stop["agentSession"]["issue"]["id"] = json!("unmapped-issue");
     recovery_stop["agentSession"]["id"] = json!("recovered-session");
     recovery_stop["agentActivity"]["agentSessionId"] = json!("recovered-session");
-    assert_eq!(persisted(&pool, "unmapped-issue").await, None);
+    assert_eq!(persisted(&store, "unmapped-issue").await, None);
     assert_eq!(
         route.deliver(&recovery_stop, "stop-with-recovery").await,
         200
@@ -333,7 +333,7 @@ async fn webhook_delivers_comment_and_session_notifications_and_ignores_irreleva
         matches!(received.try_recv().unwrap(), IssueNotification::StopRequested { issue_id } if issue_id == "unmapped-issue")
     );
     assert_eq!(
-        persisted(&pool, "unmapped-issue").await.as_deref(),
+        persisted(&store, "unmapped-issue").await.as_deref(),
         Some("recovered-session")
     );
     assert!(matches!(
@@ -373,10 +373,10 @@ async fn webhook_full_channel_rejects_then_delivers_on_retry_and_closed_channel_
 async fn webhook_retries_session_creation_after_acknowledgement_and_dispatch_failures() {
     let server = MockServer::start().await;
     let db = tempfile::tempdir().unwrap();
-    let pool = session_pool(&db).await;
+    let store = session_store(&db).await;
     let api = Arc::new(
         webhook_client(&server)
-            .with_session_store(pool.clone())
+            .with_session_store(store.clone())
             .await
             .unwrap(),
     );
@@ -401,12 +401,12 @@ async fn webhook_retries_session_creation_after_acknowledgement_and_dispatch_fai
         Err(mpsc::error::TryRecvError::Empty)
     ));
     assert_eq!(activity(&api).await, None);
-    assert_eq!(persisted(&pool, "issue").await, None);
+    assert_eq!(persisted(&store, "issue").await, None);
 
     let queued = current_webhook("Issue", "update");
     assert_eq!(route.deliver(&queued, "fill-channel").await, 200);
     assert_eq!(route.deliver(&body, "delivery").await, 503);
-    assert_eq!(persisted(&pool, "issue").await.as_deref(), Some("session"));
+    assert_eq!(persisted(&store, "issue").await.as_deref(), Some("session"));
     server.verify().await;
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
     assert!(matches!(
@@ -423,7 +423,7 @@ async fn webhook_retries_session_creation_after_acknowledgement_and_dispatch_fai
         matches!(received.try_recv().unwrap(), IssueNotification::SessionCreated { issue_id } if issue_id == "issue")
     );
     assert_eq!(route.deliver(&body, "duplicate").await, 200);
-    assert_eq!(persisted(&pool, "issue").await.as_deref(), Some("session"));
+    assert_eq!(persisted(&store, "issue").await.as_deref(), Some("session"));
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
 
@@ -431,10 +431,10 @@ async fn webhook_retries_session_creation_after_acknowledgement_and_dispatch_fai
 async fn concurrent_session_webhooks_deliver_both_notifications_with_retry_if_busy() {
     let server = MockServer::start().await;
     let db = tempfile::tempdir().unwrap();
-    let pool = session_pool(&db).await;
+    let store = session_store(&db).await;
     let api = Arc::new(
         webhook_client(&server)
-            .with_session_store(pool.clone())
+            .with_session_store(store.clone())
             .await
             .unwrap(),
     );
@@ -474,9 +474,9 @@ async fn concurrent_session_webhooks_deliver_both_notifications_with_retry_if_bu
         received.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
-    assert_eq!(persisted(&pool, "issue").await.as_deref(), Some("session"));
+    assert_eq!(persisted(&store, "issue").await.as_deref(), Some("session"));
     assert_eq!(
-        persisted(&pool, "other-issue").await.as_deref(),
+        persisted(&store, "other-issue").await.as_deref(),
         Some("other-session")
     );
 }
