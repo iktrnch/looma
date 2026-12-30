@@ -1,5 +1,9 @@
 use looma::config::Config;
-const SAMPLE: &str = include_str!("../looma.example.toml");
+const SAMPLE: &str = concat!(
+    "[service]\nmax_concurrent_issues = 2\n",
+    include_str!("../looma.example.toml"),
+    "\nkey = \"example\"\nbase_branch = \"main\"\n",
+);
 
 #[test]
 fn validates_scope_and_execution_settings() {
@@ -45,8 +49,9 @@ fn reads_repository_mixins() {
 #[test]
 fn codex_roles_inherit_defaults_and_override_independently() {
     use looma::agent::Role;
-    let sample = SAMPLE.replace("# [codex]\n# model = \"REPLACE_WITH_MODEL\"",
-        "[codex]\nmodel = \"shared\"\nreasoning_effort = \"medium\"\n[ codex.reviewer ]\nmodel = \"review-model\"");
+    let sample = format!(
+        "{SAMPLE}\n[codex]\nmodel = \"shared\"\nreasoning_effort = \"medium\"\n[ codex.reviewer ]\nmodel = \"review-model\""
+    );
     let cfg = Config::parse(&sample).unwrap();
     let developer = cfg.codex.settings(Role::Developer);
     let reviewer = cfg.codex.settings(Role::Reviewer);

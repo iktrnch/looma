@@ -28,12 +28,10 @@ async fn main() -> anyhow::Result<()> {
     let args = Cli::parse();
     let cfg = looma::config::Config::load(&args.config)?;
     let listen = cfg.service.listen;
-    if matches!(args.command, Command::Run) {
-        anyhow::ensure!(
-            !cfg.linear.webhook_secret.trim().is_empty(),
-            "configure linear.webhook_secret before running Looma"
-        );
-    }
+    anyhow::ensure!(
+        !cfg.linear.webhook_secret.trim().is_empty(),
+        "configure linear.webhook_secret before running Looma"
+    );
     let github_webhook = (cfg.github.webhook_secret.clone(), cfg.repositories.clone());
     let db = &cfg.service.database;
     // Keeps the db lock guard alive for the duration of main
@@ -45,9 +43,9 @@ async fn main() -> anyhow::Result<()> {
     let store = Store::open(db)
         .await
         .with_context(|| format!("opening or migrating state database {}", db.display()))?;
-    let (engine, linear) = setup_engine(cfg, store).await?;
+    let (engine, linear) = doctor(cfg, store).await?;
+    println!("Configuration, Linear, GitHub and Docker Sandboxes checks passed");
     if matches!(args.command, Command::Doctor) {
-        println!("Configuration, Linear, GitHub and Docker Sandboxes checks passed");
         return Ok(());
     }
     let listener = tokio::net::TcpListener::bind(listen)
@@ -78,7 +76,7 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-async fn setup_engine(
+async fn doctor(
     cfg: looma::config::Config,
     store: Store,
 ) -> anyhow::Result<(

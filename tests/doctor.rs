@@ -25,13 +25,15 @@ fn doctor_identifies_missing_startup_paths() {
     let temp = tempfile::tempdir().unwrap();
     let state = temp.path().join("state");
     let workspace = temp.path().join("workspaces");
-    let config = include_str!("../looma.example.toml").replace(
-        "[service]",
-        &format!(
-            "[service]\nworkspace_root = {:?}\ndatabase = {:?}",
-            workspace,
-            state.join("state.sqlite3")
+    let config = format!(
+        "{}\n[service]\nworkspace_root = {:?}\ndatabase = {:?}",
+        include_str!("../looma.example.toml").replacen(
+            "webhook_secret = \"\"",
+            "webhook_secret = \"test\"",
+            1,
         ),
+        workspace,
+        state.join("state.sqlite3")
     );
     fs::write(temp.path().join("settings.toml"), config).unwrap();
 

@@ -15,6 +15,7 @@ use std::{
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Repo {
+    #[serde(default, deserialize_with = "explicit_key")]
     pub key: String,
     pub linear_team_id: String,
     #[serde(default)]
@@ -23,15 +24,29 @@ pub struct Repo {
     pub installation_id: u64,
     #[serde(skip)]
     pub clone_url: String,
+    #[serde(default = "default_branch")]
     pub base_branch: String,
     pub required_checks: Vec<String>,
     #[serde(default)]
     pub mixins: Vec<String>,
 }
 
+fn explicit_key<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let key = String::deserialize(input)?;
+    if key.is_empty() {
+        return Err(serde::de::Error::custom("empty repository key"));
+    }
+    Ok(key)
+}
+
+fn default_branch() -> String {
+    "main".into()
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
     pub service: Service,
     pub linear: LinearConfig,
     pub github: GithubConfig,
@@ -47,10 +62,16 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct GithubConfig {
     pub app_id: u64,
+    #[serde(default = "default_private_key")]
     pub private_key: PathBuf,
     #[serde(default)]
     pub webhook_secret: String,
 }
+
+fn default_private_key() -> PathBuf {
+    "/run/secrets/looma-github-app.pem".into()
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SandboxConfig {
@@ -81,7 +102,7 @@ impl Default for Service {
     fn default() -> Self {
         Self {
             poll_interval_seconds: 30,
-            listen: SocketAddr::from(([0, 0, 0, 0], 8080)),
+            listen: SocketAddr::from(([0, 0, 0, 0], 5661)),
             workspace_root: "/var/lib/looma/git".into(),
             database: "/var/lib/looma/state.sqlite3".into(),
             max_concurrent_issues: 2,
@@ -114,11 +135,10 @@ impl Default for Limits {
     }
 }
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct LinearConfig {
     pub client_id: String,
     pub client_secret: String,
-    #[serde(default)]
     pub webhook_secret: String,
     pub todo_state: String,
     pub development_state: String,
@@ -126,6 +146,22 @@ pub struct LinearConfig {
     pub blocked_state: String,
     pub terminal_states: [String; 2],
 }
+
+impl Default for LinearConfig {
+    fn default() -> Self {
+        Self {
+            client_id: String::new(),
+            client_secret: String::new(),
+            webhook_secret: String::new(),
+            todo_state: "Todo".into(),
+            development_state: "In Progress".into(),
+            review_state: "In Review".into(),
+            blocked_state: "Blocked".into(),
+            terminal_states: ["Done".into(), "Canceled".into()],
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct States {
     pub todo: String,
@@ -262,6 +298,14 @@ impl Config {
         let mut scopes: std::collections::HashMap<_, HashSet<_>> = Default::default();
         let mut keys = HashSet::new();
         for r in &mut cfg.repositories {
+            let (_, name) = r
+                .github_repo
+                .split_once('/')
+                .filter(|(owner, repo)| r.installation_id > 0 && atom(owner) && atom(repo))
+                .context("expected a GitHub owner/repository and installation ID")?;
+            if r.key.is_empty() {
+                r.key = name.to_owned();
+            }
             let projects = scopes.entry(&r.linear_team_id).or_default();
             ensure!(
                 atom(&r.key)
@@ -271,13 +315,6 @@ impl Config {
                     && (!r.linear_project_id.is_empty() || projects.is_empty())
                     && projects.insert(r.linear_project_id.as_str()),
                 "invalid or overlapping repository mapping"
-            );
-            ensure!(
-                r.installation_id > 0
-                    && r.github_repo
-                        .split_once('/')
-                        .is_some_and(|(owner, repo)| atom(owner) && atom(repo)),
-                "expected a GitHub owner/repository and installation ID"
             );
             r.clone_url = format!("https://github.com/{}.git", r.github_repo);
             ensure!(
