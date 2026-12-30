@@ -10,7 +10,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-pub fn order(i: &Issue, resume: bool) -> (u32, bool, String, String) {
+pub type Order = (u32, bool, String, String);
+
+pub fn order(i: &Issue, resume: bool) -> Order {
     (
         if i.priority == 0 {
             u32::MAX
@@ -35,7 +37,7 @@ pub(crate) struct Signals {
 // come from Linear at the turn boundary.
 pub(crate) struct Wake {
     pub task: Dispatch,
-    order: (u32, bool, String, String),
+    order: Order,
     reconcile: bool,
     pub requeue: bool,
     pub session_created: bool,
@@ -161,10 +163,7 @@ impl Store {
                         .filter(|(id, _)| !signals.active.contains_key(*id))
                         .map(|(id, wake)| (id.clone(), (wake.order.clone(), wake.task.clone()))),
                 );
-                drop(signals);
-                let mut due: Vec<_> = due.into_values().collect();
-                due.sort_by(|(rank, _), (other, _)| rank.cmp(other));
-                due.into_iter().map(|(_, task)| task).collect()
+                due.into_values().collect()
             },
             retries as usize + 1,
             reconcile,

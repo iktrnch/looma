@@ -4,7 +4,10 @@ use serde_json::{Value, json};
 
 impl Store {
     pub(crate) async fn seed_delivery(&self, task: Dispatch, attempts: usize) {
-        self.enqueue(|| vec![task], attempts, false).await.unwrap();
+        let rank = (u32::MAX, true, String::new(), task.issue.clone());
+        self.enqueue(|| vec![(rank, task)], attempts, false)
+            .await
+            .unwrap();
     }
 
     pub(crate) async fn stored_session(&self, issue: &str) -> Result<Option<String>> {
@@ -64,15 +67,7 @@ impl Store {
         .unwrap()
     }
 
-    pub(crate) async fn seed_legacy_jobs(db: &Path, issue: &str, mut data: Value) {
-        use std::fs;
-        let migrations = tempfile::tempdir().unwrap();
-        for file in fs::read_dir("migrations").unwrap() {
-            let file = file.unwrap();
-            if !file.file_name().to_string_lossy().starts_with("0008") {
-                fs::copy(file.path(), migrations.path().join(file.file_name())).unwrap();
-            }
-        }
+    pub(super) async fn database_at(db: &Path, version: i64) -> SqlitePool {
         let pool = sqlx::SqlitePool::connect_with(
             SqliteConnectOptions::new()
                 .filename(db)
@@ -80,12 +75,12 @@ impl Store {
         )
         .await
         .unwrap();
-        sqlx::migrate::Migrator::new(migrations.path())
-            .await
-            .unwrap()
-            .run(&pool)
-            .await
-            .unwrap();
+        sqlx::migrate!().run_to(version, &pool).await.unwrap();
+        pool
+    }
+
+    pub(crate) async fn seed_legacy_jobs(db: &Path, issue: &str, mut data: Value) {
+        let pool = Self::database_at(db, 7).await;
         for generation in [1, 2] {
             data["work"]["sandbox"] = json!(format!("worker-{generation}"));
             sqlx::query("INSERT INTO issue_jobs VALUES(?,?,?)")
@@ -149,7 +144,7 @@ impl Store {
         sqlx::raw_sql(
             "CREATE TABLE failed_attempts (id TEXT, attempts INTEGER, max_attempts INTEGER);
          CREATE TRIGGER record_failed_attempt AFTER UPDATE OF attempts ON deliveries
-         WHEN OLD.status='Running' AND NEW.status IN ('Pending', 'Exhausted') BEGIN
+         WHEN NEW.attempts>OLD.attempts AND OLD.status='Running' AND NEW.status IN ('Pending', 'Exhausted') BEGIN
              INSERT INTO failed_attempts VALUES (NEW.id, NEW.attempts, NEW.max_attempts);
          END;",
         )

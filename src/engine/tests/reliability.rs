@@ -11,6 +11,7 @@ impl Fixture {
         )
         .await
         .expect("issue delivery stalled")
+        .map(drop)
     }
 
     pub(super) async fn start_cycle(&self, engine: &Engine, phase: Phase) -> Job {

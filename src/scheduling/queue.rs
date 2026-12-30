@@ -1,5 +1,5 @@
 //! Durable ownership and retry accounting for one delivery per issue.
-use super::Store;
+use super::{Store, signals::Order};
 use anyhow::Result;
 use sqlx::query;
 use uuid::Uuid;
@@ -23,6 +23,13 @@ impl Dispatch {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Completed,
+    Deferred,
+    Failed,
+}
+
 pub(super) struct Claim {
     id: String,
     attempts: i64,
@@ -32,20 +39,20 @@ pub(super) struct Claim {
 impl Store {
     pub(super) async fn enqueue(
         &self,
-        due: impl FnOnce() -> Vec<Dispatch>,
+        due: impl FnOnce() -> Vec<(Order, Dispatch)>,
         attempts: usize,
         maintenance: bool,
     ) -> Result<()> {
         // An acknowledgement must not exhaust a row after we snapshot its wake.
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let dispatches = due();
         let mut changed = false;
-        for (index, task) in dispatches.iter().enumerate() {
+        for ((priority, is_new, created, _), task) in due() {
             let result = query(
-                "INSERT INTO deliveries(issue, id, wake_id, priority, max_attempts)
-                 VALUES (?, ?, ?, ?, ?)
+                "INSERT INTO deliveries(issue, id, wake_id, priority, is_new, issue_created, max_attempts)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(issue) DO UPDATE SET
                     id=excluded.id, wake_id=excluded.wake_id, priority=excluded.priority,
+                    is_new=excluded.is_new, issue_created=excluded.issue_created,
                     status='Pending', attempts=0, max_attempts=excluded.max_attempts,
                     created_at=excluded.created_at
                  WHERE status='Completed' OR
@@ -54,7 +61,9 @@ impl Store {
             .bind(&task.issue)
             .bind(Uuid::new_v4().to_string())
             .bind(&task.wake_id)
-            .bind((dispatches.len() - index) as i64)
+            .bind(i64::from(priority))
+            .bind(is_new)
+            .bind(created)
             .bind(attempts as i64)
             .bind(maintenance)
             .execute(&mut *tx)
@@ -72,7 +81,7 @@ impl Store {
         let row = sqlx::query_as::<_, (String, i64, String, String)>(
             "UPDATE deliveries SET status='Running'
              WHERE issue=(SELECT issue FROM deliveries WHERE status='Pending'
-                          ORDER BY priority DESC, created_at, id LIMIT 1)
+                          ORDER BY priority, is_new, issue_created, issue LIMIT 1)
              RETURNING id, attempts, issue, wake_id",
         )
         .fetch_optional(&self.pool)
@@ -84,15 +93,16 @@ impl Store {
         }))
     }
 
-    pub(super) async fn acknowledge(&self, claim: &Claim, success: bool) -> Result<()> {
+    pub(super) async fn acknowledge(&self, claim: &Claim, outcome: Outcome) -> Result<()> {
         query(
-            "UPDATE deliveries SET attempts=attempts+1,
-                status=CASE WHEN ? THEN 'Completed'
-                            WHEN attempts+1 >= max_attempts THEN 'Exhausted'
+            "UPDATE deliveries SET attempts=attempts+?1,
+                status=CASE WHEN ?2 THEN 'Completed'
+                            WHEN attempts+?1 >= max_attempts THEN 'Exhausted'
                             ELSE 'Pending' END
-             WHERE id=? AND status='Running' AND attempts=?",
+             WHERE id=?3 AND status='Running' AND attempts=?4",
         )
-        .bind(success)
+        .bind(outcome != Outcome::Deferred)
+        .bind(outcome == Outcome::Completed)
         .bind(&claim.id)
         .bind(claim.attempts)
         .execute(&self.pool)

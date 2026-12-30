@@ -6,7 +6,7 @@ use crate::{
     config::{Config, Repo, States},
     git::{Candidate, Checks, Git, GithubNotification},
     linear::{ActivityContent, IssueNotification},
-    scheduling::{Dispatch, Signals, Store, Wake, now},
+    scheduling::{Dispatch, Outcome, Signals, Store, Wake, now},
 };
 use anyhow::{Context, Result};
 pub(crate) use job::Job;
@@ -196,11 +196,16 @@ impl Engine {
         }
     }
 
-    async fn advance(&self, task: &Dispatch, continuous: bool) -> Result<()> {
+    async fn advance(&self, task: &Dispatch, continuous: bool) -> Result<Outcome> {
         let Some(mut active) = Signals::start(&self.signals, task) else {
-            return Ok(());
+            return Ok(Outcome::Completed);
         };
-        self.advance_job(task, continuous, &mut active.wake).await
+        // Another delivery can set a cooldown between the worker check and this turn.
+        if self.store.cooldown("control").await?.is_some() {
+            return Ok(Outcome::Deferred);
+        }
+        self.advance_job(task, continuous, &mut active.wake).await?;
+        Ok(Outcome::Completed)
     }
 
     async fn advance_job(
@@ -209,9 +214,6 @@ impl Engine {
         continuous: bool,
         wake: &mut Option<Wake>,
     ) -> Result<()> {
-        if self.store.cooldown("control").await?.is_some() {
-            return Ok(());
-        }
         *wake = self.signals.lock().unwrap().pending.remove(&task.issue);
         let session_created = wake.as_ref().is_some_and(|wake| wake.session_created);
         let (mut job, repo) = match self.store.checkpoint(&task.issue).await? {

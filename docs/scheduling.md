@@ -24,7 +24,7 @@ The old `Store::pool()` escape hatch is gone. Unit tests inject database faults 
 | Cross-issue lookups | Same checkpoint table | `jobs()` deserializes every row. GitHub routing matches repository and PR or SHA. `wake_dependents` checks blocker IDs. Startup and periodic maintenance select unfinished work. |
 | API deadlines | `cooldowns(source, until)`, Unix seconds | `defer` retains the later deadline. `cooldown` returns only a future deadline. The control API gates routing retries, scheduling and delivery startup. Codex quota gates agent execution. |
 | Linear session association | `linear_sessions(issue_id, session_id)`, one current mapping per issue | May exist before a checkpoint. The client restores all mappings on startup. Session creation can replace a mapping. Prompt recovery only fills missing mappings and rejects conflicts. |
-| Delivery | [deliveries](../migrations/0010_deliveries.sql), one row per issue | Each row holds the delivery and wake IDs, status, priority, attempt count, attempt limit and creation time. |
+| Delivery | [deliveries](../migrations/0010_deliveries.sql), one row per issue | Each row holds the delivery and wake IDs, status, [issue ordering fields](../migrations/0011_delivery_order.sql), attempt count, attempt limit and creation time. |
 | Pending input and live execution | [Signals](../src/scheduling/signals.rs) in process memory | Per-issue wake, ordering key, reconciliation and requeue flags, session creation, comment references and GitHub messages. Active cancellation tokens, steering channels and the stop set are also in memory. |
 | Unrouted notifications | Two bounded channels and a retry list in `dispatch_events` | The engine retries routing separately from delivery attempts. If persisting a control cooldown fails, an in-memory deadline delays replay. |
 
@@ -54,7 +54,9 @@ There are 28 production call sites for `save`. These are static counts. A single
 
 The controller takes the process lock before opening the database. Only `Engine::run` returns interrupted deliveries to pending and runs startup reconciliation before dispatch. Opening the store in `doctor` or an observer leaves running work alone. Existing checkpoints survive the switch from Apalis. The new queue starts empty and ignores the old queue tables.
 
-The [worker](../src/scheduling/worker.rs) fills free slots in a Tokio `JoinSet`. Each claim uses one SQLite `UPDATE … RETURNING` statement. When idle the worker waits on a `Notify` shared by clones of the controller's store. A committed enqueue can signal before the worker starts waiting. The notification persists until consumed. One wake is enough because the worker checks SQLite for more work until capacity is full or the queue is empty.
+The [worker](../src/scheduling/worker.rs) fills free slots in a Tokio `JoinSet`. Before claiming work it checks the persisted control cooldown. It waits for the deadline while continuing to acknowledge in-flight tasks and rechecks the deadline when it wakes. If a cooldown starts between the check and execution, the handler defers the delivery. SQLite returns it to pending with its original ID and attempt count.
+
+Each claim uses one SQLite `UPDATE … RETURNING` statement. When idle the worker waits on a `Notify` shared by clones of the controller's store. A committed enqueue can signal before the worker starts waiting. The notification persists until consumed. One wake is enough because the worker checks SQLite for more work until capacity is full or the queue is empty.
 
 | State | Transition |
 | --- | --- |
@@ -67,7 +69,7 @@ Shutdown drops the worker and aborts outstanding tasks. A claim or acknowledgeme
 
 ### Delivery rules
 
-[Queue insertion](../src/scheduling/queue.rs) takes a SQLite write transaction before snapshotting pending input. Moving that snapshot outside the transaction can race the acknowledgement of a final attempt. Pending input takes precedence over maintenance for the same issue. Within each scheduling batch Looma sorts by Linear priority, resumed work first on ties, creation time and issue ID. Unset priority sorts last. SQLite orders pending rows by descending batch rank, then creation time and delivery ID.
+[Queue insertion](../src/scheduling/queue.rs) takes a SQLite write transaction before snapshotting pending input. Moving that snapshot outside the transaction can race the acknowledgement of a final attempt. Pending input takes precedence over maintenance for the same issue. SQLite orders all pending deliveries by Linear priority, resumed work first on ties, issue creation time and issue ID. Unset priority sorts last. Migration 0011 restores these values from checkpoints where available. Older rows without a checkpoint have no recoverable priority and sort as new issues with unset priority.
 
 The first attempt plus `max_transient_retries` form one budget. Input coalesced before execution shares it. Restored input alone cannot reset it. Distinct input arriving during the final attempt can reopen that issue without resetting unrelated failures. Maintenance may reopen exhausted deliveries in its due set. An empty maintenance selection still differs from an ordinary tick when pending wakes exist.
 
@@ -86,7 +88,7 @@ Keep a concrete `Scheduler` with a small public interface inside Looma. Keep SQL
 | Run worker, start delivery and take wakes between phases | `scheduler.run(shutdown, handler)` | Give the handler a `Delivery` with issue ID, cancellation token and pending input. The scheduler owns capacity, exclusivity, release and retry accounting. |
 | Access the active map and steering senders | `scheduler.interrupt(issue)`, `delivery.attach_steering(sender)`, `scheduler.try_steer(issue, input)` | The controller authorizes steering and decides whether to stop. Preserve pending input when live delivery fails. |
 | Load and save a whole job | `scheduler.checkpoint(issue)`, `delivery.save(&job)` | Keep intermediate saves explicit. Reject a save for a different issue. Return storage failures to the handler. |
-| Return a worker result and drop the active guard | `handler(&mut delivery) -> Result<Outcome>` | The controller returns `Complete`, `Retry` or `DeferUntil(deadline)`. The scheduler retains unconsumed input, treats unexpected errors as failures and leaves blocked or cancelled phases to the controller. |
+| Return a completion, deferral or error and drop the active guard | `handler(&mut delivery) -> Result<Outcome>` | The controller returns `Complete`, `Retry` or `DeferUntil(deadline)`. The scheduler retains unconsumed input, treats unexpected errors as failures and leaves blocked or cancelled phases to the controller. |
 | Pass string literals to `defer` and `cooldown` | `scheduler.defer(source, until)`, `scheduler.cooldown(source)` | Use typed `Control` and `Codex` sources. Preserve the maximum deadline across restarts. |
 | Pass the entire store to Linear | `scheduler.linear_sessions()` returning a handle with `load_all()` and `save(issue, session)` | Limit access to the two operations Linear uses. Keep ownership checks and webhook responses in Linear. |
 

@@ -387,6 +387,48 @@ async fn restored_wake_keeps_distinct_events_and_the_session_creation_after_a_re
 }
 
 #[tokio::test]
+async fn restart_during_control_cooldown_retries_the_first_read_without_another_wake() {
+    let mut f = Fixture::new().await;
+    f.cfg.service.poll_interval_seconds = 60;
+    f.cfg.workflow.max_transient_retries = 0;
+    let issue = f.scenario().issue.id.clone();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    f.scenario().issue_pause = Some((entered.clone(), Arc::default()));
+    let first = f.start().await;
+    first.event_sender().send(f.issue_event()).await.unwrap();
+    during_run(&first, entered.notified()).await;
+    drop(first);
+    assert!(f.store.checkpoint(&issue).await.unwrap().is_none());
+    let (id, status, attempts) = f.store.delivery(&issue).await.unwrap();
+    assert_eq!((status.as_str(), attempts), ("Running", 0));
+
+    let until = now() + 3;
+    f.store.defer("control", until).await.unwrap();
+    let restarted = f.start().await;
+    during_run(&restarted, async {
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(f.scenario().issue_reads, 1);
+        assert_eq!(
+            f.store.delivery(&issue).await.unwrap(),
+            (id.clone(), "Pending".into(), 0)
+        );
+        wait_for(&f, |s| s.issue_reads > 1).await;
+        assert!(now() >= until);
+        loop {
+            let (current, status, attempts) = f.store.delivery(&issue).await.unwrap();
+            assert_eq!(current, id);
+            if status == "Completed" {
+                assert_eq!(attempts, 1);
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(f.store.checkpoint(&issue).await.unwrap().is_some());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn control_cooldown_and_maintenance_resume_a_saved_job_without_another_webhook() {
     let mut f = Fixture::new().await;
     f.cfg.service.poll_interval_seconds = 1;
@@ -405,7 +447,11 @@ async fn control_cooldown_and_maintenance_resume_a_saved_job_without_another_web
         engine.store.cooldown("control").await.unwrap(),
         Some(before_restart)
     );
-    f.deliver(&engine).await.unwrap();
+    let task = Dispatch::new(candidate.issue.id.clone());
+    assert_eq!(
+        engine.advance(&task, false).await.unwrap(),
+        crate::scheduling::Outcome::Deferred
+    );
     assert_eq!(f.job().await.phase, Phase::Publishing);
     assert_eq!(f.scenario().publishes, 0);
 
@@ -602,6 +648,49 @@ async fn scheduler_dispatches_coalesced_issue_wakes_in_priority_order() {
     assert_eq!(
         f.scenario().probe_order,
         ["probe-high", "probe-low", "probe-unset"]
+    );
+}
+
+#[tokio::test]
+async fn separately_queued_issues_keep_priority_while_the_worker_is_busy() {
+    let mut f = Fixture::new().await;
+    f.cfg.service.max_concurrent_issues = 1;
+    f.cfg.service.poll_interval_seconds = 60;
+    let engine = f.start().await;
+    let issue = f.scenario().issue.clone();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    f.scenario().issue_pause = Some((entered.clone(), release.clone()));
+    let events = engine.event_sender();
+    events.send(f.issue_event()).await.unwrap();
+    during_run(&engine, async {
+        entered.notified().await;
+        for (id, priority) in [
+            ("probe-low", 4),
+            ("probe-high", 1),
+            ("probe-unset", 0),
+            ("probe-medium", 2),
+        ] {
+            events
+                .send(issue_event(&Issue {
+                    id: id.into(),
+                    priority,
+                    ..issue.clone()
+                }))
+                .await
+                .unwrap();
+            // Force separate enqueue transactions before releasing the only slot.
+            while f.store.delivery(id).await.is_none() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+        release.notify_one();
+        wait_for(&f, |s| s.probe_order.len() == 4 && s.probe_active == 0).await;
+    })
+    .await;
+    assert_eq!(
+        f.scenario().probe_order,
+        ["probe-high", "probe-medium", "probe-low", "probe-unset"]
     );
 }
 

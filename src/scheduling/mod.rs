@@ -7,7 +7,7 @@ mod testing;
 mod tests;
 mod worker;
 
-pub(crate) use queue::Dispatch;
+pub(crate) use queue::{Dispatch, Outcome};
 pub use signals::order;
 pub(crate) use signals::{Signals, Wake};
 

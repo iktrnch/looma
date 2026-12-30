@@ -2346,17 +2346,20 @@ async fn repeated_scheduling_keeps_one_active_delivery() {
     let mut f = Fixture::new().await;
     f.cfg.service.poll_interval_seconds = 1;
     let engine = f.start().await;
-    enqueue(&f.store, "probe-orphan").await;
-    let stop = CancellationToken::new();
-    let daemon = tokio::spawn({
-        let stop = stop.clone();
-        async move { engine.run(stop).await }
-    });
-    wait_for(&f, |s| s.probe_calls.get("probe-orphan") == Some(&1)).await;
-    enqueue(&f.store, "probe-orphan").await;
-    enqueue(&f.store, "probe-orphan").await;
+    let store = engine.store.clone();
+    let issue = "probe-orphan";
+    enqueue(&store, issue).await;
+    let daemon = tokio::spawn(async move { engine.run(CancellationToken::new()).await });
+    wait_for(&f, |s| s.probe_calls.get(issue) == Some(&1)).await;
+    let original = f.store.delivery(issue).await.unwrap();
+    assert_eq!((original.1.as_str(), original.2), ("Running", 0));
+    for _ in 0..2 {
+        enqueue(&store, issue).await;
+        assert_eq!(f.store.delivery(issue).await.unwrap(), original);
+    }
     sleep(Duration::from_millis(500)).await;
-    assert_eq!(f.scenario().probe_calls["probe-orphan"], 1);
+    assert_eq!(f.store.delivery(issue).await.unwrap(), original);
+    assert_eq!(f.scenario().probe_calls[issue], 1);
     daemon.abort();
     let _ = daemon.await;
 }
