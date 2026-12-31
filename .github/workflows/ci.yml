@@ -42,11 +42,11 @@ jobs:
           key: ${{ matrix.check }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - if: matrix.check == 'lint'
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - if: matrix.check == 'tests'
-        run: cargo test --locked --all-features
+        run: cargo test --locked --workspace --all-features
       - if: matrix.check == 'release'
-        run: cargo build --locked --release
+        run: cargo build --locked --release -p looma
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.check == 'release' && github.ref_type == 'tag'
         with:

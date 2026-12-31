@@ -139,7 +139,8 @@ impl Installation {
                     )
                 }),
             )
-            .layer(middleware::from_fn_with_state(token, authorize)))
+            .layer(middleware::from_fn_with_state(token, authorize))
+            .fallback_service(tower_http::services::ServeDir::new("frontend/dist")))
     }
 
     pub async fn serve(self, container: bool) -> Result<()> {
