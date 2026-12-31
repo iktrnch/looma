@@ -545,3 +545,44 @@ async fn creation_and_adoption_reject_an_unusable_daemon_id_before_it_can_be_sav
         "unaddressable sandbox should be blocked, got creation {created:?}, adoption {adopted:?}"
     );
 }
+
+#[tokio::test]
+async fn resolve_global_openai_or_use_explicit_override() {
+    let valid = json!({"id":"sec_a","display_name":"openai","service_type":"openai","type":"oauth_refresh"});
+    let list = "/v0/secrets?limit=100";
+    let get = "/v0/secrets/sec_a";
+    let (_dir, client, mock) = unix_mock(vec![
+        response("GET", list, json!({"secrets":[]})),
+        response(
+            "GET",
+            list,
+            json!({"items":[valid,{"id":"sec_b","service_type":"openai","type":"token"}]}),
+        ),
+        response(
+            "GET",
+            list,
+            json!({"secrets":[{"sandbox_id":"other","service_type":"openai","type":"token"}],"next_page_cursor":"next"}),
+        ),
+        response(
+            "GET",
+            "/v0/secrets?limit=100&page_cursor=next",
+            json!({"secrets":[valid]}),
+        ),
+        response("GET", get, valid.clone()),
+        response("GET", get, valid),
+    ]).await;
+    for hint in ["sbx secret set", "sandbox.credential"] {
+        assert!(
+            client
+                .resolve_credential("openai")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(hint)
+        );
+    }
+    for input in ["openai", "sec_a"] {
+        assert_eq!(client.resolve_credential(input).await.unwrap(), "sec_a");
+    }
+    mock.await.unwrap();
+}

@@ -77,7 +77,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn doctor(
-    cfg: looma::config::Config,
+    mut cfg: looma::config::Config,
     store: Store,
 ) -> anyhow::Result<(
     looma::engine::Engine,
@@ -95,8 +95,8 @@ async fn doctor(
         .check()
         .await
         .context("checking the local Docker Sandboxes API")?;
-    sandbox
-        .check_credential(&cfg.sandbox.credential)
+    cfg.sandbox.credential = sandbox
+        .resolve_credential(&cfg.sandbox.credential)
         .await
         .context("checking Docker-managed Codex authentication")?;
     let linear = Arc::new(

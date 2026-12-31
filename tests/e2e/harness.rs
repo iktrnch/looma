@@ -172,11 +172,11 @@ impl Harness {
     }
 
     async fn start(&mut self) {
-        let cfg = &self.cfg;
+        let cfg = &mut self.cfg;
         let sandbox = Sandbox::new(&cfg.sandbox.socket).unwrap();
         sandbox.check().await.unwrap();
-        sandbox
-            .check_credential(&cfg.sandbox.credential)
+        cfg.sandbox.credential = sandbox
+            .resolve_credential(&cfg.sandbox.credential)
             .await
             .unwrap();
         let uri = self.linear.server.uri();

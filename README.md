@@ -98,7 +98,7 @@ required_checks = ["test"]
 > [!IMPORTANT]
 > Use the exact check names GitHub reports for each **draft** PR commit. If CI only runs when a PR is ready for review, Looma will wait for a check that never starts. Enable draft PRs and configure branch protection before delegating work.
 
-Looma expects `main` and the Linear statuses **Todo**, **In Progress**, **In Review**, **Blocked**, **Done** and **Canceled**. If your workflow differs, [override those values](#configuration) before starting. Check the host overrides there too if your daemon user has a UID other than 1000 or your OpenAI secret ID differs from `openai`.
+Looma expects `main` and the Linear statuses **Todo**, **In Progress**, **In Review**, **Blocked**, **Done** and **Canceled**. If your workflow differs, [override those values](#configuration) before starting. Check the host overrides there too if your daemon user has a UID other than 1000.
 
 ### 5. Start Looma
 
@@ -161,7 +161,7 @@ The Linear signing secret is required. An empty `github.webhook_secret` disables
 | --- | --- |
 | `github.private_key` | `/run/secrets/looma-github-app.pem` |
 | `sandbox.socket` | `/run/looma/sandboxes/sandboxd.sock` |
-| `sandbox.credential` | `openai` — use the secret ID assigned by the daemon |
+| `sandbox.credential` | `openai` — discover the unique global OpenAI credential, or specify a secret ID to disambiguate |
 | `service.listen` | `0.0.0.0:5661` |
 | `service.max_concurrent_issues` | `2` |
 | `service.poll_interval_seconds` | `30` for recovery of tracked jobs and the fallback delay for API rate limits |

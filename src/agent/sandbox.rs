@@ -42,7 +42,7 @@ pub struct Exec {
 
 #[derive(Deserialize)]
 struct Page<T> {
-    #[serde(alias = "sandboxes")]
+    #[serde(alias = "sandboxes", alias = "secrets")]
     items: Vec<T>,
     next_page_cursor: Option<String>,
 }
@@ -88,15 +88,34 @@ impl Sandbox {
         Ok(())
     }
 
+    pub async fn resolve_credential(&self, configured: &str) -> Result<String> {
+        let id = if configured == "openai" {
+            let secrets: Vec<Value> = self.pages("/v0/secrets", "").await?;
+            let mut matches = secrets.iter().filter(|m| global_openai(m));
+            let first = matches.next().ok_or_else(|| {
+                Fault::Block(
+                    "No global OpenAI credential. Run sbx secret set openai --oauth".into(),
+                )
+            })?;
+            if matches.next().is_some() {
+                return Err(Fault::Block("Multiple global OpenAI credentials. Set sandbox.credential to the intended secret ID".into()));
+            }
+            first["id"]
+                .as_str()
+                .ok_or_else(|| protocol("missing credential ID"))?
+                .to_owned()
+        } else {
+            configured.to_owned()
+        };
+        self.check_credential(&id).await?;
+        Ok(id)
+    }
+
     pub async fn check_credential(&self, credential: &str) -> Result<()> {
         validate_segment(credential)?;
         let metadata: Value =
-            receive(self.request(Method::GET, &format!("/v0/secrets/{credential}"))).await?;
-        if metadata["id"] != credential
-            || metadata["service_type"] != "openai"
-            || !metadata["sandbox_id"].is_null()
-            || !matches!(metadata["type"].as_str(), Some("token" | "oauth_refresh"))
-        {
+            self.lookup(&format!("/v0/secrets/{credential}")).await?.ok_or_else(|| Fault::Block("OpenAI secret missing. Check sandbox.credential or run sbx secret set openai --oauth".into()))?;
+        if metadata["id"] != credential || !global_openai(&metadata) {
             return Err(Fault::Block(
                 "configured Sandboxes credential is not a host-managed OpenAI credential".into(),
             ));
@@ -311,6 +330,12 @@ struct Command<'a> {
     cmd: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     working_dir: Option<&'a str>,
+}
+
+fn global_openai(metadata: &Value) -> bool {
+    metadata["service_type"] == "openai"
+        && metadata["sandbox_id"].is_null()
+        && matches!(metadata["type"].as_str(), Some("token" | "oauth_refresh"))
 }
 
 fn validate_segment(id: &str) -> Result<()> {
