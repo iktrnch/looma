@@ -10,7 +10,7 @@ impl Engine {
             info!(issue = %j.issue.identifier, sandbox = %id, "Parking sandbox");
             self.runner.close(id).await;
         }
-        Ok(self.git.stop(&j.work).await?)
+        Ok(self.git.stop(&j.work, &self.deployment).await?)
     }
 
     pub(super) async fn flush(&self, j: &mut Job, r: &Repo) -> Result<()> {

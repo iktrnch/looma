@@ -69,7 +69,7 @@ impl Git {
         self.guest.is_some()
     }
 
-    fn worker_name(&self, w: &Work, deployment: &str) -> Result<String> {
+    pub(crate) fn worker_name(&self, w: &Work, deployment: &str) -> Result<String> {
         let (_, stem) = self.location(w)?;
         Ok(format!(
             "looma-{}",
@@ -86,8 +86,9 @@ impl Git {
         let Some(guest) = &self.guest else {
             return Ok(());
         };
-        if w.sandbox.is_none() {
-            let name = self.worker_name(w, deployment)?;
+        let name = self.worker_name(w, deployment)?;
+        let saved = w.sandbox.is_some();
+        if !saved {
             self.trusted_git_dir(w).await?;
             w.sandbox = Some(
                 guest
@@ -97,14 +98,17 @@ impl Git {
             );
         }
         if let Some(id) = &w.sandbox {
-            guest.sandbox.start(id).await?;
+            guest.sandbox.worker_state(id, &name, true, saved).await?;
         }
         Ok(())
     }
 
-    pub(crate) async fn stop(&self, w: &Work) -> Result<()> {
+    pub(crate) async fn stop(&self, w: &Work, deployment: &str) -> Result<()> {
         if let (Some(guest), Some(id)) = (&self.guest, &w.sandbox) {
-            guest.sandbox.stop(id).await?;
+            guest
+                .sandbox
+                .worker_state(id, &self.worker_name(w, deployment)?, false, true)
+                .await?;
         }
         Ok(())
     }

@@ -118,12 +118,12 @@ async fn provisioning_recovers_lost_creation_and_failed_start_across_controllers
     assert_eq!(restored.sandbox, work.sandbox);
     assert_eq!(starts.load(Ordering::Relaxed), 2);
     assert!(matches!(
-        controller.stop(&restored).await,
+        controller.stop(&restored, "deployment").await,
         Err(Fault::Retry(..))
     ));
     assert_eq!(state.lock().unwrap().as_ref().unwrap().1, "running");
-    controller.stop(&restored).await.unwrap();
-    controller.stop(&restored).await.unwrap();
+    controller.stop(&restored, "deployment").await.unwrap();
+    controller.stop(&restored, "deployment").await.unwrap();
     assert_eq!(stop_count.load(Ordering::Relaxed), 2);
     assert_eq!(state.lock().unwrap().as_ref().unwrap().1, "stopped");
     assert!(restored.path.exists());
@@ -211,4 +211,56 @@ async fn cleanup_preserves_unverified_work_and_recovers_an_uncertain_deletion() 
         .unwrap();
     assert!(!work.path.exists());
     assert_eq!(deletes.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn missing_saved_worker_survives_daemon_restart_without_substitution() {
+    let (tmp, fixture, repo) = bare_fixture();
+    let mut work = fixture.work(&repo, "issue", "TEST-1");
+    let name = fixture.worker_name(&work, "deployment").unwrap();
+    work.sandbox = Some("saved".into());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let router = Router::new().route(
+        RESOURCE,
+        get(move || {
+            let read = reads.fetch_add(1, Ordering::Relaxed);
+            let name = name.clone();
+            async move {
+                match read {
+                    0..=4 | 6 => (StatusCode::NOT_FOUND, String::new()),
+                    5 => (
+                        StatusCode::OK,
+                        json!({"id":"saved","display_name":"unrelated","status":"running"})
+                            .to_string(),
+                    ),
+                    7 => (
+                        StatusCode::OK,
+                        json!({"id":"saved","display_name":name,"status":"creating"}).to_string(),
+                    ),
+                    _ => (
+                        StatusCode::OK,
+                        json!({"id":"saved","display_name":name,"status":"running"}).to_string(),
+                    ),
+                }
+            }
+        }),
+    );
+    let controller = sandbox_git(fixture, &repo, daemon(&tmp, router));
+    for hint in ["missing on inspection", "unexpected worker name"] {
+        let error = controller
+            .provision(&repo, &mut work, "deployment")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(hint) && error.contains("start saved sandbox saved"),
+            "{error}"
+        );
+        assert_eq!(work.sandbox.as_deref(), Some("saved"));
+    }
+    controller
+        .provision(&repo, &mut work, "deployment")
+        .await
+        .unwrap();
+    assert_eq!(work.sandbox.as_deref(), Some("saved"));
 }

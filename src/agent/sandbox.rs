@@ -206,14 +206,34 @@ impl Sandbox {
     }
 
     pub async fn start(&self, id: &str) -> Result<()> {
-        self.set_running(id, true).await
+        self.set_running(id, true, None).await
     }
 
     pub async fn stop(&self, id: &str) -> Result<()> {
-        self.set_running(id, false).await
+        self.set_running(id, false, None).await
     }
 
-    async fn set_running(&self, id: &str, start: bool) -> Result<()> {
+    pub(crate) async fn worker_state(
+        &self,
+        id: &str,
+        name: &str,
+        start: bool,
+        saved: bool,
+    ) -> Result<()> {
+        validate_segment(id)?;
+        let source = if saved { "saved" } else { "newly resolved" };
+        let verb = if start { "start" } else { "stop" };
+        let context = |msg: String| format!("{verb} {source} sandbox {id}: {msg}");
+        self.set_running(id, start, Some(name))
+            .await
+            .map_err(|e| match e {
+                Fault::Block(msg) => Fault::Block(context(msg)),
+                Fault::Retry(msg, after) => Fault::Retry(context(msg), after),
+                other => other,
+            })
+    }
+
+    async fn set_running(&self, id: &str, start: bool, expected: Option<&str>) -> Result<()> {
         let (verb, desired) = if start {
             ("start", "running")
         } else {
@@ -222,14 +242,30 @@ impl Sandbox {
         let resource = sandbox_path(id, "")?;
         let path = format!("{resource}/{verb}");
         let deadline = Instant::now() + LIFECYCLE_TIMEOUT;
+        let mut misses = 0;
         loop {
             let Some(info) = self.inspect(id).await? else {
-                return if start {
-                    Err(protocol("cannot start a missing sandbox"))
-                } else {
-                    Ok(())
-                };
+                if !start {
+                    return Ok(());
+                }
+                // The daemon may acknowledge creation before inspection can see the resource.
+                if expected.is_some() && misses < 4 {
+                    misses += 1;
+                    poll(deadline, "sandbox inspection").await?;
+                    continue;
+                }
+                return Err(protocol(
+                    "missing on inspection. Check the daemon and restore the original sandbox before requeuing",
+                ));
             };
+            if expected.is_some() && info.display_name.as_deref() != expected {
+                if !start {
+                    return Ok(()); // Never park an unrelated worker when reporting a failed start.
+                }
+                return Err(protocol(
+                    "unexpected worker name. Restore the original sandbox before requeuing",
+                ));
+            }
             match info.status.as_str() {
                 status if status == desired => return Ok(()),
                 "creating" | "starting" | "stopping" => {
