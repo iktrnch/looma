@@ -2,6 +2,7 @@ FROM rust:1.94-bookworm AS build
 WORKDIR /build
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY frontend/ frontend/
+COPY docs/webhooks.md docs/
 COPY migrations/ migrations/
 COPY prompts/ prompts/
 COPY src/ src/

@@ -2,11 +2,12 @@ use gloo_net::http::Request;
 use leptos::{prelude::*, task::spawn_local};
 use serde_json::Value;
 
-const STEPS: &[&str] = &["Private access", "Preparation"];
+const STEPS: &[&str] = &["Private access", "Preparation", "Webhook endpoint"];
 
 #[derive(Clone, Copy)]
 struct Wizard {
     token: RwSignal<String>,
+    endpoint: RwSignal<Value>,
     step: RwSignal<usize>,
     busy: RwSignal<bool>,
     error: RwSignal<String>,
@@ -96,7 +97,7 @@ fn access(w: Wizard) -> impl IntoView {
                 w.error.set("Enter the 64-character setup token.".into());
                 return
             }
-            w.submit("/api/setup",None,move |_| w.go(resume()));
+            w.submit("/api/setup",None,move |data| {w.endpoint.set(data["endpoint"].clone()); w.go(resume())});
         }>
           <label>"Setup token"<input type="password" required autocomplete="off" on:input=move |ev| w.token.set(event_target_value(&ev).trim().into())/></label>
           <details><summary>"Where do I find the token?"</summary>
@@ -120,9 +121,50 @@ fn prepare() -> impl IntoView {
     }
 }
 
+fn endpoint(w: Wizard) -> impl IntoView {
+    let input = RwSignal::new(
+        w.endpoint
+            .with_untracked(|v| v["base"].as_str().unwrap_or_default().to_owned()),
+    );
+    view! {
+        <h1>"Public webhook endpoint"</h1>
+        <p>"Forward only the Linear and GitHub webhook paths to port 5661. Keep setup on port 5662 private."</p>
+        <p><a href="/webhook-guide" target="_blank" rel="noreferrer">"Cloudflare Tunnel and reverse proxy guide"</a></p>
+        <details><summary>"Setting up a remote host?"</summary>
+            <p>"Run this on your computer, then open http://127.0.0.1:5662."</p>
+            <code>"ssh -L 5662:127.0.0.1:5662 USER@HOST"</code>
+        </details>
+        <form on:submit=move |ev| {
+            ev.prevent_default();
+            w.submit("/api/setup/endpoint", Some(serde_json::json!({"base":input.get_untracked()})), move |saved|{
+                input.set(saved["base"].as_str().unwrap_or_default().to_owned());
+                w.endpoint.set(saved);
+            });
+        }>
+            <label>"Public HTTPS address"
+                <input type="url" placeholder="https://hooks.example.com" required
+                    prop:value=move ||input.get() disabled=move ||w.busy.get()
+                    on:input=move |ev|input.set(event_target_value(&ev))/>
+            </label>
+            <button disabled=move ||w.busy.get()>{move ||if w.busy.get() {"Checking…"} else {"Check and save"}}</button>
+        </form>
+        {move || {
+            let saved=w.endpoint.get();
+            (saved["base"]==input.get() && !input.get().is_empty()).then(||view!{
+                <dl>
+                    <dt>"Linear"</dt><dd><code>{saved["linear"].as_str().unwrap_or_default().to_owned()}</code></dd>
+                    <dt>"GitHub"</dt><dd><code>{saved["github"].as_str().unwrap_or_default().to_owned()}</code></dd>
+                </dl>
+                <p>"Address saved. Verify delivery in both apps after Looma starts in operations mode."</p>
+            })
+        }}
+    }
+}
+
 fn app() -> impl IntoView {
     let w = Wizard {
         token: RwSignal::new(String::new()),
+        endpoint: RwSignal::new(Value::Null),
         step: RwSignal::new(0),
         busy: RwSignal::new(false),
         error: RwSignal::new(String::new()),
@@ -136,7 +178,8 @@ fn app() -> impl IntoView {
             <small>{move ||format!("Step {} of {}",w.step.get()+1,STEPS.len())}</small>
             {move ||match w.step.get(){
                 0=>access(w).into_any(),
-                _=>prepare().into_any(),
+                1=>prepare().into_any(),
+                _=>endpoint(w).into_any(),
             }}
             <p class="error" role="alert">{move ||w.error.get()}</p>
             <nav>
@@ -145,7 +188,7 @@ fn app() -> impl IntoView {
                   if i==1 {w.token.set(String::new())}
                   w.go(i.saturating_sub(1));
               }>"Back"</button>
-              <button hidden=move ||w.step.get()!=1 || STEPS.len()==2 on:click=move |_|w.go(2)>"Continue →"</button>
+              <button hidden=move ||w.step.get()!=1 on:click=move |_|w.go(2)>"Continue →"</button>
             </nav>
         </section></main>
     }

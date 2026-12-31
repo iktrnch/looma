@@ -1,14 +1,16 @@
 //! Private onboarding. A completed installation must never fall back to setup.
+mod endpoint;
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
-    Router,
+    Json, Router,
     body::Body,
     extract::{Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::Response,
-    routing::get,
+    routing::{get, post},
 };
+use serde_json::{Value, json};
 use std::{
     fs::{self, File},
     io::Write,
@@ -22,6 +24,21 @@ pub enum Mode {
     Setup(Installation),
 }
 
+type ApiError = (StatusCode, Json<Value>);
+type ApiResult = Result<Json<Value>, ApiError>;
+
+fn invalid(reason: &str) -> ApiError {
+    (StatusCode::BAD_REQUEST, Json(json!({"error":reason})))
+}
+
+fn storage_error() -> ApiError {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({"error":"Check setup directory permissions and available disk space."})),
+    )
+}
+
+#[derive(Clone)]
 pub struct Installation {
     directory: PathBuf,
 }
@@ -130,16 +147,14 @@ impl Installation {
     fn router(&self) -> Result<Router> {
         let token = self.token()?;
         Ok(Router::new()
-            .route(
-                "/api/setup",
-                get(|| async {
-                    (
-                        [(header::CONTENT_TYPE, "application/json")],
-                        r#"{"mode":"setup"}"#,
-                    )
-                }),
-            )
+            .route("/api/setup", get(endpoint::status))
+            .route("/api/setup/endpoint", post(endpoint::save))
+            .with_state(self.clone())
             .layer(middleware::from_fn_with_state(token, authorize))
+            .route(
+                "/webhook-guide",
+                get(|| async { include_str!("../docs/webhooks.md") }),
+            )
             .fallback_service(tower_http::services::ServeDir::new("frontend/dist")))
     }
 
@@ -216,6 +231,51 @@ mod tests {
             assert_eq!(response.status(), expected);
             assert!(!response.text().await.unwrap().contains(&token));
         }
+        let endpoint = format!("http://{address}/api/setup/endpoint");
+        let body = json!({"base":"https://1.1.1.1"});
+        assert_eq!(
+            client
+                .post(&endpoint)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            client
+                .post(&endpoint)
+                .bearer_auth(&token)
+                .json(&json!({"base":"https://127.1"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+        assert!(!root.join("webhook-origin").exists());
+        let saved = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(saved.status(), 200);
+        let restored = client
+            .get(format!("http://{address}/api/setup"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            restored["endpoint"]["github"],
+            "https://1.1.1.1/webhooks/github"
+        );
         server.abort();
         assert!(Installation::open(root.clone()).unwrap().token().unwrap() == token);
         assert_eq!(root.metadata().unwrap().mode() & 0o777, 0o700);

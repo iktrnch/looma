@@ -60,7 +60,7 @@ chmod 600 settings.toml
 
 ### 3. Connect Linear and GitHub
 
-Forward both paths below through your HTTPS proxy to `http://127.0.0.1:5661`. A proxy on the same Compose network can use `http://looma:5661`. Preserve the request body and signature headers.
+Follow the [Cloudflare Tunnel or Caddy guide](docs/webhooks.md). Forward both paths below through your HTTPS proxy to `http://127.0.0.1:5661`. A proxy on the same Compose network can use `http://looma:5661`. Preserve the request body and signature headers.
 
 | App | Public webhook URL | Events |
 | --- | --- | --- |
