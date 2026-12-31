@@ -220,6 +220,28 @@ fn absolute(path: &Path) -> bool {
         })
 }
 impl Config {
+    pub fn destination(&self, team: &str, project: &str) -> Option<&Repo> {
+        let mut default = None;
+        let mut exact = None;
+        for repo in self
+            .repositories
+            .iter()
+            .filter(|r| r.linear_team_id == team)
+        {
+            let slot = if repo.linear_project_id.is_empty() {
+                &mut default
+            } else if repo.linear_project_id == project {
+                &mut exact
+            } else {
+                continue;
+            };
+            if slot.replace(repo).is_some() {
+                return None;
+            }
+        }
+        exact.or(default)
+    }
+
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
         let mut cfg: Self = toml::from_str(raw).map_err(|error| {
             // Avoid echoed configuration values, which may include secrets.
@@ -311,8 +333,6 @@ impl Config {
                 atom(&r.key)
                     && keys.insert(&r.key)
                     && !r.linear_team_id.is_empty()
-                    && !projects.contains("")
-                    && (!r.linear_project_id.is_empty() || projects.is_empty())
                     && projects.insert(r.linear_project_id.as_str()),
                 "invalid or overlapping repository mapping"
             );

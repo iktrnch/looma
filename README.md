@@ -132,7 +132,7 @@ To stop work and retain the checkout, remove the delegation or move the issue to
 <details>
 <summary><strong>Repositories, branches and Linear statuses</strong></summary>
 
-Add one `[[repositories]]` entry per mapping. Omit `linear_project_id` to cover an entire team. Use either one team-wide mapping or several distinct projects for a team.
+Add one `[[repositories]]` entry per mapping. Omit `linear_project_id` to cover an entire team. A project mapping takes precedence over the team default. Projectless issues use the default. Looma asks for clarification if neither applies.
 
 The repository `key` defaults to the name after `/` in `github_repo`. Set distinct keys for repositories with the same name. Preserve existing keys when renaming repositories so Looma can find saved work.
 

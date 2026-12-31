@@ -31,7 +31,24 @@ fn validates_scope_and_execution_settings() {
         .filter(|line| !line.starts_with("linear_project_id ="))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(Config::parse(&format!("{SAMPLE}\n[[repositories]]\n{team_wide}")).is_err());
+    let mut cfg = Config::parse(&format!("{SAMPLE}\n[[repositories]]\n{team_wide}")).unwrap();
+    let team = cfg.repositories[0].linear_team_id.clone();
+    let project = cfg.repositories[0].linear_project_id.clone();
+    for _ in 0..2 {
+        assert_eq!(cfg.destination(&team, &project).unwrap().key, "example");
+        for p in ["", "unknown"] {
+            assert_eq!(cfg.destination(&team, p).unwrap().key, "second");
+        }
+        assert!(cfg.destination("other", &project).is_none());
+        cfg.repositories.reverse();
+    }
+    assert!(
+        Config::parse(&format!(
+            "{SAMPLE}\n[[repositories]]\n{team_wide}\n[[repositories]]\n{}",
+            team_wide.replace("second", "third")
+        ))
+        .is_err()
+    );
 }
 
 #[test]
