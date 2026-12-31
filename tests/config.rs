@@ -8,6 +8,13 @@ const SAMPLE: &str = concat!(
 #[test]
 fn validates_scope_and_execution_settings() {
     let cfg = Config::parse(SAMPLE).unwrap();
+    assert!(
+        Config::parse(&SAMPLE.replace("[\"test\"]", "[]"))
+            .unwrap()
+            .repositories[0]
+            .required_checks
+            .is_empty()
+    );
     assert_eq!(cfg.workflow.max_review_rounds, 5);
     assert!(cfg.repositories[0].mixins.is_empty());
     assert!(
@@ -18,7 +25,7 @@ fn validates_scope_and_execution_settings() {
     for (from, to) in [
         ("main", "../main"),
         ("= 2\n", "= 0\n"),
-        ("[\"test\"]", "[]"),
+        ("[\"test\"]", "[\" \"]"),
         ("client_secret", "api_key"),
     ] {
         assert!(Config::parse(&SAMPLE.replace(from, to)).is_err(), "{from}");

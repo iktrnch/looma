@@ -96,7 +96,7 @@ required_checks = ["test"]
 ```
 
 > [!IMPORTANT]
-> Use the exact check names GitHub reports for each **draft** PR commit. If CI only runs when a PR is ready for review, Looma will wait for a check that never starts. Enable draft PRs and configure branch protection before delegating work.
+> For a repository without CI, set `required_checks = []`. Looma still verifies mergeability, requires independent review and waits for a human to merge. Otherwise, use the exact check names GitHub reports for each **draft** PR commit. If CI only runs when a PR is ready for review, Looma will wait for a check that never starts. Enable draft PRs and configure branch protection before delegating work.
 
 Looma expects `main` and the Linear statuses **Todo**, **In Progress**, **In Review**, **Blocked**, **Done** and **Canceled**. If your workflow differs, [override those values](#configuration) before starting. Check the host overrides there too if your daemon user has a UID other than 1000.
 

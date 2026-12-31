@@ -95,7 +95,7 @@ impl Engine {
                 "number": pr.number,
                 "url": pr.url,
                 "required_checks": r.required_checks,
-                "checks_passed": true,
+                "checks_passed": (!r.required_checks.is_empty()).then_some(true),
             })),
             "head_sha": candidate.map(|c| &c.head),
             "base_sha": candidate.map(|c| &c.base),

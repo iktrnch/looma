@@ -346,8 +346,7 @@ impl Config {
                 "invalid base branch"
             );
             ensure!(
-                !r.required_checks.is_empty()
-                    && r.required_checks.iter().all(|n| !n.trim().is_empty())
+                r.required_checks.iter().all(|n| !n.trim().is_empty())
                     && r.required_checks.iter().collect::<HashSet<_>>().len()
                         == r.required_checks.len(),
                 "require distinct named checks"

@@ -342,6 +342,9 @@ impl Github {
             return Err(Fault::Block("PR contains no new commits".into()));
         }
 
+        if r.required_checks.is_empty() {
+            return Ok(Checks::Passed);
+        }
         let mut runs = vec![];
         for page in 1..=100 {
             let response: CheckPage = self

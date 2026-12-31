@@ -110,6 +110,12 @@ async fn doctor(
         .await?,
     );
     for r in &cfg.repositories {
+        if r.required_checks.is_empty() {
+            eprintln!(
+                "{}: no required CI checks configured. Independent review and human merge still required.",
+                r.github_repo
+            );
+        }
         if !r.linear_project_id.is_empty() {
             let project = linear
                 .project(&r.linear_project_id)
