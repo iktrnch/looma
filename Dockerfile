@@ -15,6 +15,7 @@ RUN apt-get update \
 COPY --from=build /build/target/release/looma /usr/local/bin/looma
 USER 1000:1000
 WORKDIR /etc/looma
-EXPOSE 5661
+ENV LOOMA_SETUP_DIR=/var/lib/looma/setup LOOMA_CONTAINER=1
+EXPOSE 5661 5662
 ENTRYPOINT ["/bin/sh", "-c", "umask 077; exec /usr/local/bin/looma \"$@\"", "looma"]
 CMD ["run"]
