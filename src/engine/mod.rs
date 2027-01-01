@@ -67,9 +67,11 @@ impl Engine {
                 let pairs = tracker.states(&r.linear_team_id).await?;
                 states.insert(
                     r.linear_team_id.clone(),
-                    cfg.linear.resolve(&pairs).with_context(|| {
-                        format!("mapping Linear statuses for {}", r.linear_team_id)
-                    })?,
+                    cfg.linear
+                        .resolve_team(&r.linear_team_id, &pairs)
+                        .with_context(|| {
+                            format!("mapping Linear statuses for {}", r.linear_team_id)
+                        })?,
                 );
             }
         }
@@ -92,9 +94,25 @@ impl Engine {
         })
     }
     fn scoped(&self, i: &Issue, r: &Repo) -> bool {
-        i.team == r.linear_team_id
-            && (r.linear_project_id.is_empty() || i.project == r.linear_project_id)
-            && i.delegate.as_deref() == Some(self.tracker.actor_id())
+        i.delegate.as_deref() == Some(self.tracker.actor_id())
+            && self
+                .cfg
+                .destination(&i.team, &i.project)
+                .is_some_and(|dest| dest.key == r.key)
+    }
+
+    async fn clarify_destination(&self, issue: &Issue) -> Result<()> {
+        if issue.delegate.as_deref() == Some(self.tracker.actor_id())
+            && self.states.contains_key(&issue.team)
+            && self.cfg.destination(&issue.team, &issue.project).is_none()
+        {
+            let marker = "Looma needs a repository";
+            let body = format!(
+                "{marker}\n\nWhich repository should I use? Select a mapped project or ask the operator to configure a unique mapping for this team."
+            );
+            self.tracker.comment(&issue.id, marker, &body).await?;
+        }
+        Ok(())
     }
     async fn eligible(&self, i: &Issue, r: &Repo) -> Result<bool> {
         if !self.scoped(i, r) {
@@ -239,11 +257,16 @@ impl Engine {
             None => {
                 let issue = self.tracker.issue(&task.issue).await?;
                 let stopped = self.signals.lock().unwrap().stopped.contains(&task.issue);
+                if !stopped && let Some(issue) = &issue {
+                    self.clarify_destination(issue).await?;
+                }
                 let repo = issue.as_ref().and_then(|issue| {
-                    self.cfg.repositories.iter().find(|r| {
-                        self.scoped(issue, r)
-                            && self.states[&r.linear_team_id].actionable(&issue.state)
-                    })
+                    self.cfg
+                        .destination(&issue.team, &issue.project)
+                        .filter(|r| {
+                            issue.delegate.as_deref() == Some(self.tracker.actor_id())
+                                && self.states[&r.linear_team_id].actionable(&issue.state)
+                        })
                 });
                 let (Some(issue), Some(repo), false) = (issue, repo, stopped) else {
                     if session_created && stopped {

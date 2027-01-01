@@ -58,7 +58,7 @@ pub struct Config {
     pub workflow: Limits,
     pub repositories: Vec<Repo>,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GithubConfig {
     pub app_id: u64,
@@ -134,9 +134,10 @@ impl Default for Limits {
         }
     }
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LinearConfig {
+    pub team_states: std::collections::BTreeMap<String, States>,
     pub client_id: String,
     pub client_secret: String,
     pub webhook_secret: String,
@@ -150,6 +151,7 @@ pub struct LinearConfig {
 impl Default for LinearConfig {
     fn default() -> Self {
         Self {
+            team_states: Default::default(),
             client_id: String::new(),
             client_secret: String::new(),
             webhook_secret: String::new(),
@@ -162,7 +164,8 @@ impl Default for LinearConfig {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct States {
     pub todo: String,
     pub dev: String,
@@ -178,6 +181,57 @@ impl States {
 }
 
 impl LinearConfig {
+    pub fn resolve_team(&self, team: &str, pairs: &[(String, String)]) -> anyhow::Result<States> {
+        let Some(selected) = self.team_states.get(team) else {
+            return self.resolve(pairs);
+        };
+        let mut used = HashSet::new();
+        for id in [
+            &selected.todo,
+            &selected.dev,
+            &selected.review,
+            &selected.blocked,
+            &selected.terminal[0],
+            &selected.terminal[1],
+        ] {
+            ensure!(
+                !id.is_empty()
+                    && used.insert(id)
+                    && pairs.iter().filter(|(_, found)| found == id).count() == 1,
+                "missing or duplicate workflow state for team {team}"
+            );
+        }
+        Ok(selected.clone())
+    }
+
+    pub fn validate_team(
+        &self,
+        team: &str,
+        states: &[crate::linear::WorkflowState],
+    ) -> anyhow::Result<States> {
+        let pairs = states
+            .iter()
+            .map(|s| (s.name.clone(), s.id.clone()))
+            .collect::<Vec<_>>();
+        let selected = self.resolve_team(team, &pairs)?;
+        if self.team_states.contains_key(team) {
+            for (id, kind) in [
+                (&selected.todo, "unstarted"),
+                (&selected.dev, "started"),
+                (&selected.review, "started"),
+                (&selected.blocked, "started"),
+                (&selected.terminal[0], "completed"),
+                (&selected.terminal[1], "canceled"),
+            ] {
+                ensure!(
+                    states.iter().any(|s| s.id == *id && s.kind == kind),
+                    "incorrect workflow category for team {team}: expected {kind}"
+                );
+            }
+        }
+        Ok(selected)
+    }
+
     pub fn resolve(&self, pairs: &[(String, String)]) -> anyhow::Result<States> {
         let mut used = HashSet::new();
         let mut find = |name: &str| {
@@ -220,6 +274,28 @@ fn absolute(path: &Path) -> bool {
         })
 }
 impl Config {
+    pub fn destination(&self, team: &str, project: &str) -> Option<&Repo> {
+        let mut default = None;
+        let mut exact = None;
+        for repo in self
+            .repositories
+            .iter()
+            .filter(|r| r.linear_team_id == team)
+        {
+            let slot = if repo.linear_project_id.is_empty() {
+                &mut default
+            } else if repo.linear_project_id == project {
+                &mut exact
+            } else {
+                continue;
+            };
+            if slot.replace(repo).is_some() {
+                return None;
+            }
+        }
+        exact.or(default)
+    }
+
     pub fn parse(raw: &str) -> anyhow::Result<Self> {
         let mut cfg: Self = toml::from_str(raw).map_err(|error| {
             // Avoid echoed configuration values, which may include secrets.
@@ -311,8 +387,6 @@ impl Config {
                 atom(&r.key)
                     && keys.insert(&r.key)
                     && !r.linear_team_id.is_empty()
-                    && !projects.contains("")
-                    && (!r.linear_project_id.is_empty() || projects.is_empty())
                     && projects.insert(r.linear_project_id.as_str()),
                 "invalid or overlapping repository mapping"
             );
@@ -326,8 +400,7 @@ impl Config {
                 "invalid base branch"
             );
             ensure!(
-                !r.required_checks.is_empty()
-                    && r.required_checks.iter().all(|n| !n.trim().is_empty())
+                r.required_checks.iter().all(|n| !n.trim().is_empty())
                     && r.required_checks.iter().collect::<HashSet<_>>().len()
                         == r.required_checks.len(),
                 "require distinct named checks"

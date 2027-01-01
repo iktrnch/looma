@@ -10,7 +10,7 @@ impl Engine {
             info!(issue = %j.issue.identifier, sandbox = %id, "Parking sandbox");
             self.runner.close(id).await;
         }
-        Ok(self.git.stop(&j.work).await?)
+        Ok(self.git.stop(&j.work, &self.deployment).await?)
     }
 
     pub(super) async fn flush(&self, j: &mut Job, r: &Repo) -> Result<()> {
@@ -888,7 +888,15 @@ impl Engine {
             j.desired = Some(s.review.clone());
         }
         if j.last_ready.as_ref() != Some(&ready_key) {
-            j.notice(format!("**PR ready for human review**\n\n{}\n\nReviewed `{}` against `{}`. Required checks passed: {}.", pr.url, pr.head, pr.base, r.required_checks.join(", ")));
+            let checks = if r.required_checks.is_empty() {
+                "No required CI checks configured".into()
+            } else {
+                format!("Required checks passed: {}", r.required_checks.join(", "))
+            };
+            j.notice(format!(
+                "**PR ready for human review**\n\n{}\n\nReviewed `{}` against `{}`. {checks}.",
+                pr.url, pr.head, pr.base
+            ));
             j.last_ready = Some(ready_key);
             self.flush(j, r).await?;
             info!(issue = %j.issue.identifier, pr = pr.number, "Pull request ready for human review");
@@ -906,8 +914,18 @@ impl Engine {
         let content = match j.phase {
             ReadyForHuman => {
                 let pr = j.pr.as_ref().ok_or_else(|| block("PR unavailable"))?;
+                let result = if self
+                    .cfg
+                    .repositories
+                    .iter()
+                    .any(|r| r.key == j.repository && !r.required_checks.is_empty())
+                {
+                    "Implementation, independent review and CI passed"
+                } else {
+                    "Independent review passed. No required CI checks configured"
+                };
                 body = format!(
-                    "Implementation, independent review and CI passed. [PR #{}]({}) is ready for human review.",
+                    "{result}. [PR #{}]({}) is ready for human review.",
                     pr.number, pr.url
                 );
                 ActivityContent::Response { body: &body }

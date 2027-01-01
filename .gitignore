@@ -1,4 +1,5 @@
 /target/
+/frontend/dist/
 /looma.toml
 # Keep configuration from older installs ignored during upgrades.
 /factory.toml
@@ -8,6 +9,7 @@
 # graft's local graph cache — regenerable, not committed (run `graft build`).
 /graft/
 /settings.toml
+/.looma/
 /github-app.pem
 
 # Pinned App Server schemas are regenerated with the command in SPEC.md.

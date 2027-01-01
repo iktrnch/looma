@@ -1,0 +1,342 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://linear.app/.well-known/oauth-app-manifest.schema.json",
+  "title": "Linear OAuth App Manifest",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "description": "URL of the JSON Schema document used by editors and tooling to validate this manifest.",
+      "format": "uri",
+      "examples": [
+        "https://linear.app/.well-known/oauth-app-manifest.schema.json"
+      ],
+      "type": "string",
+      "const": "https://linear.app/.well-known/oauth-app-manifest.schema.json"
+    },
+    "schemaVersion": {
+      "type": "string",
+      "const": "1.0.0",
+      "description": "Version of the OAuth app manifest format. Must be 1.0.0.",
+      "title": "Schema Version",
+      "examples": [
+        "1.0.0"
+      ]
+    },
+    "distribution": {
+      "description": "Allow this application to be installed by other workspaces. Defaults to private.",
+      "title": "Public",
+      "default": "private",
+      "examples": [
+        "private"
+      ],
+      "type": "string",
+      "enum": [
+        "private",
+        "public"
+      ]
+    },
+    "display": {
+      "description": "Additional display metadata shown to users during authorization, installation, and settings.",
+      "title": "Display",
+      "type": "object",
+      "properties": {
+        "description": {
+          "description": "Describe your application",
+          "title": "Description",
+          "examples": [
+            "Allows a user to create Linear issues from within the Bug Reporter application."
+          ],
+          "type": "string",
+          "maxLength": 1000
+        },
+        "iconUrl": {
+          "description": "Application icon shown during authorization and in settings. Use an image at least 256x256px.",
+          "title": "Application icon",
+          "examples": [
+            "https://bugreporter.com/icon.png"
+          ],
+          "type": "string",
+          "pattern": "^[Hh][Tt][Tt][Pp][Ss]?:\\/\\/",
+          "format": "uri"
+        }
+      },
+      "additionalProperties": false
+    },
+    "developer": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "description": "The person or company developing this application",
+          "title": "Developer name",
+          "examples": [
+            "Bug Reporter Corp"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false,
+      "description": "Public information about the person or company responsible for the app.",
+      "title": "Developer"
+    },
+    "oauth": {
+      "type": "object",
+      "properties": {
+        "client_name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "allOf": [
+            {
+              "pattern": "^(?!.*[Ll][Ii][Nn][Ee][Aa][Rr])",
+              "description": "OAuth client name must not contain \"Linear\"."
+            },
+            {
+              "pattern": "^(?!.*[Hh][Tt][Tt][Pp][Ss]?:\\/\\/).*$",
+              "description": "OAuth client name must not contain http:// or https://."
+            }
+          ],
+          "description": "User visible name for your application. Must not contain \"Linear\" or URL text.",
+          "title": "Application name",
+          "examples": [
+            "Bug Reporter"
+          ]
+        },
+        "client_uri": {
+          "description": "Homepage or documentation for your application. Required for public applications.",
+          "title": "Developer URL",
+          "examples": [
+            "https://bugreporter.com/linear-app"
+          ],
+          "type": "string",
+          "pattern": "^[Hh][Tt][Tt][Pp][Ss]?:\\/\\/",
+          "format": "uri"
+        },
+        "redirect_uris": {
+          "description": "All OAuth redirect URIs. Each URI must exactly match one used by the app. Required unless grant_types includes client_credentials. Authorization requests fail for an app without redirect URIs.",
+          "title": "Redirect URIs",
+          "uniqueItems": true,
+          "examples": [
+            [
+              "https://bugreporter.com/callback",
+              "https://bugreporter.com/callback2"
+            ]
+          ],
+          "maxItems": 32,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[Hh][Tt][Tt][Pp][Ss]?:\\/\\/",
+            "format": "uri"
+          }
+        },
+        "grant_types": {
+          "description": "OAuth grant capabilities the app may use. authorization_code is required. Support generating OAuth access tokens using the client_credentials grant type. See https://linear.app/developers/oauth-2-0-authentication#client-credentials-tokens. Defaults to authorization_code.",
+          "title": "Grant types",
+          "default": [
+            "authorization_code"
+          ],
+          "uniqueItems": true,
+          "contains": {
+            "const": "authorization_code"
+          },
+          "examples": [
+            [
+              "authorization_code"
+            ],
+            [
+              "authorization_code",
+              "client_credentials"
+            ]
+          ],
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "authorization_code",
+              "client_credentials"
+            ]
+          }
+        }
+      },
+      "required": [
+        "client_name"
+      ],
+      "additionalProperties": false,
+      "description": "OAuth behavior Linear should register for the app.",
+      "title": "OAuth"
+    },
+    "webhook": {
+      "description": "Webhook subscription configuration for the OAuth app.",
+      "title": "Webhook",
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "maxLength": 1000,
+          "pattern": "^[Hh][Tt][Tt][Pp][Ss]:\\/\\/",
+          "format": "uri",
+          "description": "Absolute HTTPS URL that receives webhook events for this OAuth app.",
+          "title": "Webhook URL",
+          "examples": [
+            "https://example.com/webhook"
+          ]
+        },
+        "enabled": {
+          "description": "Webhooks allow you to receive HTTP push notifications on your specified URL. See https://linear.app/developers/webhooks. Defaults to true.",
+          "title": "Webhooks",
+          "default": true,
+          "type": "boolean"
+        },
+        "resourceTypes": {
+          "minItems": 1,
+          "maxItems": 23,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "AgentSessionEvent",
+              "Comment",
+              "CustomerNeed",
+              "Customer",
+              "Cycle",
+              "Document",
+              "Reaction",
+              "FeatureFlagChangeRequest",
+              "AppUserNotification",
+              "InitiativeUpdate",
+              "Initiative",
+              "IssueLabel",
+              "IssueSLA",
+              "Attachment",
+              "Issue",
+              "OAuthAuthorization",
+              "PermissionChange",
+              "ProjectLabel",
+              "ProjectUpdate",
+              "Project",
+              "ReleaseNote",
+              "Release",
+              "User"
+            ],
+            "description": "Webhook resource type to subscribe to."
+          },
+          "description": "Whenever selected data types are created or updated",
+          "title": "Data change events",
+          "uniqueItems": true,
+          "examples": [
+            [
+              "Issue",
+              "Comment"
+            ]
+          ]
+        }
+      },
+      "required": [
+        "url",
+        "resourceTypes"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "developer",
+    "oauth"
+  ],
+  "additionalProperties": false,
+  "description": "Manifest used to define a Linear OAuth app, including display metadata, developer information, OAuth configuration, and optional webhook subscriptions.",
+  "examples": [
+    {
+      "$schema": "https://linear.app/.well-known/oauth-app-manifest.schema.json",
+      "schemaVersion": "1.0.0",
+      "distribution": "private",
+      "display": {
+        "description": "Allows a user to create Linear issues from within the Bug Reporter application.",
+        "iconUrl": "https://bugreporter.com/icon.png"
+      },
+      "developer": {
+        "name": "Bug Reporter Corp"
+      },
+      "oauth": {
+        "client_name": "Bug Reporter",
+        "client_uri": "https://bugreporter.com/linear-app",
+        "redirect_uris": [
+          "https://bugreporter.com/callback",
+          "https://bugreporter.com/callback2"
+        ],
+        "grant_types": [
+          "authorization_code"
+        ]
+      },
+      "webhook": {
+        "enabled": true,
+        "url": "https://example.com/webhook",
+        "resourceTypes": [
+          "Issue",
+          "Comment"
+        ]
+      }
+    }
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "distribution": {
+            "const": "public"
+          }
+        },
+        "required": [
+          "distribution"
+        ]
+      },
+      "then": {
+        "properties": {
+          "oauth": {
+            "required": [
+              "client_uri"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "oauth": {
+            "properties": {
+              "grant_types": {
+                "contains": {
+                  "const": "client_credentials"
+                }
+              }
+            },
+            "required": [
+              "grant_types"
+            ]
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "oauth": {
+            "properties": {
+              "redirect_uris": {
+                "minItems": 1
+              }
+            },
+            "required": [
+              "redirect_uris"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,7 +1,12 @@
 *
 !Cargo.toml
+!frontend
+!frontend/**
+frontend/dist/
 !Cargo.lock
 !build.rs
+!docs
+!docs/webhooks.md
 !migrations
 !migrations/**
 !prompts

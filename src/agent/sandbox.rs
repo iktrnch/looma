@@ -42,7 +42,7 @@ pub struct Exec {
 
 #[derive(Deserialize)]
 struct Page<T> {
-    #[serde(alias = "sandboxes")]
+    #[serde(alias = "sandboxes", alias = "secrets")]
     items: Vec<T>,
     next_page_cursor: Option<String>,
 }
@@ -88,15 +88,34 @@ impl Sandbox {
         Ok(())
     }
 
+    pub async fn resolve_credential(&self, configured: &str) -> Result<String> {
+        let id = if configured == "openai" {
+            let secrets: Vec<Value> = self.pages("/v0/secrets", "").await?;
+            let mut matches = secrets.iter().filter(|m| global_openai(m));
+            let first = matches.next().ok_or_else(|| {
+                Fault::Block(
+                    "No global OpenAI credential. Run sbx secret set openai --oauth".into(),
+                )
+            })?;
+            if matches.next().is_some() {
+                return Err(Fault::Block("Multiple global OpenAI credentials. Set sandbox.credential to the intended secret ID".into()));
+            }
+            first["id"]
+                .as_str()
+                .ok_or_else(|| protocol("missing credential ID"))?
+                .to_owned()
+        } else {
+            configured.to_owned()
+        };
+        self.check_credential(&id).await?;
+        Ok(id)
+    }
+
     pub async fn check_credential(&self, credential: &str) -> Result<()> {
         validate_segment(credential)?;
         let metadata: Value =
-            receive(self.request(Method::GET, &format!("/v0/secrets/{credential}"))).await?;
-        if metadata["id"] != credential
-            || metadata["service_type"] != "openai"
-            || !metadata["sandbox_id"].is_null()
-            || !matches!(metadata["type"].as_str(), Some("token" | "oauth_refresh"))
-        {
+            self.lookup(&format!("/v0/secrets/{credential}")).await?.ok_or_else(|| Fault::Block("OpenAI secret missing. Check sandbox.credential or run sbx secret set openai --oauth".into()))?;
+        if metadata["id"] != credential || !global_openai(&metadata) {
             return Err(Fault::Block(
                 "configured Sandboxes credential is not a host-managed OpenAI credential".into(),
             ));
@@ -187,14 +206,34 @@ impl Sandbox {
     }
 
     pub async fn start(&self, id: &str) -> Result<()> {
-        self.set_running(id, true).await
+        self.set_running(id, true, None).await
     }
 
     pub async fn stop(&self, id: &str) -> Result<()> {
-        self.set_running(id, false).await
+        self.set_running(id, false, None).await
     }
 
-    async fn set_running(&self, id: &str, start: bool) -> Result<()> {
+    pub(crate) async fn worker_state(
+        &self,
+        id: &str,
+        name: &str,
+        start: bool,
+        saved: bool,
+    ) -> Result<()> {
+        validate_segment(id)?;
+        let source = if saved { "saved" } else { "newly resolved" };
+        let verb = if start { "start" } else { "stop" };
+        let context = |msg: String| format!("{verb} {source} sandbox {id}: {msg}");
+        self.set_running(id, start, Some(name))
+            .await
+            .map_err(|e| match e {
+                Fault::Block(msg) => Fault::Block(context(msg)),
+                Fault::Retry(msg, after) => Fault::Retry(context(msg), after),
+                other => other,
+            })
+    }
+
+    async fn set_running(&self, id: &str, start: bool, expected: Option<&str>) -> Result<()> {
         let (verb, desired) = if start {
             ("start", "running")
         } else {
@@ -203,14 +242,30 @@ impl Sandbox {
         let resource = sandbox_path(id, "")?;
         let path = format!("{resource}/{verb}");
         let deadline = Instant::now() + LIFECYCLE_TIMEOUT;
+        let mut misses = 0;
         loop {
             let Some(info) = self.inspect(id).await? else {
-                return if start {
-                    Err(protocol("cannot start a missing sandbox"))
-                } else {
-                    Ok(())
-                };
+                if !start {
+                    return Ok(());
+                }
+                // The daemon may acknowledge creation before inspection can see the resource.
+                if expected.is_some() && misses < 4 {
+                    misses += 1;
+                    poll(deadline, "sandbox inspection").await?;
+                    continue;
+                }
+                return Err(protocol(
+                    "missing on inspection. Check the daemon and restore the original sandbox before requeuing",
+                ));
             };
+            if expected.is_some() && info.display_name.as_deref() != expected {
+                if !start {
+                    return Ok(()); // Never park an unrelated worker when reporting a failed start.
+                }
+                return Err(protocol(
+                    "unexpected worker name. Restore the original sandbox before requeuing",
+                ));
+            }
             match info.status.as_str() {
                 status if status == desired => return Ok(()),
                 "creating" | "starting" | "stopping" => {
@@ -311,6 +366,12 @@ struct Command<'a> {
     cmd: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     working_dir: Option<&'a str>,
+}
+
+fn global_openai(metadata: &Value) -> bool {
+    metadata["service_type"] == "openai"
+        && metadata["sandbox_id"].is_null()
+        && matches!(metadata["type"].as_str(), Some("token" | "oauth_refresh"))
 }
 
 fn validate_segment(id: &str) -> Result<()> {

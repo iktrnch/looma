@@ -107,7 +107,7 @@ struct ParkingWorker {
     stop_requests: usize,
 }
 
-fn parking_fixture() -> (Router, Arc<Mutex<ParkingWorker>>) {
+fn parking_fixture(name: String) -> (Router, Arc<Mutex<ParkingWorker>>) {
     let worker = Arc::new(Mutex::new(ParkingWorker {
         running: true,
         stop_requests: 0,
@@ -123,7 +123,7 @@ fn parking_fixture() -> (Router, Arc<Mutex<ParkingWorker>>) {
                 } else {
                     "stopped"
                 };
-                json!({"id": "saved", "status": status}).to_string()
+                json!({"id": "saved", "display_name": name, "status": status}).to_string()
             }),
         )
         .route(
@@ -144,11 +144,16 @@ fn parking_fixture() -> (Router, Arc<Mutex<ParkingWorker>>) {
 
 #[tokio::test]
 async fn a_parking_outage_does_not_discard_a_blocked_outcome() {
-    let (router, worker) = parking_fixture();
     let mut f = Fixture::new().await;
     let engine = f.start().await;
     let mut candidate = f.start_cycle(&engine, Phase::Publishing).await;
     let attempts = f.scenario().attempt_ids.clone();
+    let (router, worker) = parking_fixture(
+        engine
+            .git
+            .worker_name(&candidate.work, &engine.deployment)
+            .unwrap(),
+    );
     candidate.work.sandbox = Some("saved".into());
     f.store.save(&candidate).await.unwrap();
     drop(engine);
@@ -235,10 +240,15 @@ async fn a_parking_outage_does_not_discard_a_blocked_outcome() {
 
 #[tokio::test]
 async fn a_stopped_checkpoint_retries_parking_after_restart() {
-    let (router, worker) = parking_fixture();
     let f = Fixture::new().await;
     let engine = f.start().await;
     let mut candidate = f.start_cycle(&engine, Phase::Publishing).await;
+    let (router, worker) = parking_fixture(
+        engine
+            .git
+            .worker_name(&candidate.work, &engine.deployment)
+            .unwrap(),
+    );
     candidate.work.sandbox = Some("saved".into());
     f.store.save(&candidate).await.unwrap();
     drop(engine);

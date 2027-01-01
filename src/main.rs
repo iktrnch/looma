@@ -1,13 +1,17 @@
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use looma::{engine::guard, scheduling::Store};
+use looma::{
+    engine::guard,
+    scheduling::Store,
+    setup::{Installation, Mode},
+};
 use std::{io::IsTerminal, path::PathBuf};
 
 #[derive(Parser)]
 #[command(version, about = "Looma autonomous software developer")]
 struct Cli {
-    #[arg(short, long, global = true, default_value = "settings.toml")]
-    config: PathBuf,
+    #[arg(short, long, global = true)]
+    config: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -26,7 +30,27 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(filter)
         .init();
     let args = Cli::parse();
-    let cfg = looma::config::Config::load(&args.config)?;
+    let legacy = PathBuf::from("settings.toml");
+    let root = std::env::var_os("LOOMA_SETUP_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(".looma"));
+    let config = if let Some(path) = args.config {
+        path
+    } else if matches!(args.command, Command::Doctor) && !root.join("complete").try_exists()? {
+        legacy
+    } else {
+        match Installation::open(root)?
+            .mode(&legacy, &looma::config::Service::default().database)?
+        {
+            Mode::Operations(path) => path,
+            Mode::Setup(setup) => {
+                return setup
+                    .serve(std::env::var_os("LOOMA_CONTAINER").is_some())
+                    .await;
+            }
+        }
+    };
+    let cfg = looma::config::Config::load(&config)?;
     let listen = cfg.service.listen;
     anyhow::ensure!(
         !cfg.linear.webhook_secret.trim().is_empty(),
@@ -77,7 +101,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn doctor(
-    cfg: looma::config::Config,
+    mut cfg: looma::config::Config,
     store: Store,
 ) -> anyhow::Result<(
     looma::engine::Engine,
@@ -95,8 +119,8 @@ async fn doctor(
         .check()
         .await
         .context("checking the local Docker Sandboxes API")?;
-    sandbox
-        .check_credential(&cfg.sandbox.credential)
+    cfg.sandbox.credential = sandbox
+        .resolve_credential(&cfg.sandbox.credential)
         .await
         .context("checking Docker-managed Codex authentication")?;
     let linear = Arc::new(
@@ -110,6 +134,16 @@ async fn doctor(
         .await?,
     );
     for r in &cfg.repositories {
+        cfg.linear.validate_team(
+            &r.linear_team_id,
+            &linear.workflow_states(&r.linear_team_id).await?,
+        )?;
+        if r.required_checks.is_empty() {
+            eprintln!(
+                "{}: no required CI checks configured. Independent review and human merge still required.",
+                r.github_repo
+            );
+        }
         if !r.linear_project_id.is_empty() {
             let project = linear
                 .project(&r.linear_project_id)

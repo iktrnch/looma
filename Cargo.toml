@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "frontend"]
+resolver = "3"
+
 [package]
 name = "looma"
 version = "0.2.0"
@@ -10,7 +14,8 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+tower-http = { version = "0.6", features = ["fs"] }
 base64 = "0.22"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
@@ -23,6 +28,7 @@ hex = "0.4"
 hmac = "0.13"
 sha2 = "0.11"
 sqlx = {version="0.9", default-features=false, features=["runtime-tokio","sqlite","migrate","macros"]}
+subtle = "2.6"
 tempfile = "3"
 thiserror = "2"
 time = { version = "0.3", features = ["parsing"] }

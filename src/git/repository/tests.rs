@@ -248,6 +248,8 @@ async fn authenticated_controller_provisions_guest_without_github_credentials() 
     );
     git.forge.git_authorization(&repo).await.unwrap();
 
+    let mut work = git.work(&repo, "issue", "TEST-1");
+    let expected = git.worker_name(&work, "deployment").unwrap();
     let daemon = tokio::spawn(async move {
         axum::serve(listener, Router::new()
             .route("/v0/sandboxes", get(|| async { json!({"sandboxes":[]}).to_string() })
@@ -262,10 +264,9 @@ async fn authenticated_controller_provisions_guest_without_github_credentials() 
                     }));
                     json!({"id":"saved","display_name":name,"status":"running"}).to_string()
                 }))
-            .route("/v0/sandboxes/saved", get(|| async { json!({"id":"saved","status":"running"}).to_string() }))
+            .route("/v0/sandboxes/saved", get(move || async move { json!({"id":"saved","display_name":expected,"status":"running"}).to_string() }))
         ).await.unwrap();
     });
-    let mut work = git.work(&repo, "issue", "TEST-1");
     git.provision(&repo, &mut work, "deployment").await.unwrap();
     assert_eq!(work.sandbox.as_deref(), Some("saved"));
     assert!(

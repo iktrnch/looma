@@ -564,6 +564,8 @@ async fn scope_mismatches_cannot_claim_and_archival_stops_an_existing_issue() {
         assert!(f.store.jobs().await.unwrap().is_empty());
     }
     assert!(f.scenario().attempt_ids.is_empty());
+    assert_eq!(f.scenario().comments.len(), 1);
+    assert!(f.scenario().comments[0].body.contains("Which repository"));
     f.scenario().issue = original;
     let saved = f.start_cycle(&engine, Phase::Publishing).await;
     let IssueNotification::IssueChanged { mut issue, .. } = f.issue_event() else {

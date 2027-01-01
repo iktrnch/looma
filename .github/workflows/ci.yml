@@ -42,11 +42,11 @@ jobs:
           key: ${{ matrix.check }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - if: matrix.check == 'lint'
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - if: matrix.check == 'tests'
-        run: cargo test --locked --all-features
+        run: cargo test --locked --workspace --all-features
       - if: matrix.check == 'release'
-        run: cargo build --locked --release
+        run: cargo build --locked --release -p looma
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: matrix.check == 'release' && github.ref_type == 'tag'
         with:
@@ -55,11 +55,28 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  onboarding:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check installer and deployment fixtures
+        run: |
+          for script in install.sh tests/install.sh tests/onboarding-container.sh; do bash -n "$script"; done
+          bash tests/install.sh
+          docker compose -f compose.yml config --quiet
+      - name: Build and test the actual onboarding image
+        run: |
+          docker build --cache-from ghcr.io/iktrnch/looma:latest -t looma:onboarding-ci .
+          bash tests/onboarding-container.sh looma:onboarding-ci
+
   # Keep the required check used by looma.example.toml.
   test:
-    needs: checks
+    needs: [checks, onboarding]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
-      - run: test "${{ needs.checks.result }}" = success
+      - run: test "${{ needs.checks.result }}" = success && test "${{ needs.onboarding.result }}" = success

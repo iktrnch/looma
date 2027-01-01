@@ -337,6 +337,7 @@ async fn real_local_microvm_lifecycle() {
     let info: Value = response.json().await.unwrap();
     let id = info["id"].as_str().unwrap().to_owned();
     assert_eq!(client.named(&name).await.unwrap().unwrap().id, id);
+    eprintln!("Disposable lifecycle worker {id}: create and name lookup agree");
     let test_client = client.clone();
     let test_id = id.clone();
     let result = tokio::spawn(async move {
@@ -381,6 +382,21 @@ async fn real_local_microvm_lifecycle() {
             client.inspect(&id).await.unwrap().unwrap().status,
             "stopped"
         );
+        if std::env::var_os("LOOMA_SANDBOX_TEST_RESTART").is_some() {
+            assert!(
+                tokio::process::Command::new("sbx")
+                    .args(["daemon", "restart"])
+                    .status()
+                    .await
+                    .unwrap()
+                    .success()
+            );
+            assert_eq!(
+                client.inspect(&id).await.unwrap().unwrap().status,
+                "stopped"
+            );
+            eprintln!("Disposable lifecycle worker {id}: retained after daemon restart");
+        }
         client.start(&id).await.unwrap();
         assert_eq!(client.download(&id, path, 1024).await.unwrap(), data);
         let resumed_engine = client
@@ -399,6 +415,8 @@ async fn real_local_microvm_lifecycle() {
     cleanup.unwrap();
     assert!(client.inspect(&id).await.unwrap().is_none());
     client.delete(&id).await.unwrap();
+    assert!(client.start(&id).await.is_err());
+    eprintln!("Disposable lifecycle worker {id}: deleted; stale start rejected");
 }
 
 #[tokio::test]

@@ -108,13 +108,15 @@ impl Engine {
                 if removed || *state_changed {
                     self.wake_dependents(&issue.id).await?;
                 }
-                let repo = self.cfg.repositories.iter().find(|r| {
-                    !removed
-                        && issue.delegate_id.as_deref() == Some(self.tracker.actor_id())
-                        && issue.team_id == r.linear_team_id
-                        && (r.linear_project_id.is_empty()
-                            || issue.project_id.as_ref() == Some(&r.linear_project_id))
-                });
+                let delegated =
+                    !removed && issue.delegate_id.as_deref() == Some(self.tracker.actor_id());
+                let repo = self
+                    .cfg
+                    .destination(
+                        &issue.team_id,
+                        issue.project_id.as_deref().unwrap_or_default(),
+                    )
+                    .filter(|_| delegated);
                 let active =
                     repo.filter(|r| self.states[&r.linear_team_id].actionable(&issue.state_id));
                 let requeue = *state_changed
@@ -153,6 +155,13 @@ impl Engine {
                         false
                     }
                 };
+                if delegated
+                    && repo.is_none()
+                    && self.states.contains_key(&issue.team_id)
+                    && let Some(current) = self.tracker.issue(&issue.id).await?
+                {
+                    self.clarify_destination(&current).await?;
+                }
                 if queued {
                     self.report_thought(&issue.id, "Issue accepted and queued.", false)
                         .await;

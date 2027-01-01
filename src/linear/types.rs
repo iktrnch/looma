@@ -57,7 +57,13 @@ pub struct IssueStatus {
     pub state: EntityId,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NamedResource {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct WorkflowState {
     pub id: String,
     pub name: String,

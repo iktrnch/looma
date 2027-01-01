@@ -1,0 +1,27 @@
+{
+  "schemaVersion": "1.0.0",
+  "distribution": "private",
+  "developer": {
+    "name": "Looma"
+  },
+  "oauth": {
+    "client_name": "Looma",
+    "client_uri": "https://github.com/iktrnch/looma",
+    "grant_types": [
+      "authorization_code",
+      "client_credentials"
+    ],
+    "redirect_uris": [
+      "http://127.0.0.1:5662/linear/callback"
+    ]
+  },
+  "webhook": {
+    "enabled": true,
+    "url": "https://hooks.example.com/webhooks/linear",
+    "resourceTypes": [
+      "Issue",
+      "Comment",
+      "AgentSessionEvent"
+    ]
+  }
+}

@@ -1,4 +1,5 @@
 //! GitHub App authentication, pull requests, required checks and reviews.
+pub(crate) mod onboarding;
 use super::{Message, Thread, repository::job_branch_parts};
 use crate::{
     config::{GithubConfig, Repo},
@@ -342,6 +343,9 @@ impl Github {
             return Err(Fault::Block("PR contains no new commits".into()));
         }
 
+        if r.required_checks.is_empty() {
+            return Ok(Checks::Passed);
+        }
         let mut runs = vec![];
         for page in 1..=100 {
             let response: CheckPage = self

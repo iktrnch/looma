@@ -89,6 +89,25 @@ impl LinearClient {
         Ok(project)
     }
 
+    pub async fn teams(&self) -> Result<Vec<NamedResource>> {
+        const QUERY:&str = "query SetupTeams($after:String) {
+          result: teams(first:100,after:$after) { nodes { id name } pageInfo { hasNextPage endCursor } }
+        }";
+        pages(None, |after| {
+            self.execute(QUERY, serde_json::json!({"after":after}))
+        })
+        .await
+    }
+
+    pub async fn projects(&self, team_id: &str) -> Result<Vec<NamedResource>> {
+        const QUERY:&str = "query SetupProjects($id:String!, $after:String) {
+          result: team(id:$id) {
+            page: projects(first:100,after:$after) { nodes { id name } pageInfo { hasNextPage endCursor } }
+          }
+        }";
+        pages(None, |after| self.page(QUERY, team_id, after)).await
+    }
+
     pub async fn workflow_states(&self, team_id: &str) -> Result<Vec<WorkflowState>> {
         const QUERY: &str = "query States($id:String!, $after:String) {
           result: team(id:$id) {

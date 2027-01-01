@@ -69,8 +69,11 @@ async fn http(
         ("GET", ["v0", "features"]) => value(json!({"actions":{
             "sandbox.create":{"served":true},"file.get_content":{"served":true},"file.replace_content":{"served":true}
         }})),
-        ("GET", ["v0", "secrets", "openai"]) => {
-            value(json!({"id":"openai","type":"token","service_type":"openai"}))
+        ("GET", ["v0", "secrets"]) => value(
+            json!({"secrets":[{"id":"sec_test","display_name":"openai","type":"token","service_type":"openai"}]}),
+        ),
+        ("GET", ["v0", "secrets", "sec_test"]) => {
+            value(json!({"id":"sec_test","type":"token","service_type":"openai"}))
         }
         ("GET", ["v0", "sandboxes"]) => {
             let url = reqwest::Url::parse(&format!("http://localhost{uri}")).unwrap();
@@ -91,7 +94,7 @@ async fn http(
             assert_eq!(request["kits"], json!([{"ref":KIT}]));
             assert_eq!(
                 request["bindings"]["credentials"],
-                json!([{"service":"openai","secret_id":"openai"}])
+                json!([{"service":"openai","secret_id":"sec_test"}])
             );
             let name = request["display_name"].as_str().unwrap();
             assert!(name.starts_with("looma-") && name[6..].bytes().all(|b| b.is_ascii_hexdigit()));
