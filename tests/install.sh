@@ -51,6 +51,13 @@ SBX
     }
     curl() { [[ ${!#} == http://127.0.0.1:5662/api/setup ]] && echo 401; }
     main > instructions
+    [[ $(stat -c %a .env) == 600 ]]
+    grep -q "LOOMA_IMAGE='ghcr.io/iktrnch/looma:latest'" .env
+    grep -q "LOOMA_SANDBOX_SOCKET_DIR='$tmp'" .env
+    cp .env before
+    main
+    cmp .env before
+    rm .env
     rm deployed
     docker() {
         case "$*" in
@@ -92,3 +99,17 @@ curl() { echo corrupt > "${@: -2:1}"; }
 sudo() { : > "$tmp/mutated"; return 1; }
 if output=$(PATH="$tmp/bin" dependencies 2>&1); then exit 1; fi
 [[ $output == *'checksum mismatch'* && ! -e mutated ]]
+
+(
+    mkdir persistence
+    cd persistence
+    export LOOMA_IMAGE=ghcr.io/iktrnch/looma:latest LOOMA_UID=1234
+    export LOOMA_SANDBOX_SOCKET_DIR="/tmp/nondefault socket" LOOMA_SBX_BINARY="/opt/nondefault sbx"
+    (sync() { return 1; }; if (persist_deployment); then exit 1; fi; [[ ! -e .env ]])
+    persist_deployment
+    grep -qx "LOOMA_UID='1234'" .env
+    grep -qx "LOOMA_SBX_BINARY='/opt/nondefault sbx'" .env
+    cp .env original
+    if (persist_deployment); then exit 1; fi
+    cmp .env original
+)

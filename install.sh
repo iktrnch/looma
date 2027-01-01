@@ -111,6 +111,27 @@ SETTINGS
     echo "Review the network policy and approve the OpenAI domains requested by the Codex kit."
 }
 
+persist_deployment() {
+    [[ ! -e .env && ! -L .env ]] || fail "Existing .env preserved. Use upgrade instructions."
+    local temporary
+    temporary=$(mktemp .looma-env.XXXXXXXX)
+    chmod 600 "$temporary"
+    {
+        echo '# Looma managed deployment v1'
+        local key value
+        for key in LOOMA_IMAGE LOOMA_UID LOOMA_SANDBOX_SOCKET_DIR LOOMA_SBX_BINARY; do
+            value=${!key}
+            [[ $value != *"'"* && $value != *$'\n'* && $value != *$'\r'* ]] ||
+                fail "Unsupported character in $key. Use a path without quotes or newlines."
+            printf "%s='%s'\n" "$key" "$value"
+        done
+    } > "$temporary"
+    sync -f "$temporary" || { rm -f "$temporary"; return 1; }
+    mv -n "$temporary" .env || return 1
+    [[ ! -e $temporary ]] || fail "Another installation created .env. Existing file preserved."
+    sync -f .
+}
+
 deploy() {
     local socket attempt
     socket=$(sbx daemon status --json | jq -er '.socket')
@@ -121,6 +142,7 @@ deploy() {
     export LOOMA_IMAGE=ghcr.io/iktrnch/looma:latest LOOMA_UID="$UID" LOOMA_SANDBOX_SOCKET_DIR="${socket%/*}"
     LOOMA_SBX_BINARY=$(realpath "$(command -v sbx)")
     export LOOMA_SBX_BINARY
+    if [[ ! -f .env ]]; then persist_deployment; fi
     docker compose -f compose.setup.yml up -d --no-recreate
     for attempt in {1..30}; do
         if docker compose -f compose.setup.yml exec -T looma test -s /var/lib/looma/setup/setup-token &&
@@ -139,7 +161,14 @@ main() {
     . /etc/os-release
     platform "${ID:-}" "${VERSION_ID:-}" "$(uname -m)"
 
-    [[ ! -e settings.toml && ! -e github-app.pem && ! -e .env ]] ||
+    if [[ -e .env || -L .env ]]; then
+        [[ -f .env && ! -L .env && $(head -n 1 .env) == '# Looma managed deployment v1' ]] ||
+            fail "Unmanaged .env detected. Existing installation preserved."
+        [[ -f compose.setup.yml ]] || fail "Restore compose.setup.yml from the matching release."
+        echo "Managed installation preserved. Use docker compose -f compose.setup.yml with its saved .env."
+        return
+    fi
+    [[ ! -e settings.toml && ! -e github-app.pem ]] ||
         fail "Existing installation files detected. Use the upgrade instructions and keep your state volume."
     local existing
     if [[ -f compose.setup.yml ]] && docker compose version >/dev/null 2>&1 && docker info >/dev/null 2>&1; then

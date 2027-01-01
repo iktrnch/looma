@@ -15,7 +15,7 @@ Review the prompts before installing packages, granting Docker and KVM access or
 
 For a headless host, once SBX is installed, pipe a Docker access token from a secret manager to `sbx login --username USER --password-stdin`. Skip the interactive Docker login if already signed in. For OpenAI choose the interactive API key prompt or run `sbx secret set openai`. Browser sign-in uses `sbx secret set openai --oauth`. Configure exactly one global OpenAI credential for automatic selection. Keep secrets out of shell arguments, logs and issue comments.
 
-The installer downloads the published Compose asset and explicitly pulls `ghcr.io/iktrnch/looma:latest`. A failed pull stops deployment, even if an older image is cached. Repeat execution preserves existing containers. On a remote host, run this on your own computer and leave it connected.
+The installer atomically saves its deployment variables in a private `.env`. Keep this file beside `compose.setup.yml` for all subsequent Compose commands. The installer downloads the published Compose asset and explicitly pulls `ghcr.io/iktrnch/looma:latest`. A failed pull stops deployment, even if an older image is cached. Repeat execution preserves existing containers. On a remote host, run this on your own computer and leave it connected.
 
 ```sh
 ssh -N -L 5662:127.0.0.1:5662 USER@HOST
@@ -41,16 +41,12 @@ docker compose -f compose.setup.yml exec looma cat /var/lib/looma/setup/setup-to
 - **Interrupted setup**. Reopen the local URL and enter the token again. Saved apps and mappings persist. If GitHub already created the app, refresh installations first. For an expired callback with no saved key, generate a new private key and webhook secret in that app and connect it as an existing app. After changing the public origin, update both apps and reconnect them.
 - **A check fails**. Confirm that the same host user can access KVM, the daemon socket and the pinned SBX binary. Check installation approvals, default branch access and Linear team grants. Retry to clean up an interrupted probe. Inspect any reported worker before manual intervention.
 - **Restart fails**. Run `docker compose -f compose.setup.yml ps -a` and `docker compose -f compose.setup.yml logs --tail 50 looma`. Correct the cause and use `docker compose -f compose.setup.yml start looma` if stopped. Setup stays disabled after confirmation. Restore a missing marker, settings or key from a consistent backup. Never remove the state volume to retry.
-- **Managed upgrade**. Stop the existing controller and back up the complete `looma-state` volume securely, including the database, Git repositories and private setup directory. Record the original image, UID, socket directory, executable path and any custom bindings. From the updated checkout, use the same project name and host account. Rebuild with a new tag or set `LOOMA_IMAGE` to the desired release. Restore any custom bindings before recreating the service.
+- **Managed upgrade**. Stop the existing controller and securely back up its complete state volume and installation directory. Keep the saved `.env`, Compose project name and deployment file. Pull the latest image explicitly before recreating. If the pull fails, stop and resolve registry access.
 
 ```sh
 docker compose -f compose.setup.yml stop looma
 # Take the backup before starting the new revision.
-export LOOMA_IMAGE=looma:local-upgrade
-docker build -t "$LOOMA_IMAGE" .
-export LOOMA_UID="$(id -u)"
-export LOOMA_SBX_BINARY="$(realpath "$(command -v sbx)")"
-export LOOMA_SANDBOX_SOCKET_DIR="$(dirname "$(sbx daemon status --json | jq -er .socket)")"
+docker pull ghcr.io/iktrnch/looma:latest
 docker compose -f compose.setup.yml up -d --force-recreate
 docker compose -f compose.setup.yml logs --tail 50 looma
 ```
