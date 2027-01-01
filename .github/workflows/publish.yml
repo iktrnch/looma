@@ -64,6 +64,8 @@ jobs:
             --tag looma:release --load .
           version=$(docker run --rm --network none looma:release --version)
           test "$version" = "looma ${GITHUB_REF_NAME#v}"
+      - name: Verify release onboarding
+        run: bash tests/onboarding-container.sh looma:release
       - name: Push the tested image to GHCR
         run: |
           for tag in "$GITHUB_REF_NAME" "${GITHUB_REF_NAME#v}" "sha-${GITHUB_SHA:0:7}" latest; do

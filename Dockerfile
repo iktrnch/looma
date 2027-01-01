@@ -8,7 +8,7 @@ COPY prompts/ prompts/
 COPY src/ src/
 RUN cargo build --locked --release -p looma
 
-FROM rust:1.94-bookworm AS wizard
+FROM rust:1.97-bookworm AS wizard
 RUN rustup target add wasm32-unknown-unknown \
     && cargo install --locked trunk --version 0.22.2
 WORKDIR /build
