@@ -14,7 +14,8 @@ struct Report {
 #[derive(Serialize)]
 struct Check {
     name: String,
-    passed: bool,
+    passed: Option<bool>,
+    required: bool,
     remedy: String,
 }
 
@@ -22,12 +23,25 @@ impl Report {
     fn record(&mut self, name: impl Into<String>, passed: bool, remedy: impl Into<String>) {
         self.checks.push(Check {
             name: name.into(),
-            passed,
+            passed: Some(passed),
+            required: true,
             remedy: if passed { String::new() } else { remedy.into() },
         });
     }
+    fn pending(&mut self, name: &str, remedy: &str) {
+        self.checks.push(Check {
+            name: name.into(),
+            passed: None,
+            required: false,
+            remedy: remedy.into(),
+        });
+    }
     fn ready(&self) -> bool {
-        !self.checks.is_empty() && self.checks.iter().all(|c| c.passed)
+        !self.checks.is_empty()
+            && self
+                .checks
+                .iter()
+                .all(|c| !c.required || c.passed == Some(true))
     }
 }
 
@@ -107,6 +121,19 @@ async fn providers(report: &mut Report, cfg: &Config, draft: &mappings::Draft, s
         granted.is_ok(),
         "Check the app key, required events and read/write grants. Refresh installations.",
     );
+    let webhook = onboarding::webhook(
+        cfg.github.app_id,
+        draft.key.as_bytes(),
+        "https://api.github.com",
+        &format!("{}/webhooks/github", draft.base),
+    )
+    .await;
+    report.record(
+        "GitHub webhook URL and TLS",
+        webhook.is_ok(),
+        "Check the GitHub App webhook URL, JSON encoding and TLS verification.",
+    );
+    report.pending("GitHub webhook enabled state","Confirm Active in app settings. The configuration API does not report it. Subscriptions are checked with app permissions.");
     let git = Git::for_sandbox(cfg, sandbox.clone());
     for r in &cfg.repositories {
         let valid = match &linear {
@@ -129,6 +156,11 @@ async fn providers(report: &mut Report, cfg: &Config, draft: &mappings::Draft, s
     }
 }
 
+#[derive(Deserialize)]
+pub(super) struct Options {
+    live_model: bool,
+}
+
 const PROBE: &str = "probe.json";
 
 async fn cleanup(sandbox: &Sandbox, name: &str, id: &str) -> Result<()> {
@@ -143,7 +175,13 @@ async fn cleanup(sandbox: &Sandbox, name: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
-async fn probe(setup: &Installation, sandbox: &Sandbox, credential: &str) -> Result<()> {
+async fn probe(
+    setup: &Installation,
+    sandbox: &Sandbox,
+    credential: &str,
+    live: bool,
+    report: &mut Report,
+) -> Result<()> {
     // Keep the random name across disconnects so retry can dispose of an interrupted probe.
     if let Some((name, id)) = setup.read::<(String, Option<String>)>(PROBE)? {
         ensure!(
@@ -171,10 +209,44 @@ async fn probe(setup: &Installation, sandbox: &Sandbox, credential: &str) -> Res
     let run = async {
         setup.save(PROBE, &(&name, Some(&id)))?;
         sandbox.worker_state(&id, &name, true, false).await?;
+        report.record("Sandbox provisioning", true, "");
         let result = sandbox
             .exec(&id, &["codex".into(), "--version".into()], None)
             .await?;
+        report.record(
+            "Codex executable",
+            result.exit_code == 0,
+            "Verify the Codex kit installation.",
+        );
         ensure!(result.exit_code == 0, "Codex unavailable");
+        if live {
+            let command = [
+                "timeout",
+                "-k",
+                "5",
+                "60",
+                "codex",
+                "exec",
+                "--skip-git-repo-check",
+                "--sandbox",
+                "read-only",
+                "--ephemeral",
+                "Reply with OK only.",
+            ]
+            .map(String::from);
+            let passed = tokio::time::timeout(
+                std::time::Duration::from_secs(90),
+                sandbox.exec(&id, &command, None),
+            )
+            .await
+            .is_ok_and(|r| r.is_ok_and(|r| r.exit_code == 0));
+            report.record(
+                "Model authentication and request",
+                passed,
+                "Check the OpenAI credential, quota and network policy, then authorize a retry.",
+            );
+            ensure!(passed, "model smoke failed");
+        }
         Ok(())
     }
     .await;
@@ -183,7 +255,11 @@ async fn probe(setup: &Installation, sandbox: &Sandbox, credential: &str) -> Res
     run
 }
 
-pub(super) async fn run(State(setup): State<Installation>) -> ApiResult {
+pub(super) async fn run(
+    State(setup): State<Installation>,
+    Json(options): Json<Option<Options>>,
+) -> ApiResult {
+    let live = options.is_some_and(|o| o.live_model);
     *setup.validated.lock().await = None;
     let mut report = Report::default();
     let draft = staged(&setup).ok();
@@ -228,7 +304,9 @@ pub(super) async fn run(State(setup): State<Installation>) -> ApiResult {
         }
     }
     let disposable = match credential {
-        Ok(id) if daemon => probe(&setup, &sandbox, &id).await.is_ok(),
+        Ok(id) if daemon => probe(&setup, &sandbox, &id, live, &mut report)
+            .await
+            .is_ok(),
         _ => false,
     };
     let name = setup
@@ -241,6 +319,42 @@ pub(super) async fn run(State(setup): State<Installation>) -> ApiResult {
         "Disposable Codex sandbox and cleanup",
         disposable,
         format!("Check KVM, kit access, daemon and credential. Retry to clean up.{name}"),
+    );
+    if !report
+        .checks
+        .iter()
+        .any(|c| c.name == "Sandbox provisioning")
+    {
+        report.record(
+            "Sandbox provisioning",
+            false,
+            "Check kit access, KVM and the daemon.",
+        );
+    }
+    if !report.checks.iter().any(|c| c.name == "Codex executable") {
+        report.pending(
+            "Codex executable",
+            "Not tested because sandbox provisioning failed.",
+        );
+    }
+    if !report
+        .checks
+        .iter()
+        .any(|c| c.name == "Model authentication and request")
+    {
+        report.pending(
+            "Model authentication and request",
+            if live {
+                "Not tested because prerequisites failed."
+            } else {
+                "Not tested. Authorize the optional smoke test to consume model allowance."
+            },
+        );
+    }
+    report.pending("Linear webhook configuration","Not verified through the app credential. Check the displayed URL, enabled state and Issue, Comment and AgentSessionEvent subscriptions in Linear settings.");
+    report.pending(
+        "Signed webhook delivery",
+        "Pending operations mode. Trigger signed deliveries from both providers after restart.",
     );
     let ready = report.ready();
     if ready {
@@ -267,6 +381,9 @@ mod tests {
         assert!(!report.ready());
         report.record("first", true, "");
         assert!(report.ready());
+        report.pending("model", "Not tested");
+        assert!(report.ready());
+        assert!(report.checks.last().unwrap().passed.is_none());
         report.record("second", false, "retry");
         assert!(!report.ready());
     }
@@ -290,7 +407,7 @@ mod tests {
 
     #[tokio::test]
     async fn disposable_probe_deletes_only_its_worker_even_on_command_failure() {
-        for exit in [1, 0] {
+        for (exit, live) in [(1, false), (0, false), (1, true), (0, true)] {
             let tmp = tempfile::tempdir().unwrap();
             let setup = Installation::open(tmp.path().join("private")).unwrap();
             let path = tmp.path().join("socket");
@@ -332,14 +449,21 @@ mod tests {
                 .route(
                     "/v0/sandboxes/id/exec",
                     post(move |Json(input): Json<Value>| async move {
-                        assert_eq!(input["cmd"], json!(["codex", "--version"]));
-                        Json(json!({"stdout":"","stderr":"","incomplete":false,"exit_code":exit}))
+                        let model=input["cmd"][0]=="timeout";
+                        if model {assert!(input["cmd"].as_array().unwrap().iter().any(|s|s=="--ephemeral"));}
+                        else {assert_eq!(input["cmd"],json!(["codex","--version"]));}
+                        Json(json!({"stdout":"","stderr":"","incomplete":false,"exit_code":if model{exit}else if live{0}else{exit}}))
                     }),
                 )
                 .with_state(worker.clone());
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let sandbox = Sandbox::new(&path).unwrap();
-            assert_eq!(probe(&setup, &sandbox, "fixture").await.is_ok(), exit == 0);
+            assert_eq!(
+                probe(&setup, &sandbox, "fixture", live, &mut Report::default())
+                    .await
+                    .is_ok(),
+                exit == 0
+            );
             assert!(worker.lock().unwrap().is_none());
             assert!(!setup.directory.join(PROBE).exists());
             *worker.lock().unwrap() = Some("unrelated".into());

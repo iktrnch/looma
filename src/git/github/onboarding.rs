@@ -94,6 +94,22 @@ pub(crate) async fn discover(id: u64, key: &[u8], uri: &str) -> Result<(String, 
     Ok((slug.to_owned(), repos))
 }
 
+pub(crate) async fn webhook(id: u64, key: &[u8], uri: &str, expected: &str) -> Result<()> {
+    let gh = Github::app(id, key, &[], uri)?;
+    let config: Value = gh
+        .response(gh.app.get("/app/hook/config", None::<&()>))
+        .await?;
+    if config["url"] != expected
+        || config["content_type"] != "json"
+        || config["insecure_ssl"] != "0"
+    {
+        return Err(Fault::Block(
+            "Correct the GitHub webhook URL, JSON encoding and TLS verification.".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn checks(id: u64, key: &[u8], repo: &Repository) -> Result<Vec<String>> {
     let gh = Github::app(id, key, &[], "https://api.github.com")?;
     let client = gh

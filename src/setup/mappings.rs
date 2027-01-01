@@ -41,6 +41,7 @@ struct Settings {
 }
 
 pub(super) struct Draft {
+    pub base: String,
     pub settings: String,
     pub key: String,
     pub actor: String,
@@ -116,6 +117,7 @@ pub(super) fn resolve(setup: &Installation, rows: &[Mapping]) -> Result<Draft, A
         ))
     })?;
     Ok(Draft {
+        base: gh.base,
         settings,
         key: gh.credentials.pem,
         actor: app.actor,

@@ -221,12 +221,14 @@ fn linear(w: Wizard) -> impl IntoView {
 
 fn validate(w: Wizard) -> impl IntoView {
     let report = RwSignal::new(Value::Null);
+    let live = RwSignal::new(false);
     view! {
         <h1>"Validate installation"</h1>
-        <p>"Looma will check access and create and remove a disposable Codex sandbox. This may take several minutes. No model turn will run."</p>
+        <p>"Looma will check access and create and remove a disposable Codex sandbox. This may take several minutes. Model usage requires the optional consent below."</p>
+        <label><input type="checkbox" on:change=move |ev|live.set(event_target_checked(&ev))/ >"I authorize one live model smoke test using my allowance."</label>
         <button disabled=move ||w.busy.get() on:click=move |_|{
             report.set(Value::Null);
-            w.submit("/api/setup/validate",Some(Value::Null),move |data|report.set(data));
+            w.submit("/api/setup/validate",Some(serde_json::json!({"live_model":live.get_untracked()})),move |data|report.set(data));
         }>{move ||if w.busy.get(){"Checking…"}else if report.get().is_null(){"Run checks"}else{"Retry checks"}}</button>
         <div aria-live="polite">
         {move ||report.get()["checks"].as_array().map(|checks| view!{
