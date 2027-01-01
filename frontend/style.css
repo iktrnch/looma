@@ -42,3 +42,6 @@ nav { display:flex; justify-content:space-between; margin-top:24px }
  h1 { font-size:24px }
  input,select,textarea { font-size:16px }
 }
+.mapping { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px 0; border-bottom:1px solid #e8eaec }
+form + button,button + form,button + details { margin-top:18px }
+button + button { margin:6px 0 0 6px }

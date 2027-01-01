@@ -58,7 +58,7 @@ pub struct Config {
     pub workflow: Limits,
     pub repositories: Vec<Repo>,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GithubConfig {
     pub app_id: u64,

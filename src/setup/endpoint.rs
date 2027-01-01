@@ -131,7 +131,7 @@ pub(super) async fn status(State(setup): State<Installation>) -> ApiResult {
         .map_err(|_| storage_error())?
         .filter(|app| endpoint["base"] == app.base);
     Ok(Json(
-        json!({"github":github.map(|app|app.summary()),"mode":"setup","endpoint":endpoint,"teams":linear.map(|app|app.teams)}),
+        json!({"mappings":setup.read::<Vec<mappings::Mapping>>("mappings.json").map_err(|_|storage_error())?.unwrap_or_default(),"github":github.map(|app|app.summary()),"mode":"setup","endpoint":endpoint,"teams":linear.map(|app|app.teams)}),
     ))
 }
 

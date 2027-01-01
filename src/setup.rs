@@ -2,6 +2,7 @@
 mod endpoint;
 mod github;
 mod linear;
+mod mappings;
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Json, Router,
@@ -77,7 +78,7 @@ impl Installation {
             directory.display()
         );
         Ok(Self {
-            directory,
+            directory: directory.canonicalize()?,
             lock: Default::default(),
         })
     }
@@ -172,6 +173,8 @@ impl Installation {
         let token = self.token()?;
         Ok(Router::new()
             .route("/api/setup", get(endpoint::status))
+            .route("/api/setup/mappings", post(mappings::save))
+            .route("/api/setup/checks", post(mappings::checks))
             .route("/api/setup/linear", post(linear::connect))
             .route("/api/setup/endpoint", post(endpoint::save))
             .route("/api/setup/github/manifest", post(github::manifest))

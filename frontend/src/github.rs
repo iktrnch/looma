@@ -49,6 +49,7 @@ pub(super) fn page(w: Wizard) -> impl IntoView {
             app["install"].as_str().map(|url|view!{
                 <p><a href=url.to_owned() target="_blank" rel="noreferrer">"Install on selected repositories ↗"</a>" and approve permissions, then refresh."</p>
                 <p>{format!("{count} repositories available.")}</p>
+                <button hidden=count.eq(&0) disabled=move ||w.busy.get() on:click=move |_|w.go(5)>"Map repositories →"</button>
             })
         }}
         <button disabled=move ||w.busy.get() on:click=move |_|w.submit("/api/setup/github",Some(Value::Null),connected)>{move ||if w.busy.get(){"Checking…"}else{"Refresh installations"}}</button>

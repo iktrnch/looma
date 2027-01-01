@@ -94,6 +94,35 @@ pub(crate) async fn discover(id: u64, key: &[u8], uri: &str) -> Result<(String, 
     Ok((slug.to_owned(), repos))
 }
 
+pub(crate) async fn checks(id: u64, key: &[u8], repo: &Repository) -> Result<Vec<String>> {
+    let gh = Github::app(id, key, &[], "https://api.github.com")?;
+    let client = gh
+        .app
+        .installation(InstallationId(repo.installation_id))
+        .map_err(|_| malformed())?;
+    let mut url = reqwest::Url::parse("https://api.github.com/").unwrap();
+    url.path_segments_mut().unwrap().push(&repo.default_branch);
+    let branch = url.path().trim_start_matches('/');
+    let prefix = format!("/repos/{}/commits/{branch}", repo.full_name);
+    let mut names = std::collections::BTreeSet::new();
+    for (suffix, field) in [("check-runs", "name"), ("statuses", "context")] {
+        let data: Value = gh
+            .response(client.get(format!("{prefix}/{suffix}?per_page=100"), None::<&()>))
+            .await?;
+        let entries = if field == "name" {
+            &data["check_runs"]
+        } else {
+            &data
+        };
+        for item in entries.as_array().ok_or_else(malformed)? {
+            if let Some(name) = item[field].as_str() {
+                names.insert(name.to_owned());
+            }
+        }
+    }
+    Ok(names.into_iter().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

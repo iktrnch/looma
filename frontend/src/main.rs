@@ -1,4 +1,5 @@
 mod github;
+mod mappings;
 use gloo_net::http::Request;
 use leptos::{prelude::*, task::spawn_local};
 use serde_json::Value;
@@ -9,6 +10,7 @@ const STEPS: &[&str] = &[
     "Webhook endpoint",
     "Linear",
     "GitHub",
+    "Repositories",
 ];
 
 #[derive(Clone, Copy)]
@@ -17,6 +19,7 @@ struct Wizard {
     endpoint: RwSignal<Value>,
     teams: RwSignal<Value>,
     github: RwSignal<Value>,
+    mappings: RwSignal<Vec<Value>>,
     step: RwSignal<usize>,
     busy: RwSignal<bool>,
     error: RwSignal<String>,
@@ -85,6 +88,13 @@ async fn request(path: &str, token: String, data: Option<Value>) -> Result<Value
     Ok(result)
 }
 
+fn items(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[], Vec::as_slice)
+}
+fn string(value: &Value) -> String {
+    value.as_str().unwrap_or_default().to_owned()
+}
+
 fn resume() -> usize {
     window()
         .session_storage()
@@ -106,7 +116,7 @@ fn access(w: Wizard) -> impl IntoView {
                 w.error.set("Enter the 64-character setup token.".into());
                 return
             }
-            w.submit("/api/setup",None,move |data| {w.endpoint.set(data["endpoint"].clone()); w.teams.set(data["teams"].clone()); w.github.set(data["github"].clone()); w.go(resume().min(if data["endpoint"].is_null(){2}else if data["teams"].is_null(){3}else{4}))});
+            w.submit("/api/setup",None,move |data| {w.endpoint.set(data["endpoint"].clone()); w.teams.set(data["teams"].clone()); w.github.set(data["github"].clone()); w.mappings.set(items(&data["mappings"]).to_vec()); w.go(resume().min(if data["endpoint"].is_null(){2}else if data["teams"].is_null(){3}else if items(&data["github"]["repositories"]).is_empty(){4}else{5}))});
         }>
           <label>"Setup token"<input type="password" required autocomplete="off" on:input=move |ev| w.token.set(event_target_value(&ev).trim().into())/></label>
           <details><summary>"Where do I find the token?"</summary>
@@ -213,6 +223,7 @@ fn app() -> impl IntoView {
         endpoint: RwSignal::new(Value::Null),
         teams: RwSignal::new(Value::Null),
         github: RwSignal::new(Value::Null),
+        mappings: RwSignal::new(Vec::new()),
         step: RwSignal::new(0),
         busy: RwSignal::new(false),
         error: RwSignal::new(String::new()),
@@ -229,7 +240,8 @@ fn app() -> impl IntoView {
                 1=>prepare().into_any(),
                 2=>endpoint(w).into_any(),
                 3=>linear(w).into_any(),
-                _=>github::page(w).into_any(),
+                4=>github::page(w).into_any(),
+                _=>mappings::page(w).into_any(),
             }}
             <p class="error" role="alert">{move ||w.error.get()}</p>
             <nav>
