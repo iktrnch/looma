@@ -5,11 +5,6 @@ set +x
 umask 077
 
 fail() { echo "Looma: $*" >&2; exit 1; }
-confirm() {
-    local answer
-    read -r -p "$1 [y/N] " answer || return 1
-    [[ $answer == y || $answer == Y ]]
-}
 
 platform() {
     [[ $1 == ubuntu && $3 == x86_64 ]] ||
@@ -36,19 +31,19 @@ dependencies() {
         packages+=(docker-compose-v2)
     fi
     if (( ${#packages[@]} )); then
-        confirm "Install ${packages[*]} from signed Ubuntu repositories?" || fail "Dependencies required."
+        echo "Installing missing Ubuntu packages: ${packages[*]}"
         sudo apt-get update
-        sudo apt-get install --no-remove --no-upgrade "${packages[@]}"
+        sudo apt-get install -y --no-remove --no-upgrade "${packages[@]}"
     fi
     if ! command -v sbx >/dev/null; then
-        confirm "Install Docker Sandboxes v0.57.0 from Docker's GitHub release?" || fail "SBX required."
+        echo "Installing Docker Sandboxes v0.57.0."
         tmp=$(mktemp -d)
         deb="$tmp/DockerSandboxes-linux-amd64-ubuntu2404.deb"
         digest=7179415fa8229c616911689676be06fc02939f40e89c3b0d3dfdf8e85ff3b6c1
         curl --proto '=https' --proto-redir '=https' -fsSL -o "$deb" \
             "https://github.com/docker/sbx-releases/releases/download/v0.57.0/${deb##*/}"
         echo "$digest  $deb" | sha256sum --check --status || fail "SBX checksum mismatch. Package rejected."
-        sudo apt-get install --no-remove --no-upgrade "$deb"
+        sudo apt-get install -y --no-remove --no-upgrade "$deb"
         rm -f "$deb"
         rmdir "$tmp"
     fi
@@ -64,8 +59,7 @@ permissions() {
         groups+=(docker)
     fi
     if (( ${#groups[@]} )); then
-        confirm "Grant $USER access to ${groups[*]}? Docker group access is root-equivalent." ||
-            fail "Configure Docker and KVM access before continuing."
+        echo "Granting $USER access to ${groups[*]}. Docker group access is root-equivalent."
         for group in "${groups[@]}"; do sudo usermod -aG "$group" "$USER"; done
         fail "Log out completely, sign in again and rerun bash install.sh."
     fi
@@ -73,18 +67,20 @@ permissions() {
         fail "Select a local Docker Engine and unset DOCKER_HOST."
 }
 
+diagnostic_status() {
+    local report
+    report=$(sbx --no-input diagnose --json) || :
+    jq -er --arg id "$1" '[.checks[] | select(.id == $id) | .status] | if length == 1 then .[0] else error("Missing SBX diagnostic check") end' <<< "$report"
+}
+
 configure_sbx() {
     local key value current changed=false
-    echo "For headless Docker sign-in, pipe a Docker access token to sbx login --username USER --password-stdin."
-    if confirm "Sign in to Docker Sandboxes now? Skip if already signed in."; then sbx login; fi
     while read -r key value; do
         current=$(sbx settings get "$key")
         if [[ $key == feature.runtime-backend && $current == '{'* ]]; then
             current=$(jq -r '.enabled' <<<"$current")
         fi
         [[ $current == "$value" ]] && continue
-        confirm "Set SBX $key to $value and restart the daemon after configuration?" </dev/tty ||
-            fail "Review SBX settings before retrying."
         sbx settings set "$key" "$value"
         changed=true
     done <<'SETTINGS'
@@ -96,19 +92,27 @@ SETTINGS
     if $changed; then sbx daemon restart; fi
     sbx version --json | jq -e '.server.version == "v0.57.0"' >/dev/null ||
         fail "Check sbx daemon status and restart the v0.57.0 daemon."
-    if confirm "Initialize a new balanced network policy? Skip if already configured."; then
-        sbx policy init balanced
+    local status
+    status=$(diagnostic_status authentication)
+    if [[ $status == fail ]]; then
+        echo "Docker sign-in is required."
+        sbx login
+        status=$(diagnostic_status authentication)
     fi
+    [[ $status == pass ]] || fail "Docker authentication could not be verified. Run sbx diagnose."
+    status=$(diagnostic_status global-network-policy)
+    if [[ $status == fail ]]; then
+        echo "Configuring sandbox network access for development services."
+        sbx policy init balanced
+        status=$(diagnostic_status global-network-policy)
+    fi
+    [[ $status == pass ]] || fail "Sandbox network configuration could not be verified. Run sbx diagnose."
     local credentials
     credentials=$(sbx secret ls --global --service openai --quiet)
     if [[ -z $credentials ]]; then
-        if confirm "Sign in to OpenAI with a browser? Choose no to enter an API key on a headless host."; then
-            sbx secret set openai --oauth
-        else
-            sbx secret set openai
-        fi
+        echo "OpenAI sign-in is required for Codex."
+        sbx secret set openai --oauth
     fi
-    echo "Review the network policy and approve the OpenAI domains requested by the Codex kit."
 }
 
 persist_deployment() {
@@ -118,6 +122,7 @@ persist_deployment() {
     chmod 600 "$temporary"
     {
         echo '# Looma managed deployment v1'
+        echo 'COMPOSE_FILE=compose.setup.yml'
         local key value
         for key in LOOMA_IMAGE LOOMA_UID LOOMA_SANDBOX_SOCKET_DIR LOOMA_SBX_BINARY; do
             value=${!key}
@@ -156,6 +161,44 @@ deploy() {
     fail "Setup did not start. Check docker compose -f compose.setup.yml logs looma."
 }
 
+deployment_file() {
+    local backup=false
+    if [[ -e compose.setup.yml ]]; then
+        # A previous installer downloaded the manual deployment under this filename.
+        if ! grep -q 'looma-github-app.pem' compose.setup.yml; then return; fi
+        [[ ! -e compose.setup.yml.manual-backup ]] ||
+            fail "Manual Compose backup already exists. Existing files preserved."
+        backup=true
+    fi
+    local asset
+    asset=$(mktemp .compose.setup.XXXXXXXX)
+    if ! curl --proto '=https' --proto-redir '=https' -fsSL \
+        https://raw.githubusercontent.com/iktrnch/looma/main/compose.setup.yml -o "$asset"; then
+        rm -f "$asset"
+        fail "Cannot download compose.setup.yml from GitHub main. Check network access and retry."
+    fi
+    if ! docker compose -f "$asset" config --format json |
+        jq -e '.services.looma.secrets == null and any(.services.looma.ports[]; .target == 5662)' >/dev/null; then
+        rm -f "$asset"
+        fail "Downloaded Compose file must expose private setup without requiring a GitHub key."
+    fi
+    if $backup; then cp -p compose.setup.yml compose.setup.yml.manual-backup; fi
+    mv "$asset" compose.setup.yml
+}
+
+select_compose() {
+    if ! grep -q '^COMPOSE_FILE=' .env; then
+        local temporary
+        temporary=$(mktemp .looma-env.XXXXXXXX)
+        cat .env > "$temporary"
+        printf '\nCOMPOSE_FILE=compose.setup.yml\n' >> "$temporary"
+        chmod 600 "$temporary"
+        sync -f "$temporary"
+        mv "$temporary" .env
+        sync -f .
+    fi
+}
+
 main() {
     cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
     . /etc/os-release
@@ -165,10 +208,12 @@ main() {
         [[ -f .env && ! -L .env && $(head -n 1 .env) == '# Looma managed deployment v1' ]] ||
             fail "Unmanaged .env detected. Existing installation preserved."
         [[ -f compose.setup.yml ]] || fail "Restore the original compose.setup.yml from your installation backup."
+        deployment_file
+        select_compose
         echo "Managed installation preserved. Use docker compose -f compose.setup.yml with its saved .env."
         return
     fi
-    [[ ! -e settings.toml && ! -e github-app.pem ]] ||
+    [[ ! -e settings.toml ]] ||
         fail "Existing installation files detected. Use the upgrade instructions and keep your state volume."
     local existing
     if [[ -f compose.setup.yml ]] && docker compose version >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
@@ -180,17 +225,7 @@ main() {
     fi
     dependencies
     permissions
-    if [[ ! -e compose.setup.yml ]]; then
-        local asset
-        asset=$(mktemp .compose.setup.XXXXXXXX)
-        if ! curl --proto '=https' --proto-redir '=https' -fsSL \
-            https://raw.githubusercontent.com/iktrnch/looma/main/compose.yml -o "$asset"; then
-            rm -f "$asset"
-            fail "Cannot download compose.setup.yml from GitHub main. Check network access and retry."
-        fi
-        docker compose -f "$asset" config --quiet || fail "Invalid downloaded deployment file."
-        mv "$asset" compose.setup.yml
-    fi
+    deployment_file
     configure_sbx
     deploy
 }

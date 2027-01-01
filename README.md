@@ -23,11 +23,11 @@ For a new installation, use the [guided setup](docs/onboarding.md). It pulls the
 
 **Before you start**, you’ll need a Linux x86-64 host with hardware virtualization, access to `/dev/kvm`, Docker Engine and Compose. You’ll also need an HTTPS endpoint for webhooks and permission to register apps in Linear and GitHub.
 
-### Guided setup (development checkout)
+### Guided setup
 
 On an Ubuntu x86-64 host with KVM, download the [release installer](https://github.com/iktrnch/looma/releases/latest/download/install.sh) into a private installation directory and run `bash install.sh` as a non-root user. Reserve at least 10 GiB on both the home and Docker filesystems. The installer uses Ubuntu packages for missing Docker dependencies and checks the pinned SBX package digest. It explicitly pulls `ghcr.io/iktrnch/looma:latest` before creating a container. A failed pull stops installation. Log out and back in after group changes, then repeat the command.
 
-For a headless host, pipe a Docker access token from a secret manager into `sbx login --username USER --password-stdin` and choose the OpenAI API key prompt instead of browser OAuth. Keep setup private with `ssh -L 5662:127.0.0.1:5662 USER@HOST`. Open `http://127.0.0.1:5662` and read the token privately with `docker compose -f compose.setup.yml exec looma cat /var/lib/looma/setup/setup-token`. Do not publish this port. Existing installations should follow the upgrade instructions.
+The installer detects Docker sign-in and network-policy status and starts authentication only when needed. Keep remote setup private with `ssh -L 5662:127.0.0.1:5662 USER@HOST`. Open `http://127.0.0.1:5662` and read the token privately with `docker compose exec looma cat /var/lib/looma/setup/setup-token`. Do not publish this port. Existing installations should follow the upgrade instructions.
 
 Follow the [wizard walkthrough](docs/onboarding.md#connect-the-apps) through restart. Skip the manual setup below when using the wizard.
 

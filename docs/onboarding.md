@@ -11,11 +11,11 @@ curl --proto '=https' --proto-redir '=https' -fL https://github.com/iktrnch/loom
 bash install.sh
 ```
 
-Review the prompts before installing packages, granting Docker and KVM access or changing daemon settings. Docker group membership grants root-equivalent access. If group membership changes, log out completely, sign in again and repeat the command. Both SBX client and daemon must be v0.57.0. Keep the balanced network policy or review your existing policy and allow the domains required by the Codex kit.
+The installer installs missing dependencies and applies the required daemon settings. Docker group membership grants root-equivalent access. If group membership changes, log out completely, sign in again and repeat the command. Both SBX client and daemon must be v0.57.0.
 
-For a headless host, once SBX is installed, pipe a Docker access token from a secret manager to `sbx login --username USER --password-stdin`. Skip the interactive Docker login if already signed in. For OpenAI choose the interactive API key prompt or run `sbx secret set openai`. Browser sign-in uses `sbx secret set openai --oauth`. Configure exactly one global OpenAI credential for automatic selection. Keep secrets out of shell arguments, logs and issue comments.
+The installer checks Docker authentication and the global network policy automatically. It starts Docker sign-in only when authentication is missing or expired, and initializes the balanced policy only when the policy check fails. Existing valid policy is retained. If OpenAI credentials are missing, it starts OpenAI sign-in. Existing OpenAI API-key credentials are retained.
 
-The installer atomically saves its deployment variables in a private `.env`. Keep this file beside `compose.setup.yml` for all subsequent Compose commands. The installer downloads compose.setup.yml from the repository's main branch and explicitly pulls `ghcr.io/iktrnch/looma:latest`. A failed pull stops deployment, even if an older image is cached. Repeat execution preserves existing containers. On a remote host, run this on your own computer and leave it connected.
+The installer atomically saves its deployment variables in a private `.env`. It also sets `COMPOSE_FILE=compose.setup.yml`, so plain `docker compose` uses onboarding without requiring a local PEM or settings file. Keep both files together. An existing `github-app.pem` is preserved and can be supplied through the wizard’s existing-app option. The installer downloads compose.setup.yml from the repository's main branch and explicitly pulls `ghcr.io/iktrnch/looma:latest`. A failed pull stops deployment, even if an older image is cached. Repeat execution preserves existing containers. On a remote host, run this on your own computer and leave it connected.
 
 ```sh
 ssh -N -L 5662:127.0.0.1:5662 USER@HOST
@@ -38,6 +38,7 @@ docker compose -f compose.setup.yml exec looma cat /var/lib/looma/setup/setup-to
 
 ## Recovery and upgrades
 
+- **An older installer downloaded the manual Compose file**. Rerun the updated installer. It backs up that file as `compose.setup.yml.manual-backup`, fetches the onboarding file and repairs managed `.env` selection. Then `docker compose up -d` uses the onboarding deployment.
 - **Interrupted setup**. Reopen the local URL and enter the token again. Saved apps and mappings persist. If GitHub already created the app, refresh installations first. For an expired callback with no saved key, generate a new private key and webhook secret in that app and connect it as an existing app. After changing the public origin, update both apps and reconnect them.
 - **A check fails**. Confirm that the same host user can access KVM, the daemon socket and the pinned SBX binary. Check installation approvals, default branch access and Linear team grants. Retry to clean up an interrupted probe. Inspect any reported worker before manual intervention.
 - **Restart fails**. Run `docker compose -f compose.setup.yml ps -a` and `docker compose -f compose.setup.yml logs --tail 50 looma`. Correct the cause and use `docker compose -f compose.setup.yml start looma` if stopped. Setup stays disabled after confirmation. Restore a missing marker, settings or key from a consistent backup. Never remove the state volume to retry.

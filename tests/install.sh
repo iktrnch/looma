@@ -22,7 +22,7 @@ done
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-cp install.sh compose.setup.yml "$tmp/"
+cp install.sh compose.setup.yml compose.yml "$tmp/"
 cd "$tmp"
 source ./install.sh
 # Exercise fresh deployment with fixture tools and a disposable socket.
@@ -30,13 +30,26 @@ source ./install.sh
     python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind("sandboxd.sock")'
     cat > sbx <<'SBX'
 #!/usr/bin/env bash
+printf '%s\n' "$*" >> sbx-calls
 case "$*" in
+    "--no-input diagnose --json")
+        login=pass; policy=pass
+        [[ ! -e need-login ]] || login=fail
+        [[ ! -e need-policy ]] || policy=fail
+        printf '{"checks":[{"id":"authentication","status":"%s"},{"id":"global-network-policy","status":"%s"}]}' "$login" "$policy"
+        [[ $login == pass && $policy == pass ]] ;;
+    "login") rm need-login ;;
+    "policy init balanced") rm need-policy ;;
+    "secret set openai --oauth") rm need-openai ;;
     "daemon status --json") printf '{"socket":"%s/sandboxd.sock"}' "$PWD" ;;
     "version --json") echo '{"client":{"version":"v0.57.0"},"server":{"version":"v0.57.0"}}' ;;
-    "settings get platform.allowExperimentalFeatures"|"settings get feature.runtime-backend") echo true ;;
+    "settings get platform.allowExperimentalFeatures") if [[ -e need-settings ]]; then echo false; else echo true; fi ;;
+    "settings get feature.runtime-backend") echo true ;;
+    "settings set platform.allowExperimentalFeatures true") rm need-settings ;;
+    "daemon restart") touch restarted ;;
     "settings get ssh.agentForwardingEnabled") echo false ;;
     "settings get skills.defaultMode") echo off ;;
-    "secret ls --global --service openai --quiet") echo configured ;;
+    "secret ls --global --service openai --quiet") if [[ ! -e need-openai ]]; then echo configured; fi ;;
     *) exit 1 ;;
 esac
 SBX
@@ -49,7 +62,8 @@ SBX
     mv compose.setup.yml main-compose
     docker() {
         case "$*" in
-            "compose -f .compose.setup."*" config --quiet") return 0 ;;
+            "compose -f .compose.setup."*" config --format json")
+                command docker "$@" ;;
             "compose version"|info|"compose -f compose.setup.yml ps --all --quiet looma") return 0 ;;
             "pull ghcr.io/iktrnch/looma:latest") touch pulled ;;
             "compose -f compose.setup.yml up -d --no-recreate")
@@ -73,13 +87,41 @@ SBX
     ); then exit 1; fi
     [[ ! -e compose.setup.yml && ! -e deployed && ! -e .env ]]
     grep -q "Cannot download compose.setup.yml from GitHub main" download-failure
+    if (
+        curl() { cp compose.yml "${!#}"; }
+        main > invalid-compose 2>&1
+    ); then exit 1; fi
+    [[ ! -e compose.setup.yml && ! -e deployed && ! -e .env ]]
+    grep -q "without requiring a GitHub key" invalid-compose
+    echo fixture-key > github-app.pem
     main > instructions
+    [[ $(cat github-app.pem) == fixture-key ]]
+    rm github-app.pem
+    command docker compose config --format json | jq -e '.services.looma.secrets == null and any(.services.looma.ports[]; .target == 5662)' >/dev/null
+    [[ $(grep -c '^login$' sbx-calls || :) == 0 ]]
+    [[ $(grep -c '^policy init balanced$' sbx-calls || :) == 0 ]]
+    [[ ! -e restarted ]]
+    touch need-login need-policy need-openai need-settings
+    configure_sbx
+    [[ ! -e need-login && ! -e need-policy && ! -e need-openai && ! -e need-settings && -e restarted ]]
+    [[ $(grep -c '^login$' sbx-calls) == 1 ]]
+    [[ $(grep -c '^policy init balanced$' sbx-calls) == 1 ]]
+    configure_sbx
+    [[ $(grep -c '^login$' sbx-calls) == 1 ]]
+    [[ $(grep -c '^policy init balanced$' sbx-calls) == 1 ]]
     [[ $(stat -c %a .env) == 600 ]]
     grep -q "LOOMA_IMAGE='ghcr.io/iktrnch/looma:latest'" .env
     grep -q "LOOMA_SANDBOX_SOCKET_DIR='$tmp'" .env
     cp .env before
     main
     cmp .env before
+    sed -i '/^COMPOSE_FILE=/d' .env
+    echo '# looma-github-app.pem' > compose.setup.yml
+    cp compose.setup.yml old-manual
+    main
+    cmp old-manual compose.setup.yml.manual-backup
+    grep -qx COMPOSE_FILE=compose.setup.yml .env
+    command docker compose config --format json | jq -e '.services.looma.secrets == null' >/dev/null
     rm .env
     rm deployed
     docker() {
