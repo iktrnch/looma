@@ -53,10 +53,10 @@ Check that both client and daemon report v0.57.0. Complete Docker’s network po
 
 ### 2. Get the deployment files
 
-In a new, private directory, fetch [`compose.yml`](compose.yml) and [`looma.example.toml`](looma.example.toml). Run the remaining commands from that directory.
+In a new, private directory, fetch [`compose.manual.yml`](compose.manual.yml) and [`looma.example.toml`](looma.example.toml). Run the remaining commands from that directory.
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/iktrnch/looma/main/compose.yml
+curl -fsSLO https://raw.githubusercontent.com/iktrnch/looma/main/compose.manual.yml
 curl -fsSLO https://raw.githubusercontent.com/iktrnch/looma/main/looma.example.toml
 cp -n looma.example.toml settings.toml
 chmod 600 settings.toml
@@ -81,7 +81,7 @@ Follow the [Cloudflare Tunnel or Caddy guide](docs/webhooks.md). Forward both pa
 
 1. Create an app, set the webhook URL and choose a webhook secret. Grant **read and write** access to Contents, Issues and Pull requests, plus **read** access to Checks and Commit statuses.
 2. Install the app on the repositories you want Looma to work on. Record the numeric **App ID** and the **installation ID** from each installation’s settings URL.
-3. Generate a private key. Save it as `github-app.pem` beside `compose.yml` and run `chmod 600 github-app.pem`. Compose mounts it read-only.
+3. Generate a private key. Save it as `github-app.pem` beside `compose.manual.yml` and run `chmod 600 github-app.pem`. Compose mounts it read-only.
 
 ### 4. Map a Linear project to a repository
 
@@ -113,15 +113,15 @@ Looma expects `main` and the Linear statuses **Todo**, **In Progress**, **In Rev
 ### 5. Start Looma
 
 ```sh
-docker compose pull
-docker compose up -d
-docker compose logs -f looma
+docker compose -f compose.manual.yml pull
+docker compose -f compose.manual.yml up -d
+docker compose -f compose.manual.yml logs -f looma
 ```
 
 Look for **Listening for webhooks**. Every startup checks the configuration, database, sandbox daemon, OpenAI credential, Linear mappings and GitHub access before accepting work. A failed check exits the controller.
 
 > [!TIP]
-> Run `docker compose run --rm looma doctor` to diagnose startup without dispatching work. It can apply database migrations. If you’re upgrading, [back up your state first](#upgrades).
+> Run `docker compose -f compose.manual.yml run --rm looma doctor` to diagnose startup without dispatching work. It can apply database migrations. If you’re upgrading, [back up your state first](#upgrades).
 
 ## Your first issue
 
@@ -186,7 +186,7 @@ Set `model` and `reasoning_effort` under `[codex]` to apply them to both roles. 
 <details>
 <summary><strong>Host paths, networking and image tags</strong></summary>
 
-Set these in the deployment directory’s `.env` or the shell running Compose. Recreate the container with `docker compose up -d --force-recreate` after changing mounts or settings.
+Set these in the deployment directory’s `.env` or the shell running Compose. Recreate the container with `docker compose -f compose.manual.yml up -d --force-recreate` after changing mounts or settings.
 
 | Variable | When to set it |
 | --- | --- |
@@ -223,9 +223,9 @@ Use a registry tag or digest the daemon can pull. The pinned runtime cannot reso
 
 For a guided installation, use the [managed upgrade and recovery instructions](docs/onboarding.md#recovery-and-upgrades). The following steps apply to manual deployments.
 
-1. Stop Looma with `docker compose stop looma`. Back up the `looma-state` volume containing SQLite and the bare Git repositories before running the new image or its `doctor` command.
-2. Update [`compose.yml`](compose.yml) and the image together. Keep the Compose project name, state volume, repository keys and private files.
-3. Run `docker compose pull && docker compose up -d` and check `docker compose logs -f looma`.
+1. Stop Looma with `docker compose -f compose.manual.yml stop looma`. Back up the `looma-state` volume containing SQLite and the bare Git repositories before running the new image or its `doctor` command.
+2. Update [`compose.manual.yml`](compose.manual.yml) and the image together. Keep the Compose project name, state volume, repository keys and private files.
+3. Run `docker compose -f compose.manual.yml pull && docker compose -f compose.manual.yml up -d` and check `docker compose -f compose.manual.yml logs -f looma`.
 
 <details>
 <summary><strong>Migrating an older installation</strong></summary>

@@ -122,7 +122,7 @@ persist_deployment() {
     chmod 600 "$temporary"
     {
         echo '# Looma managed deployment v1'
-        echo 'COMPOSE_FILE=compose.setup.yml'
+        echo 'COMPOSE_FILE=compose.yml'
         local key value
         for key in LOOMA_IMAGE LOOMA_UID LOOMA_SANDBOX_SOCKET_DIR LOOMA_SBX_BINARY; do
             value=${!key}
@@ -148,50 +148,50 @@ deploy() {
     LOOMA_SBX_BINARY=$(realpath "$(command -v sbx)")
     export LOOMA_SBX_BINARY
     if [[ ! -f .env ]]; then persist_deployment; fi
-    docker compose -f compose.setup.yml up -d --no-recreate
+    docker compose -f compose.yml up -d --no-recreate
     for attempt in {1..30}; do
-        if docker compose -f compose.setup.yml exec -T looma test -s /var/lib/looma/setup/setup-token &&
+        if docker compose -f compose.yml exec -T looma test -s /var/lib/looma/setup/setup-token &&
             [[ $(curl -s --max-time 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:5662/api/setup) == 401 ]]; then
             echo "Open http://127.0.0.1:5662 privately. For remote access run ssh -L 5662:127.0.0.1:5662 USER@HOST."
-            echo "Read the generated token privately with docker compose -f compose.setup.yml exec looma cat /var/lib/looma/setup/setup-token"
+            echo "Read the generated token privately with docker compose -f compose.yml exec looma cat /var/lib/looma/setup/setup-token"
             return
         fi
         sleep 1
     done
-    fail "Setup did not start. Check docker compose -f compose.setup.yml logs looma."
+    fail "Setup did not start. Check docker compose -f compose.yml logs looma."
 }
 
 deployment_file() {
     local backup=false
-    if [[ -e compose.setup.yml ]]; then
+    if [[ -e compose.yml ]]; then
         # A previous installer downloaded the manual deployment under this filename.
-        if ! grep -q 'looma-github-app.pem' compose.setup.yml; then return; fi
-        [[ ! -e compose.setup.yml.manual-backup ]] ||
+        if ! grep -q 'looma-github-app.pem' compose.yml; then return; fi
+        [[ ! -e compose.yml.manual-backup ]] ||
             fail "Manual Compose backup already exists. Existing files preserved."
         backup=true
     fi
     local asset
-    asset=$(mktemp .compose.setup.XXXXXXXX)
+    asset=$(mktemp .compose.XXXXXXXX)
     if ! curl --proto '=https' --proto-redir '=https' -fsSL \
-        https://raw.githubusercontent.com/iktrnch/looma/main/compose.setup.yml -o "$asset"; then
+        https://raw.githubusercontent.com/iktrnch/looma/main/compose.yml -o "$asset"; then
         rm -f "$asset"
-        fail "Cannot download compose.setup.yml from GitHub main. Check network access and retry."
+        fail "Cannot download compose.yml from GitHub main. Check network access and retry."
     fi
     if ! docker compose -f "$asset" config --format json |
         jq -e '.services.looma.secrets == null and any(.services.looma.ports[]; .target == 5662)' >/dev/null; then
         rm -f "$asset"
         fail "Downloaded Compose file must expose private setup without requiring a GitHub key."
     fi
-    if $backup; then cp -p compose.setup.yml compose.setup.yml.manual-backup; fi
-    mv "$asset" compose.setup.yml
+    if $backup; then cp -p compose.yml compose.yml.manual-backup; fi
+    mv "$asset" compose.yml
 }
 
 select_compose() {
-    if ! grep -q '^COMPOSE_FILE=' .env; then
+    if ! grep -q '^COMPOSE_FILE=' .env || grep -q '^COMPOSE_FILE=compose.setup.yml$' .env; then
         local temporary
         temporary=$(mktemp .looma-env.XXXXXXXX)
-        cat .env > "$temporary"
-        printf '\nCOMPOSE_FILE=compose.setup.yml\n' >> "$temporary"
+        sed '/^COMPOSE_FILE=compose.setup.yml$/d' .env > "$temporary"
+        printf '\nCOMPOSE_FILE=compose.yml\n' >> "$temporary"
         chmod 600 "$temporary"
         sync -f "$temporary"
         mv "$temporary" .env
@@ -207,19 +207,18 @@ main() {
     if [[ -e .env || -L .env ]]; then
         [[ -f .env && ! -L .env && $(head -n 1 .env) == '# Looma managed deployment v1' ]] ||
             fail "Unmanaged .env detected. Existing installation preserved."
-        [[ -f compose.setup.yml ]] || fail "Restore the original compose.setup.yml from your installation backup."
         deployment_file
         select_compose
-        echo "Managed installation preserved. Use docker compose -f compose.setup.yml with its saved .env."
+        echo "Managed installation preserved. Use docker compose -f compose.yml with its saved .env."
         return
     fi
     [[ ! -e settings.toml ]] ||
         fail "Existing installation files detected. Use the upgrade instructions and keep your state volume."
     local existing
-    if [[ -f compose.setup.yml ]] && docker compose version >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-        existing=$(docker compose -f compose.setup.yml ps --all --quiet looma)
+    if [[ -f compose.yml ]] && docker compose version >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+        existing=$(docker compose -f compose.yml ps --all --quiet looma)
         if [[ -n $existing ]]; then
-            echo "Existing Looma container preserved. Check docker compose -f compose.setup.yml ps."
+            echo "Existing Looma container preserved. Check docker compose -f compose.yml ps."
             return
         fi
     fi

@@ -37,6 +37,7 @@ bash -n install.sh
 bash tests/install.sh
 docker compose -f compose.setup.yml config --quiet
 docker compose -f compose.yml config --quiet
+docker compose -f compose.manual.yml config --quiet
 ```
 
 The standard suite excludes the two opt-in live tests. Installer fixtures use Bash, Python 3, jq and a temporary Unix socket. The mock suite uses local TCP/Unix listeners, fake external services, temporary SQLite and Git repositories. It covers draft publication before review, exact candidate binding, CI rework on one PR, GitHub App token caching and refresh, OAuth renewal, authenticated webhook routing, delegated Todo dispatch, threaded clarification, Linear feedback, session cancellation, restart recovery and shared quota resets. A scripted stdio peer exercises App Server turn recovery and dynamic tool calls. Run it in an environment that allows local listener binds.

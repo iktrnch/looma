@@ -22,7 +22,7 @@ done
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-cp install.sh compose.setup.yml compose.yml "$tmp/"
+cp install.sh compose.yml compose.manual.yml "$tmp/"
 cd "$tmp"
 source ./install.sh
 # Exercise fresh deployment with fixture tools and a disposable socket.
@@ -59,25 +59,25 @@ SBX
     permissions() { :; }
     confirm() { return 1; }
     dpkg-query() { echo installed; }
-    mv compose.setup.yml main-compose
+    mv compose.yml main-compose
     docker() {
         case "$*" in
-            "compose -f .compose.setup."*" config --format json")
+            "compose -f .compose."*" config --format json")
                 command docker "$@" ;;
-            "compose version"|info|"compose -f compose.setup.yml ps --all --quiet looma") return 0 ;;
+            "compose version"|info|"compose -f compose.yml ps --all --quiet looma") return 0 ;;
             "pull ghcr.io/iktrnch/looma:latest") touch pulled ;;
-            "compose -f compose.setup.yml up -d --no-recreate")
+            "compose -f compose.yml up -d --no-recreate")
                 [[ -f pulled ]]
                 [[ $LOOMA_SANDBOX_SOCKET_DIR == "$tmp" && $LOOMA_SBX_BINARY == "$tmp/sbx" && $LOOMA_UID == "$UID" ]]
                 touch deployed ;;
-            "compose -f compose.setup.yml exec -T looma test -s /var/lib/looma/setup/setup-token") test -f deployed ;;
+            "compose -f compose.yml exec -T looma test -s /var/lib/looma/setup/setup-token") test -f deployed ;;
             *) exit 1 ;;
         esac
     }
     curl() {
         if [[ ${!#} == http://127.0.0.1:5662/api/setup ]]; then echo 401
         else
-            [[ $* == *https://raw.githubusercontent.com/iktrnch/looma/main/compose.setup.yml* ]]
+            [[ $* == *https://raw.githubusercontent.com/iktrnch/looma/main/compose.yml* ]]
             cp main-compose "${!#}"
         fi
     }
@@ -85,13 +85,13 @@ SBX
         curl() { return 1; }
         main > download-failure 2>&1
     ); then exit 1; fi
-    [[ ! -e compose.setup.yml && ! -e deployed && ! -e .env ]]
-    grep -q "Cannot download compose.setup.yml from GitHub main" download-failure
+    [[ ! -e compose.yml && ! -e deployed && ! -e .env ]]
+    grep -q "Cannot download compose.yml from GitHub main" download-failure
     if (
-        curl() { cp compose.yml "${!#}"; }
+        curl() { cp compose.manual.yml "${!#}"; }
         main > invalid-compose 2>&1
     ); then exit 1; fi
-    [[ ! -e compose.setup.yml && ! -e deployed && ! -e .env ]]
+    [[ ! -e compose.yml && ! -e deployed && ! -e .env ]]
     grep -q "without requiring a GitHub key" invalid-compose
     echo fixture-key > github-app.pem
     main > instructions
@@ -115,12 +115,12 @@ SBX
     cp .env before
     main
     cmp .env before
-    sed -i '/^COMPOSE_FILE=/d' .env
-    echo '# looma-github-app.pem' > compose.setup.yml
-    cp compose.setup.yml old-manual
+    sed -i 's/^COMPOSE_FILE=.*/COMPOSE_FILE=compose.setup.yml/' .env
+    echo '# looma-github-app.pem' > compose.yml
+    cp compose.yml old-manual
     main
-    cmp old-manual compose.setup.yml.manual-backup
-    grep -qx COMPOSE_FILE=compose.setup.yml .env
+    cmp old-manual compose.yml.manual-backup
+    grep -qx COMPOSE_FILE=compose.yml .env
     command docker compose config --format json | jq -e '.services.looma.secrets == null' >/dev/null
     rm .env
     rm deployed
@@ -141,7 +141,7 @@ platform() { :; }
 docker() {
     case "$*" in
         "compose version"|info) return 0 ;;
-        "compose -f compose.setup.yml ps --all --quiet looma") echo existing ;;
+        "compose -f compose.yml ps --all --quiet looma") echo existing ;;
         *) touch "$tmp/mutated"; return 1 ;;
     esac
 }

@@ -123,7 +123,7 @@ fn access(w: Wizard) -> impl IntoView {
           <label>"Setup token"<input type="password" required autocomplete="off" on:input=move |ev| w.token.set(event_target_value(&ev).trim().into())/></label>
           <details><summary>"Where do I find the token?"</summary>
           <p>"In your installation directory, run this command and paste the result above."</p>
-          <code>"docker compose -f compose.setup.yml exec looma cat /var/lib/looma/setup/setup-token"</code>
+          <code>"docker compose -f compose.yml exec looma cat /var/lib/looma/setup/setup-token"</code>
           </details>
           <button disabled=move ||w.busy.get()>{move ||if w.busy.get() {"Checking…"}else{"Continue →"}}</button>
         </form>
@@ -260,8 +260,8 @@ fn finish(w: Wizard) -> impl IntoView {
         <p hidden=move ||!done.get() role="status">"Looma is restarting. Close the SSH forward and verify signed deliveries from Linear and GitHub."</p>
         <details><summary>"If the service does not restart"</summary>
             <p>"From the installation directory check the logs, correct the reported problem, then start the existing container. Preserve the state volume."</p>
-            <code>"docker compose -f compose.setup.yml logs --tail 50 looma"</code><br/>
-            <code>"docker compose -f compose.setup.yml start looma"</code>
+            <code>"docker compose -f compose.yml logs --tail 50 looma"</code><br/>
+            <code>"docker compose -f compose.yml start looma"</code>
         </details>
     }
 }

@@ -6,6 +6,9 @@ services:
       - host_ip: "${LOOMA_WEBHOOK_HOST:-127.0.0.1}"
         published: "${LOOMA_WEBHOOK_PORT:-5661}"
         target: ${LOOMA_WEBHOOK_CONTAINER_PORT:-5661}
+      - host_ip: "127.0.0.1"
+        published: "5662"
+        target: 5662
     init: true
     restart: unless-stopped
     stop_grace_period: 90s
@@ -14,15 +17,7 @@ services:
     security_opt: [no-new-privileges:true]
     tmpfs:
       - /tmp:mode=1777,nosuid,nodev
-    secrets:
-      - looma-github-app.pem
     volumes:
-      - type: bind
-        source: ./settings.toml
-        target: /etc/looma/settings.toml
-        read_only: true
-        bind:
-          create_host_path: false
       - type: bind
         source: ${LOOMA_SANDBOX_SOCKET_DIR:-${HOME}/.local/state/sandboxes/sandboxes/sandboxd}
         target: /run/looma/sandboxes
@@ -36,8 +31,5 @@ services:
         bind:
           create_host_path: false
       - looma-state:/var/lib/looma
-secrets:
-  looma-github-app.pem:
-    file: ${LOOMA_GITHUB_PRIVATE_KEY:-./github-app.pem}
 volumes:
   looma-state:
