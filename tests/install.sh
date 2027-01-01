@@ -37,8 +37,10 @@ SBX
     permissions() { :; }
     confirm() { return 1; }
     dpkg-query() { echo installed; }
+    mv compose.setup.yml release-compose
     docker() {
         case "$*" in
+            "compose -f .compose.setup."*" config --quiet") return 0 ;;
             "compose version"|info|"compose -f compose.setup.yml ps --all --quiet looma") return 0 ;;
             "pull ghcr.io/iktrnch/looma:latest") touch pulled ;;
             "compose -f compose.setup.yml up -d --no-recreate")
@@ -49,7 +51,13 @@ SBX
             *) exit 1 ;;
         esac
     }
-    curl() { [[ ${!#} == http://127.0.0.1:5662/api/setup ]] && echo 401; }
+    curl() {
+        if [[ ${!#} == http://127.0.0.1:5662/api/setup ]]; then echo 401
+        else
+            [[ $* == *https://github.com/iktrnch/looma/releases/latest/download/compose.setup.yml* ]]
+            cp release-compose "${!#}"
+        fi
+    }
     main > instructions
     [[ $(stat -c %a .env) == 600 ]]
     grep -q "LOOMA_IMAGE='ghcr.io/iktrnch/looma:latest'" .env
