@@ -4,7 +4,7 @@ Download the published installer into a new private directory. Review the script
 
 ## Bootstrap the host
 
-Use a dedicated non-root user with sudo access on Ubuntu 24.04 LTS x86-64. Enable hardware or nested virtualization, load KVM and reserve at least 10 GiB on the home and Docker filesystems. You need permission to register and install apps in both services. Run from the installation directory.
+Use a dedicated non-root user with sudo access on Ubuntu x86-64. The installer accepts any Ubuntu version and checks the required hardware and dependencies. Enable hardware or nested virtualization, load KVM and reserve at least 10 GiB on the home and Docker filesystems. You need permission to register and install apps in both services. Run from the installation directory.
 
 ```sh
 curl --proto '=https' --proto-redir '=https' -fL https://github.com/iktrnch/looma/releases/latest/download/install.sh -o install.sh

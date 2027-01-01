@@ -6,10 +6,19 @@ source ./install.sh
 reject() {
     local output
     if output=$("$@" 2>&1); then exit 1; fi
-    [[ $output == *"Use Ubuntu 24.04"* ]]
+    [[ $output == *"Use Ubuntu on x86-64"* ]]
 }
 reject platform arch "" x86_64
 reject platform ubuntu 24.04 aarch64
+
+# Every Ubuntu version reaches the hardware checks.
+for version in 22.04 24.04 26.04 28.04; do
+    output=$( {
+        grep() { return 1; }
+        platform ubuntu "$version" x86_64
+    } 2>&1) && exit 1
+    [[ $output == *"Enable hardware or nested virtualization."* ]]
+done
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

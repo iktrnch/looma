@@ -12,8 +12,8 @@ confirm() {
 }
 
 platform() {
-    [[ $1 == ubuntu && $2 == 24.04 && $3 == x86_64 ]] ||
-        fail "Use Ubuntu 24.04 LTS on x86-64 with hardware virtualization."
+    [[ $1 == ubuntu && $3 == x86_64 ]] ||
+        fail "Use Ubuntu on x86-64 with hardware virtualization."
     grep -Eqw 'vmx|svm' /proc/cpuinfo || fail "Enable hardware or nested virtualization."
     [[ -c /dev/kvm ]] || fail "Load the KVM modules and verify /dev/kvm."
     (( EUID != 0 )) || fail "Run as the dedicated Looma user, without sudo."
