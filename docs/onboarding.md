@@ -15,7 +15,7 @@ Review the prompts before installing packages, granting Docker and KVM access or
 
 For a headless host, once SBX is installed, pipe a Docker access token from a secret manager to `sbx login --username USER --password-stdin`. Skip the interactive Docker login if already signed in. For OpenAI choose the interactive API key prompt or run `sbx secret set openai`. Browser sign-in uses `sbx secret set openai --oauth`. Configure exactly one global OpenAI credential for automatic selection. Keep secrets out of shell arguments, logs and issue comments.
 
-The installer atomically saves its deployment variables in a private `.env`. Keep this file beside `compose.setup.yml` for all subsequent Compose commands. The installer downloads the published Compose asset and explicitly pulls `ghcr.io/iktrnch/looma:latest`. A failed pull stops deployment, even if an older image is cached. Repeat execution preserves existing containers. On a remote host, run this on your own computer and leave it connected.
+The installer atomically saves its deployment variables in a private `.env`. Keep this file beside `compose.setup.yml` for all subsequent Compose commands. The installer downloads compose.setup.yml from the repository's main branch and explicitly pulls `ghcr.io/iktrnch/looma:latest`. A failed pull stops deployment, even if an older image is cached. Repeat execution preserves existing containers. On a remote host, run this on your own computer and leave it connected.
 
 ```sh
 ssh -N -L 5662:127.0.0.1:5662 USER@HOST

@@ -46,7 +46,7 @@ SBX
     permissions() { :; }
     confirm() { return 1; }
     dpkg-query() { echo installed; }
-    mv compose.setup.yml release-compose
+    mv compose.setup.yml main-compose
     docker() {
         case "$*" in
             "compose -f .compose.setup."*" config --quiet") return 0 ;;
@@ -63,10 +63,16 @@ SBX
     curl() {
         if [[ ${!#} == http://127.0.0.1:5662/api/setup ]]; then echo 401
         else
-            [[ $* == *https://github.com/iktrnch/looma/releases/latest/download/compose.setup.yml* ]]
-            cp release-compose "${!#}"
+            [[ $* == *https://raw.githubusercontent.com/iktrnch/looma/main/compose.setup.yml* ]]
+            cp main-compose "${!#}"
         fi
     }
+    if (
+        curl() { return 1; }
+        main > download-failure 2>&1
+    ); then exit 1; fi
+    [[ ! -e compose.setup.yml && ! -e deployed && ! -e .env ]]
+    grep -q "Cannot download compose.setup.yml from GitHub main" download-failure
     main > instructions
     [[ $(stat -c %a .env) == 600 ]]
     grep -q "LOOMA_IMAGE='ghcr.io/iktrnch/looma:latest'" .env

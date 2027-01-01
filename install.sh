@@ -164,7 +164,7 @@ main() {
     if [[ -e .env || -L .env ]]; then
         [[ -f .env && ! -L .env && $(head -n 1 .env) == '# Looma managed deployment v1' ]] ||
             fail "Unmanaged .env detected. Existing installation preserved."
-        [[ -f compose.setup.yml ]] || fail "Restore compose.setup.yml from the matching release."
+        [[ -f compose.setup.yml ]] || fail "Restore the original compose.setup.yml from your installation backup."
         echo "Managed installation preserved. Use docker compose -f compose.setup.yml with its saved .env."
         return
     fi
@@ -184,11 +184,11 @@ main() {
         local asset
         asset=$(mktemp .compose.setup.XXXXXXXX)
         if ! curl --proto '=https' --proto-redir '=https' -fsSL \
-            https://github.com/iktrnch/looma/releases/latest/download/compose.setup.yml -o "$asset"; then
+            https://raw.githubusercontent.com/iktrnch/looma/main/compose.yml -o "$asset"; then
             rm -f "$asset"
-            fail "Cannot download the published deployment file. Check release availability and retry."
+            fail "Cannot download compose.setup.yml from GitHub main. Check network access and retry."
         fi
-        docker compose -f "$asset" config --quiet || fail "Invalid release deployment file."
+        docker compose -f "$asset" config --quiet || fail "Invalid downloaded deployment file."
         mv "$asset" compose.setup.yml
     fi
     configure_sbx
