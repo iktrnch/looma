@@ -16,6 +16,43 @@ trap 'rm -rf "$tmp"' EXIT
 cp install.sh compose.setup.yml "$tmp/"
 cd "$tmp"
 source ./install.sh
+# Exercise fresh deployment with fixture tools and a disposable socket.
+(
+    python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind("sandboxd.sock")'
+    cat > sbx <<'SBX'
+#!/usr/bin/env bash
+case "$*" in
+    "daemon status --json") printf '{"socket":"%s/sandboxd.sock"}' "$PWD" ;;
+    "version --json") echo '{"client":{"version":"v0.57.0"},"server":{"version":"v0.57.0"}}' ;;
+    "settings get platform.allowExperimentalFeatures"|"settings get feature.runtime-backend") echo true ;;
+    "settings get ssh.agentForwardingEnabled") echo false ;;
+    "settings get skills.defaultMode") echo off ;;
+    "secret ls --global --service openai --quiet") echo configured ;;
+    *) exit 1 ;;
+esac
+SBX
+    chmod +x sbx
+    export PATH="$tmp:$PATH" LOOMA_IMAGE=fixture
+    platform() { :; }
+    permissions() { :; }
+    confirm() { return 1; }
+    dpkg-query() { echo installed; }
+    docker() {
+        case "$*" in
+            "compose version"|info|"compose -f compose.setup.yml ps --all --quiet looma") return 0 ;;
+            "compose -f compose.setup.yml up -d --no-recreate")
+                [[ $LOOMA_SANDBOX_SOCKET_DIR == "$tmp" && $LOOMA_SBX_BINARY == "$tmp/sbx" && $LOOMA_UID == "$UID" ]]
+                touch deployed ;;
+            "compose -f compose.setup.yml exec -T looma test -s /var/lib/looma/setup/setup-token") test -f deployed ;;
+            *) exit 1 ;;
+        esac
+    }
+    curl() { [[ ${!#} == http://127.0.0.1:5662/api/setup ]] && echo 401; }
+    main > instructions
+    grep -q 'Open http://127.0.0.1:5662 privately' instructions
+    grep -q 'exec looma cat /var/lib/looma/setup/setup-token' instructions
+)
+
 platform() { :; }
 docker() {
     case "$*" in
@@ -32,8 +69,8 @@ touch settings.toml
 if (main); then exit 1; fi
 [[ -f settings.toml && ! -e mutated ]]
 
-# Exercise the package integrity check without invoking apt or accessing the network.
 )
+# Exercise the package integrity check without invoking apt or accessing the network.
 mkdir bin
 for tool in grep mktemp sha256sum; do ln -s "$(command -v "$tool")" "bin/$tool"; done
 export TMPDIR="$tmp"
