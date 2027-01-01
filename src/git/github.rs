@@ -1,4 +1,5 @@
 //! GitHub App authentication, pull requests, required checks and reviews.
+pub(crate) mod onboarding;
 use super::{Message, Thread, repository::job_branch_parts};
 use crate::{
     config::{GithubConfig, Repo},

@@ -1,4 +1,5 @@
 mod github;
+pub(crate) use github::onboarding;
 mod repository;
 mod webhook;
 

@@ -126,8 +126,12 @@ pub(super) async fn status(State(setup): State<Installation>) -> ApiResult {
         .read::<linear::Connection>("linear.json")
         .map_err(|_| storage_error())?
         .filter(|app| endpoint["base"] == app.base);
+    let github = setup
+        .read::<github::Connection>("github.json")
+        .map_err(|_| storage_error())?
+        .filter(|app| endpoint["base"] == app.base);
     Ok(Json(
-        json!({"mode":"setup","endpoint":endpoint,"teams":linear.map(|app|app.teams)}),
+        json!({"github":github.map(|app|app.summary()),"mode":"setup","endpoint":endpoint,"teams":linear.map(|app|app.teams)}),
     ))
 }
 

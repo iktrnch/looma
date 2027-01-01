@@ -1,5 +1,6 @@
 //! Private onboarding. A completed installation must never fall back to setup.
 mod endpoint;
+mod github;
 mod linear;
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
@@ -43,6 +44,7 @@ fn storage_error() -> ApiError {
 #[derive(Clone)]
 pub struct Installation {
     directory: PathBuf,
+    lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 fn present(path: &Path) -> Result<bool> {
@@ -74,7 +76,10 @@ impl Installation {
             "setup directory {} must be private and owned by the controller (0700)",
             directory.display()
         );
-        Ok(Self { directory })
+        Ok(Self {
+            directory,
+            lock: Default::default(),
+        })
     }
 
     fn write(&self, name: &str, contents: &[u8]) -> Result<()> {
@@ -169,8 +174,12 @@ impl Installation {
             .route("/api/setup", get(endpoint::status))
             .route("/api/setup/linear", post(linear::connect))
             .route("/api/setup/endpoint", post(endpoint::save))
-            .with_state(self.clone())
+            .route("/api/setup/github/manifest", post(github::manifest))
+            .route("/api/setup/github", post(github::connect))
             .layer(middleware::from_fn_with_state(token, authorize))
+            .route("/github/callback", get(github::callback))
+            .layer(middleware::from_fn_with_state(self.clone(), serialize))
+            .with_state(self.clone())
             .route(
                 "/webhook-guide",
                 get(|| async { include_str!("../docs/webhooks.md") }),
@@ -195,6 +204,26 @@ impl Installation {
     }
 }
 
+// Serialize setup mutations, including single-use GitHub callbacks.
+async fn serialize(
+    State(setup): State<Installation>,
+    request: Request<Body>,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let _guard = setup.lock.lock().await;
+    if setup.directory.join("complete").exists() {
+        return Err(StatusCode::GONE);
+    }
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    response
+        .headers_mut()
+        .insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+    Ok(response)
+}
+
 async fn authorize(
     State(token): State<String>,
     request: Request<Body>,
@@ -208,11 +237,7 @@ async fn authorize(
     if !bool::from(token.as_bytes().ct_eq(supplied)) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let mut response = next.run(request).await;
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-    Ok(response)
+    Ok(next.run(request).await)
 }
 
 #[cfg(test)]

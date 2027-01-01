@@ -1,3 +1,4 @@
+mod github;
 use gloo_net::http::Request;
 use leptos::{prelude::*, task::spawn_local};
 use serde_json::Value;
@@ -7,6 +8,7 @@ const STEPS: &[&str] = &[
     "Preparation",
     "Webhook endpoint",
     "Linear",
+    "GitHub",
 ];
 
 #[derive(Clone, Copy)]
@@ -14,6 +16,7 @@ struct Wizard {
     token: RwSignal<String>,
     endpoint: RwSignal<Value>,
     teams: RwSignal<Value>,
+    github: RwSignal<Value>,
     step: RwSignal<usize>,
     busy: RwSignal<bool>,
     error: RwSignal<String>,
@@ -103,7 +106,7 @@ fn access(w: Wizard) -> impl IntoView {
                 w.error.set("Enter the 64-character setup token.".into());
                 return
             }
-            w.submit("/api/setup",None,move |data| {w.endpoint.set(data["endpoint"].clone()); w.teams.set(data["teams"].clone()); w.go(resume().min(if data["endpoint"].is_null(){2}else{3}))});
+            w.submit("/api/setup",None,move |data| {w.endpoint.set(data["endpoint"].clone()); w.teams.set(data["teams"].clone()); w.github.set(data["github"].clone()); w.go(resume().min(if data["endpoint"].is_null(){2}else if data["teams"].is_null(){3}else{4}))});
         }>
           <label>"Setup token"<input type="password" required autocomplete="off" on:input=move |ev| w.token.set(event_target_value(&ev).trim().into())/></label>
           <details><summary>"Where do I find the token?"</summary>
@@ -144,7 +147,7 @@ fn endpoint(w: Wizard) -> impl IntoView {
             ev.prevent_default();
             w.submit("/api/setup/endpoint", Some(serde_json::json!({"base":input.get_untracked()})), move |saved|{
                 input.set(saved["base"].as_str().unwrap_or_default().to_owned());
-                if w.endpoint.get_untracked()!=saved { w.teams.set(Value::Null); }
+                if w.endpoint.get_untracked()!=saved { w.teams.set(Value::Null); w.github.set(Value::Null); }
                 w.endpoint.set(saved);
             });
         }>
@@ -199,6 +202,7 @@ fn linear(w: Wizard) -> impl IntoView {
         </form>
         {move ||w.teams.get().as_array().map(|teams|view!{
             <p>{format!("Connected. {} teams available.",teams.len())}</p>
+            <button disabled=move ||w.busy.get() on:click=move |_|w.go(4)>"Connect GitHub →"</button>
         })}
     }
 }
@@ -208,6 +212,7 @@ fn app() -> impl IntoView {
         token: RwSignal::new(String::new()),
         endpoint: RwSignal::new(Value::Null),
         teams: RwSignal::new(Value::Null),
+        github: RwSignal::new(Value::Null),
         step: RwSignal::new(0),
         busy: RwSignal::new(false),
         error: RwSignal::new(String::new()),
@@ -223,7 +228,8 @@ fn app() -> impl IntoView {
                 0=>access(w).into_any(),
                 1=>prepare().into_any(),
                 2=>endpoint(w).into_any(),
-                _=>linear(w).into_any(),
+                3=>linear(w).into_any(),
+                _=>github::page(w).into_any(),
             }}
             <p class="error" role="alert">{move ||w.error.get()}</p>
             <nav>
