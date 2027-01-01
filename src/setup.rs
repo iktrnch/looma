@@ -3,6 +3,7 @@ mod endpoint;
 mod github;
 mod linear;
 mod mappings;
+mod validation;
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Json, Router,
@@ -46,6 +47,7 @@ fn storage_error() -> ApiError {
 pub struct Installation {
     directory: PathBuf,
     lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    validated: std::sync::Arc<tokio::sync::Mutex<Option<String>>>,
 }
 
 fn present(path: &Path) -> Result<bool> {
@@ -80,6 +82,7 @@ impl Installation {
         Ok(Self {
             directory: directory.canonicalize()?,
             lock: Default::default(),
+            validated: Default::default(),
         })
     }
 
@@ -173,6 +176,7 @@ impl Installation {
         let token = self.token()?;
         Ok(Router::new()
             .route("/api/setup", get(endpoint::status))
+            .route("/api/setup/validate", post(validation::run))
             .route("/api/setup/mappings", post(mappings::save))
             .route("/api/setup/checks", post(mappings::checks))
             .route("/api/setup/linear", post(linear::connect))

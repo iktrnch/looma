@@ -43,6 +43,8 @@ struct Settings {
 pub(super) struct Draft {
     pub settings: String,
     pub key: String,
+    pub actor: String,
+    pub workspace: String,
 }
 
 pub(super) fn resolve(setup: &Installation, rows: &[Mapping]) -> Result<Draft, ApiError> {
@@ -116,6 +118,8 @@ pub(super) fn resolve(setup: &Installation, rows: &[Mapping]) -> Result<Draft, A
     Ok(Draft {
         settings,
         key: gh.credentials.pem,
+        actor: app.actor,
+        workspace: app.workspace,
     })
 }
 

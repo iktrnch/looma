@@ -98,7 +98,7 @@ pub(super) fn page(w: Wizard) -> impl IntoView {
             <button class="secondary" disabled=move ||w.busy.get()>"Add mapping"</button>
         </form>
         <button disabled=move ||w.busy.get()||rows.get().is_empty() on:click=move |_|{
-            w.submit("/api/setup/mappings",Some(json!(rows.get_untracked())),move |saved|{w.mappings.set(items(&saved).to_vec());});
-        }>"Save mappings"</button>
+            w.submit("/api/setup/mappings",Some(json!(rows.get_untracked())),move |saved|{w.mappings.set(items(&saved).to_vec());w.go(6);});
+        }>"Save and validate →"</button>
     }
 }

@@ -11,6 +11,7 @@ const STEPS: &[&str] = &[
     "Linear",
     "GitHub",
     "Repositories",
+    "Validation",
 ];
 
 #[derive(Clone, Copy)]
@@ -116,7 +117,7 @@ fn access(w: Wizard) -> impl IntoView {
                 w.error.set("Enter the 64-character setup token.".into());
                 return
             }
-            w.submit("/api/setup",None,move |data| {w.endpoint.set(data["endpoint"].clone()); w.teams.set(data["teams"].clone()); w.github.set(data["github"].clone()); w.mappings.set(items(&data["mappings"]).to_vec()); w.go(resume().min(if data["endpoint"].is_null(){2}else if data["teams"].is_null(){3}else if items(&data["github"]["repositories"]).is_empty(){4}else{5}))});
+            w.submit("/api/setup",None,move |data| {w.endpoint.set(data["endpoint"].clone()); w.teams.set(data["teams"].clone()); w.github.set(data["github"].clone()); w.mappings.set(items(&data["mappings"]).to_vec()); w.go(resume().min(if data["endpoint"].is_null(){2}else if data["teams"].is_null(){3}else if items(&data["github"]["repositories"]).is_empty(){4}else if items(&data["mappings"]).is_empty(){5}else{6}))});
         }>
           <label>"Setup token"<input type="password" required autocomplete="off" on:input=move |ev| w.token.set(event_target_value(&ev).trim().into())/></label>
           <details><summary>"Where do I find the token?"</summary>
@@ -217,6 +218,27 @@ fn linear(w: Wizard) -> impl IntoView {
     }
 }
 
+fn validate(w: Wizard) -> impl IntoView {
+    let report = RwSignal::new(Value::Null);
+    view! {
+        <h1>"Validate installation"</h1>
+        <p>"Looma will check access and create and remove a disposable Codex sandbox. This may take several minutes. No model turn will run."</p>
+        <button disabled=move ||w.busy.get() on:click=move |_|{
+            report.set(Value::Null);
+            w.submit("/api/setup/validate",Some(Value::Null),move |data|report.set(data));
+        }>{move ||if w.busy.get(){"Checking…"}else if report.get().is_null(){"Run checks"}else{"Retry checks"}}</button>
+        <div aria-live="polite">
+        {move ||report.get()["checks"].as_array().map(|checks| view!{
+            <dl>{checks.iter().map(|check|view!{
+                <dt>{string(&check["name"])}</dt>
+                <dd class:error=check["passed"].eq(&false)>{if check["passed"]==true{"Passed".into()}else{string(&check["remedy"])}}</dd>
+            }).collect_view()}</dl>
+        })}
+        </div>
+        <p>"After operations mode starts, verify signed Linear and GitHub deliveries through the public endpoint."</p>
+    }
+}
+
 fn app() -> impl IntoView {
     let w = Wizard {
         token: RwSignal::new(String::new()),
@@ -241,7 +263,8 @@ fn app() -> impl IntoView {
                 2=>endpoint(w).into_any(),
                 3=>linear(w).into_any(),
                 4=>github::page(w).into_any(),
-                _=>mappings::page(w).into_any(),
+                5=>mappings::page(w).into_any(),
+                _=>validate(w).into_any(),
             }}
             <p class="error" role="alert">{move ||w.error.get()}</p>
             <nav>
