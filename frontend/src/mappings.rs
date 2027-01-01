@@ -38,6 +38,7 @@ fn title(w: Wizard, row: &Value) -> String {
 }
 
 pub(super) fn page(w: Wizard) -> impl IntoView {
+    let workflow = RwSignal::new(vec![String::new(); 6]);
     let team = RwSignal::new(String::new());
     let project = RwSignal::new(String::new());
     let repo = RwSignal::new(String::new());
@@ -55,12 +56,25 @@ pub(super) fn page(w: Wizard) -> impl IntoView {
         <form on:submit=move |ev|{
             ev.prevent_default();
             let names=checks.get_untracked().lines().map(str::trim).filter(|s|!s.is_empty()).map(String::from).collect::<Vec<_>>();
-            let row=json!({"team":team.get_untracked(),"project":project.get_untracked(),"repository":repo.get_untracked(),"checks":names});
+            let row=json!({"team":team.get_untracked(),"project":project.get_untracked(),"repository":repo.get_untracked(),"checks":names,"states":{"todo":workflow.get_untracked()[0],"dev":workflow.get_untracked()[1],"review":workflow.get_untracked()[2],"blocked":workflow.get_untracked()[3],"terminal":[workflow.get_untracked()[4],workflow.get_untracked()[5]]}});
             rows.update(|v|v.push(row));
             w.error.set(String::new());
         }>
             <label>"Linear team"
-            <select required on:change=move |ev|{team.set(event_target_value(&ev));project.set(String::new())}>
+            <select required on:change=move |ev|{team.set(event_target_value(&ev));project.set(String::new());
+                let teams=w.teams.get_untracked();
+                let selected=find(&teams,&json!(team.get_untracked()));
+                let saved=rows.get_untracked().into_iter().find(|r|r["team"]==team.get_untracked());
+                let picks=["Todo","In Progress","In Review","Blocked","Done","Canceled"].iter().zip(["unstarted","started","started","started","completed","canceled"]).enumerate().map(|(i,(name,kind))|{
+                    if let Some(row)=&saved {
+                        let state=match i{0=>&row["states"]["todo"],1=>&row["states"]["dev"],2=>&row["states"]["review"],3=>&row["states"]["blocked"],_=>&row["states"]["terminal"][i-4]};
+                        if !state.is_null(){return string(state)}
+                    }
+                    let candidates=items(&selected["states"]).iter().filter(|s|s["type"]==kind).collect::<Vec<_>>();
+                    let named=candidates.iter().filter(|s|s["name"]==*name).collect::<Vec<_>>();
+                    if named.len()==1 {string(&named[0]["id"])}else if candidates.len()==1{string(&candidates[0]["id"])}else{String::new()}
+                }).collect();
+                workflow.set(picks);}>
                 <option value="">"Select team"</option>{options(&w.teams.get_untracked())}
             </select></label>
             {move ||{
@@ -71,6 +85,17 @@ pub(super) fn page(w: Wizard) -> impl IntoView {
                     <option value="">"Team default"</option>{options(&selected["projects"])}
                     </select></label>}
             }}
+            <fieldset><legend>"Confirm workflow states for this team"</legend>
+            {["Todo","In Progress","In Review","Blocked","Done","Canceled"].into_iter().zip(["unstarted","started","started","started","completed","canceled"]).enumerate().map(|(index,(label,kind))|view!{
+                <label>{label}<select required prop:value=move ||workflow.get()[index].clone() on:change=move |ev|workflow.update(|v|v[index]=event_target_value(&ev))>
+                    <option value="">"Select state"</option>
+                    {move ||{
+                        let teams=w.teams.get();
+                        items(&find(&teams,&json!(team.get()))["states"]).iter().filter(|s|s["type"]==kind).map(|s|view!{<option value=string(&s["id"]) selected=workflow.get()[index].eq(&string(&s["id"]))>{string(&s["name"])}</option>}).collect_view()
+                    }}
+                </select></label>
+            }).collect_view()}
+            </fieldset>
             <label>"GitHub repository and default branch"
             <select required disabled=move ||w.busy.get() on:change=move |ev|{
                 let name=event_target_value(&ev);

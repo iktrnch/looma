@@ -8,6 +8,8 @@ pub(super) struct Mapping {
     project: String,
     repository: String,
     checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    states: Option<crate::config::States>,
 }
 
 fn github(setup: &Installation) -> Result<github::Connection, ApiError> {
@@ -35,7 +37,7 @@ pub(super) async fn checks(
 
 #[derive(Serialize)]
 struct Settings {
-    linear: linear::Credentials,
+    linear: LinearConfig,
     github: GithubConfig,
     repositories: Vec<Repo>,
 }
@@ -56,6 +58,12 @@ pub(super) fn resolve(setup: &Installation, rows: &[Mapping]) -> Result<Draft, A
         .filter(|app| app.base == gh.base)
         .ok_or_else(|| invalid("Reconnect Linear for this webhook endpoint."))?;
     let mut repositories = vec![];
+    let mut config = LinearConfig {
+        client_id: app.credentials.client_id,
+        client_secret: app.credentials.client_secret,
+        webhook_secret: app.credentials.webhook_secret,
+        ..Default::default()
+    };
     for row in rows {
         let team = app
             .teams
@@ -65,17 +73,17 @@ pub(super) fn resolve(setup: &Installation, rows: &[Mapping]) -> Result<Draft, A
         if !row.project.is_empty() && !team.projects.iter().any(|p| p.id == row.project) {
             return Err(invalid("Select a project belonging to the selected team."));
         }
-        let pairs: Vec<_> = team
-            .states
-            .iter()
-            .map(|s| (s.name.clone(), s.id.clone()))
-            .collect();
-        LinearConfig::default().resolve(&pairs).map_err(|e| {
-            invalid(&format!(
-                "{}: {e}. Correct the team workflow and reconnect Linear.",
-                team.team.name
-            ))
-        })?;
+        if let Some(states) = &row.states
+            && let Some(previous) = config.team_states.insert(row.team.clone(), states.clone())
+            && previous != *states
+        {
+            return Err(invalid(
+                "Use the same workflow mapping for every row in a team.",
+            ));
+        }
+        config
+            .validate_team(&row.team, &team.states)
+            .map_err(|e| invalid(&e.to_string()))?;
         let mut candidates = gh
             .repositories
             .iter()
@@ -102,7 +110,7 @@ pub(super) fn resolve(setup: &Installation, rows: &[Mapping]) -> Result<Draft, A
         });
     }
     let settings = toml::to_string(&Settings {
-        linear: app.credentials,
+        linear: config,
         github: GithubConfig {
             app_id: gh.credentials.id,
             webhook_secret: gh.credentials.webhook_secret,
@@ -161,6 +169,49 @@ pub(super) mod tests {
         s.save("linear.json",&json!({"base":base,"credentials":{"client_id":"app","client_secret":"fixture","webhook_secret":"fixture"},"actor":"bot","workspace":"org","teams":[{"id":"team","name":"Example","projects":[{"id":"project","name":"Example"}],"states":states}]})).unwrap();
         s.save("github.json",&json!({"base":base,"credentials":{"id":42,"webhook_secret":"fixture","pem":"fixture"},"slug":"app","repositories":[{"full_name":"org/repo","default_branch":"trunk","installation_id":7}]})).unwrap();
         s
+    }
+
+    #[tokio::test]
+    async fn two_custom_workflows_preserve_ids_and_reject_wrong_categories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let setup = fixture(tmp.path());
+        let mut app = setup.read::<Value>("linear.json").unwrap().unwrap();
+        let mut teams = vec![];
+        let mut rows = vec![];
+        for team in ["alpha", "beta"] {
+            let mut data = app["teams"][0].clone();
+            data["id"] = json!(team);
+            let states=["unstarted","started","started","started","completed","canceled"].iter().enumerate().map(|(i,kind)|json!({"id":format!("{team}-{i}"),"name":format!("Custom {i}"),"type":kind})).collect::<Vec<_>>();
+            data["states"] = json!(states);
+            teams.push(data);
+            rows.push(json!({"team":team,"project":"","repository":"org/repo","checks":[],"states":{"todo":format!("{team}-0"),"dev":format!("{team}-1"),"review":format!("{team}-2"),"blocked":format!("{team}-3"),"terminal":[format!("{team}-4"),format!("{team}-5")]}}));
+        }
+        app["teams"] = json!(teams);
+        setup.save("linear.json", &app).unwrap();
+        let mappings = serde_json::from_value::<Vec<Mapping>>(json!(rows)).unwrap();
+        let draft = resolve(&setup, &mappings).unwrap();
+        let cfg = Config::parse(&draft.settings).unwrap();
+        for team in &teams {
+            let states =
+                serde_json::from_value::<Vec<crate::linear::WorkflowState>>(team["states"].clone())
+                    .unwrap();
+            let selected = cfg
+                .linear
+                .validate_team(team["id"].as_str().unwrap(), &states)
+                .unwrap();
+            assert_eq!(selected.todo, format!("{}-0", team["id"].as_str().unwrap()));
+        }
+        for (field, value) in [("dev", "alpha-0"), ("todo", "missing"), ("todo", "alpha-4")] {
+            let mut invalid = rows.clone();
+            invalid[0]["states"][field] = json!(value);
+            assert!(
+                resolve(
+                    &setup,
+                    &serde_json::from_value::<Vec<Mapping>>(json!(invalid)).unwrap()
+                )
+                .is_err()
+            );
+        }
     }
 
     #[tokio::test]

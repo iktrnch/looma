@@ -81,8 +81,7 @@ async fn database(path: &Path) -> Result<()> {
 
 async fn linear_mapping(client: &LinearClient, cfg: &Config, repo: &Repo) -> Result<()> {
     let states = client.workflow_states(&repo.linear_team_id).await?;
-    let pairs: Vec<_> = states.into_iter().map(|s| (s.name, s.id)).collect();
-    cfg.linear.resolve(&pairs)?;
+    cfg.linear.validate_team(&repo.linear_team_id, &states)?;
     if !repo.linear_project_id.is_empty() {
         let project = client.project(&repo.linear_project_id).await?;
         ensure!(

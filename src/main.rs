@@ -134,6 +134,10 @@ async fn doctor(
         .await?,
     );
     for r in &cfg.repositories {
+        cfg.linear.validate_team(
+            &r.linear_team_id,
+            &linear.workflow_states(&r.linear_team_id).await?,
+        )?;
         if r.required_checks.is_empty() {
             eprintln!(
                 "{}: no required CI checks configured. Independent review and human merge still required.",

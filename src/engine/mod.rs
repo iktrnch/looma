@@ -67,9 +67,11 @@ impl Engine {
                 let pairs = tracker.states(&r.linear_team_id).await?;
                 states.insert(
                     r.linear_team_id.clone(),
-                    cfg.linear.resolve(&pairs).with_context(|| {
-                        format!("mapping Linear statuses for {}", r.linear_team_id)
-                    })?,
+                    cfg.linear
+                        .resolve_team(&r.linear_team_id, &pairs)
+                        .with_context(|| {
+                            format!("mapping Linear statuses for {}", r.linear_team_id)
+                        })?,
                 );
             }
         }
