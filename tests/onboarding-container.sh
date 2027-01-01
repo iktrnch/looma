@@ -31,6 +31,7 @@ for path in webhooks/linear webhooks/github; do
 done
 docker exec "$name" test -s /var/lib/looma/setup/setup-token
 docker restart "$name" >/dev/null
+address="http://$(docker port "$name" 5662/tcp)"
 for attempt in {1..30}; do
     if [[ $(curl -s -o /dev/null -w '%{http_code}' "$address/api/setup") == 401 ]]; then break; fi
     sleep 1
