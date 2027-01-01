@@ -5,7 +5,7 @@ pub(super) fn manifest(base: &str) -> String {
     let data = json!({
         "schemaVersion":"1.0.0","distribution":"private",
         "developer":{"name":"Looma"},
-        "oauth":{"client_name":"Looma","client_uri":"https://github.com/iktrnch/looma","grant_types":["client_credentials"]},
+        "oauth":{"client_name":"Looma","client_uri":"https://github.com/iktrnch/looma","grant_types":["authorization_code","client_credentials"],"redirect_uris":["http://127.0.0.1:5662/linear/callback"]},
         "webhook":{"enabled":true,"url":format!("{base}/webhooks/linear"),"resourceTypes":["Issue","Comment","AgentSessionEvent"]}
     });
     let mut url = reqwest::Url::parse("https://linear.app/settings/api/applications/new").unwrap();
@@ -101,8 +101,19 @@ mod tests {
         let (key, value) = url.query_pairs().next().unwrap();
         assert_eq!(key, "manifest");
         let data: Value = serde_json::from_str(&value).unwrap();
+        assert_eq!(
+            data["oauth"]["redirect_uris"],
+            json!(["http://127.0.0.1:5662/linear/callback"])
+        );
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/linear-manifest.json"))
+                .unwrap();
+        assert_eq!(data, fixture);
         assert_eq!(data["distribution"], "private");
-        assert_eq!(data["oauth"]["grant_types"], json!(["client_credentials"]));
+        assert_eq!(
+            data["oauth"]["grant_types"],
+            json!(["authorization_code", "client_credentials"])
+        );
         assert_eq!(
             data["webhook"],
             json!({"enabled":true,"url":"https://hooks.example.com/webhooks/linear","resourceTypes":["Issue","Comment","AgentSessionEvent"]})
