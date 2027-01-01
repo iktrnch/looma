@@ -64,7 +64,7 @@ jobs:
           persist-credentials: false
       - name: Check installer and deployment fixtures
         run: |
-          bash -n install.sh tests/install.sh tests/onboarding-container.sh
+          for script in install.sh tests/install.sh tests/onboarding-container.sh; do bash -n "$script"; done
           bash tests/install.sh
           touch github-app.pem settings.toml
           docker compose -f compose.yml config --quiet
