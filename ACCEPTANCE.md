@@ -1,5 +1,24 @@
 # Looma acceptance
 
+## Guided installation acceptance
+
+**Release gate remains open.** The owner will run clean-host and live provider acceptance. The [installation guide](docs/onboarding.md) covers the setup and recovery steps. Earlier runtime proofs below cover individual components.
+
+Local checks on Arch Linux x86-64 used Rust 1.97.1, Trunk 0.22.2, Compose 5.8.1 and Chromium 159. The installed SBX CLI reported v0.57.0. Formatting, strict Clippy, release builds of the workspace and WASM wizard, installer fixtures and Compose configuration checks passed. The automated workspace run passed 296 tests with two opted out. Chromium completed the eight setup steps against fixture API responses. The private listener test used real loopback HTTP with a fixture validation result. It verified response delivery, token removal and persistent mode selection through two simulated starts.
+
+Record each live result below with the revision, UTC time, host and tool versions, expected and observed behavior and any sanitized evidence references. Keep tokens, private keys, payloads, full callback URLs and raw logs out of the record.
+
+| Pending owner check | Acceptance evidence |
+| --- | --- |
+| Fresh Ubuntu 24.04 x86-64 with KVM | Record kernel, Docker Engine, Compose, SBX client and daemon versions, image ID and revision. Run `bash install.sh`, re-login if required, reach private setup and repeat the command. Confirm no existing container, settings or data were replaced. |
+| Private onboarding | Confirm the public root, `/api/setup` and `/github/callback` return 404 during and after setup. Check that external clients cannot reach 5662. Test SSH forwarding, the private token challenge and the two manifest flows with disposable resources. |
+| Selection and validation | Map a team default and project override without copying IDs or editing TOML. Confirm a denied grant fails validation, restore access and retry. Verify the disposable worker disappears and no model turn occurs during setup. |
+| Operations and recovery | Confirm restart, successful startup checks, closed private listener and successful authentic signed deliveries from each provider. Restart again. Verify the same mappings, state and worker identity survive. |
+| Real work | With explicit allowance for model usage, delegate a small Todo issue, exercise clarification, verify a real Codex change and draft PR, CI or the intentional no-CI path, independent review and ready status. Have a human merge. Record the issue, PR, reviewed commit, final Linear state and sandbox deletion. |
+| Existing installation | On a disposable copy of a backed-up manual deployment, retain the original mounts and volume, use the new image, verify direct operations startup, saved jobs and repository routing. Repeat startup with the same state. |
+
+Resolve any failed checks and record the retest before release.
+
 ## Runtime compatibility
 
 The Docker REST proof used Docker Sandboxes v0.57.0 revision `9d19048e5ee8fb0caeefbb564ec858260a6ce6dc` (build `49778848696.1`), from the Ubuntu 24.04 amd64 package with SHA-256 `7179415fa8229c616911689676be06fc02939f40e89c3b0d3dfdf8e85ff3b6c1`. It was temporarily extracted on an Arch Linux x86-64 host exposing KVM, with Docker Engine 29.10.1 and Compose 5.8.1. Use Docker's documented supported Linux distribution for deployment.
@@ -10,12 +29,17 @@ An unprivileged Compose container reached the authenticated local daemon and cre
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features
-cargo build --release
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-features
+cargo build --locked --workspace --release
+(cd frontend && trunk build --locked --release)
+bash -n install.sh
+bash tests/install.sh
+docker compose -f compose.setup.yml config --quiet
+docker compose -f compose.yml config --quiet
 ```
 
-The standard suite excludes the three opt-in live tests. The mock suite uses local TCP/Unix listeners, fake external services, temporary SQLite and Git repositories. It covers draft publication before review, exact candidate binding, CI rework on one PR, GitHub App token caching and refresh, OAuth renewal, authenticated webhook routing, delegated Todo dispatch, threaded clarification, Linear feedback, session cancellation, restart recovery and shared quota resets. A scripted stdio peer exercises App Server turn recovery and dynamic tool calls. Run it in an environment that allows local listener binds.
+The standard suite excludes the two opt-in live tests. Installer fixtures use Bash, Python 3, jq and a temporary Unix socket. The mock suite uses local TCP/Unix listeners, fake external services, temporary SQLite and Git repositories. It covers draft publication before review, exact candidate binding, CI rework on one PR, GitHub App token caching and refresh, OAuth renewal, authenticated webhook routing, delegated Todo dispatch, threaded clarification, Linear feedback, session cancellation, restart recovery and shared quota resets. A scripted stdio peer exercises App Server turn recovery and dynamic tool calls. Run it in an environment that allows local listener binds.
 
 ## Opt-in live checks
 
@@ -24,7 +48,6 @@ Point the tests at a disposable, signed-in local sandbox daemon.
 ```sh
 export LOOMA_SANDBOX_TEST_SOCKET=/absolute/path/to/sandboxd.sock
 cargo test --test sandbox real_local_microvm_lifecycle -- --ignored
-cargo test --lib real_worker_transfers_and_publishes_only_git_objects -- --ignored
 ```
 
 The next test makes live model calls using the selected OpenAI credential in the daemon. It exercises developer writes, the progress tool, a read-only reviewer on the same checkout, and developer thread continuation after restarting the App Server and sandbox.

@@ -1,0 +1,59 @@
+# Guided installation
+
+Use a clean checkout of the revision you intend to test. The wizard writes the configuration for you. Keep the same checkout directory and Compose project name so that restarts use the same state volume.
+
+## Bootstrap the host
+
+Use a dedicated non-root user with sudo access on Ubuntu 24.04 LTS x86-64. Enable hardware or nested virtualization, load KVM and reserve at least 10 GiB on the home and Docker filesystems. You need permission to register and install apps in both services. Run from the checkout root.
+
+```sh
+bash install.sh
+```
+
+Review the prompts before installing packages, granting Docker and KVM access or changing daemon settings. Docker group membership grants root-equivalent access. If group membership changes, log out completely, sign in again and repeat the command. Both SBX client and daemon must be v0.57.0. Keep the balanced network policy or review your existing policy and allow the domains required by the Codex kit.
+
+For a headless host, once SBX is installed, pipe a Docker access token from a secret manager to `sbx login --username USER --password-stdin`. Skip the interactive Docker login if already signed in. For OpenAI choose the interactive API key prompt or run `sbx secret set openai`. Browser sign-in uses `sbx secret set openai --oauth`. Configure exactly one global OpenAI credential for automatic selection. Keep secrets out of shell arguments, logs and issue comments.
+
+The installer uses the local image `looma:local-onboarding` if present. Otherwise it builds that image. Set `LOOMA_IMAGE` to a specific compatible image before installation to override it. The installer preserves an existing container. On a remote host, run this on your own computer and leave it connected.
+
+```sh
+ssh -N -L 5662:127.0.0.1:5662 USER@HOST
+```
+
+Open <http://127.0.0.1:5662>. Read the setup token in a private terminal on the host and paste it into the wizard.
+
+```sh
+docker compose -f compose.setup.yml exec looma cat /var/lib/looma/setup/setup-token
+```
+
+## Connect the apps
+
+1. Follow the [Cloudflare Tunnel or Caddy guide](webhooks.md). Publish only the two webhook paths on port 5661. Keep 5662 private. Enter the public HTTPS origin with no path. DNS must resolve publicly. Delivery checks wait until operations mode.
+2. Select the intended workspace in Linear. Open the wizard’s [prefilled private app form](https://linear.app/developers/oauth-app-manifests), check the workspace, confirm creation and grant access to your teams. Copy the **client ID**, **client secret** and **webhook signing secret** into the wizard. Keep personal tokens out of this form. For an existing app, enable client credentials, grant `read`, `write`, `app:assignable` and `app:mentionable`, and subscribe to Issue, Comment and AgentSessionEvent at the displayed URL.
+3. Choose a GitHub organization login or leave it empty for your personal account. Prepare the [GitHub App manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest) and confirm creation within ten minutes. The callback goes to your browser’s loopback address. After seeing confirmation, close that tab and select **Refresh installations**. Open the installation link, grant access to selected repositories and refresh again. If using an existing app, check the [permissions and events](../README.md#3-connect-linear-and-github) and supply the App ID, private PEM and webhook secret. Looma discovers installation IDs.
+4. Select a team and repository. Leave the project at **Team default** to cover projectless issues and any project without an override. To override one project, select it and add a second mapping. Use each team and project combination once. The wizard uses each repository’s default branch. Teams need distinct **Todo**, **In Progress**, **In Review**, **Blocked**, **Done** and **Canceled** states.
+5. Select suggested check names or enter one per line. Suggestions use recent checks and statuses on the default branch. Verify that required checks also run on draft PRs. Leaving the field empty skips CI but retains independent review and human merge. Select **Add mapping** for each row, then **Save and validate**.
+6. Run the checks. The disposable sandbox runs `codex --version` without a model turn. Correct any reported problems and retry. Review and confirm the restart. Compose restarts the service automatically. Close the SSH forward and check for **Listening for webhooks** in the container logs. Verify authentic signed deliveries from both apps, then [delegate a test issue](../README.md#your-first-issue).
+
+## Recovery and upgrades
+
+- **Interrupted setup**. Reopen the local URL and enter the token again. Saved apps and mappings persist. If GitHub already created the app, refresh installations first. For an expired callback with no saved key, generate a new private key and webhook secret in that app and connect it as an existing app. After changing the public origin, update both apps and reconnect them.
+- **A check fails**. Confirm that the same host user can access KVM, the daemon socket and the pinned SBX binary. Check installation approvals, default branch access and Linear team grants. Retry to clean up an interrupted probe. Inspect any reported worker before manual intervention.
+- **Restart fails**. Run `docker compose -f compose.setup.yml ps -a` and `docker compose -f compose.setup.yml logs --tail 50 looma`. Correct the cause and use `docker compose -f compose.setup.yml start looma` if stopped. Setup stays disabled after confirmation. Restore a missing marker, settings or key from a consistent backup. Never remove the state volume to retry.
+- **Managed upgrade**. Stop the existing controller and back up the complete `looma-state` volume securely, including the database, Git repositories and private setup directory. Record the original image, UID, socket directory, executable path and any custom bindings. From the updated checkout, use the same project name and host account. Rebuild with a new tag or set `LOOMA_IMAGE` to the desired release. Restore any custom bindings before recreating the service.
+
+```sh
+docker compose -f compose.setup.yml stop looma
+# Take the backup before starting the new revision.
+export LOOMA_IMAGE=looma:local-upgrade
+docker build -t "$LOOMA_IMAGE" .
+export LOOMA_UID="$(id -u)"
+export LOOMA_SBX_BINARY="$(realpath "$(command -v sbx)")"
+export LOOMA_SANDBOX_SOCKET_DIR="$(dirname "$(sbx daemon status --json | jq -er .socket)")"
+docker compose -f compose.setup.yml up -d --force-recreate
+docker compose -f compose.setup.yml logs --tail 50 looma
+```
+
+For rollback, stop the controller and restore the matching image and volume backup together. For an existing manual deployment, keep its configuration, PEM mounts, volume and `compose.yml`. Follow the [manual upgrade guide](../README.md#upgrades). A valid legacy configuration selects operations mode directly.
+
+See the [release acceptance checklist](../ACCEPTANCE.md#guided-installation-acceptance) for the remaining live tests.

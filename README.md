@@ -19,7 +19,7 @@ Every trip back to a failed check or a review thread pulls you out of your next 
 
 ## Deploy
 
-Docker Compose pulls `ghcr.io/iktrnch/looma:latest` from GitHub Container Registry. Docker Sandboxes runs on the host.
+For a new installation, use the [guided setup](docs/onboarding.md). It builds from your checkout. The manual Compose workflow below uses `ghcr.io/iktrnch/looma:latest` by default. Docker Sandboxes runs on the host.
 
 **Before you start**, you’ll need a Linux x86-64 host with hardware virtualization, access to `/dev/kvm`, Docker Engine and Compose. You’ll also need an HTTPS endpoint for webhooks and permission to register apps in Linear and GitHub.
 
@@ -28,6 +28,10 @@ Docker Compose pulls `ghcr.io/iktrnch/looma:latest` from GitHub Container Regist
 On a fresh Ubuntu 24.04 x86-64 host with KVM, run `bash install.sh` from a dedicated checkout as a non-root user. Reserve at least 10 GiB on both the home and Docker filesystems. The installer uses Ubuntu packages for missing Docker dependencies and checks the pinned SBX package digest. It builds the local image unless you supply `LOOMA_IMAGE`. Log out and back in after group changes, then repeat the command.
 
 For a headless host, pipe a Docker access token from a secret manager into `sbx login --username USER --password-stdin` and choose the OpenAI API key prompt instead of browser OAuth. Keep setup private with `ssh -L 5662:127.0.0.1:5662 USER@HOST`. Open `http://127.0.0.1:5662` and read the token privately with `docker compose -f compose.setup.yml exec looma cat /var/lib/looma/setup/setup-token`. Do not publish this port. Existing installations should follow the upgrade instructions.
+
+Follow the [wizard walkthrough](docs/onboarding.md#connect-the-apps) through restart. Skip the manual setup below when using the wizard.
+
+## Manual deployment
 
 ### 1. Prepare the host
 
@@ -216,6 +220,8 @@ Use a registry tag or digest the daemon can pull. The pinned runtime cannot reso
 </details>
 
 ## Upgrades
+
+For a guided installation, use the [managed upgrade and recovery instructions](docs/onboarding.md#recovery-and-upgrades). The following steps apply to manual deployments.
 
 1. Stop Looma with `docker compose stop looma`. Back up the `looma-state` volume containing SQLite and the bare Git repositories before running the new image or its `doctor` command.
 2. Update [`compose.yml`](compose.yml) and the image together. Keep the Compose project name, state volume, repository keys and private files.
