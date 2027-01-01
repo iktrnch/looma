@@ -2,9 +2,9 @@
 
 ## Guided installation acceptance
 
-**Release gate remains open.** The owner will run clean-host and live provider acceptance. The [installation guide](docs/onboarding.md) covers the setup and recovery steps. Earlier runtime proofs below cover individual components.
+**Release gate remains open.** DEV-26 through DEV-29 and DEV-32 have implementation and automated coverage. DEV-31 adds image startup checks to CI and releases. DEV-30's live shell worker passed create, inspect, start, daemon restart and deletion, but the original missing-worker cause remains unresolved. See [the investigation record](docs/sandbox-investigation.md). No live provider app creation or model smoke request was performed during this rework. The owner will run clean-host and live provider acceptance. The [installation guide](docs/onboarding.md) covers the setup and recovery steps. Earlier runtime proofs below cover individual components.
 
-Local checks on Arch Linux x86-64 used Rust 1.97.1, Trunk 0.22.2, Compose 5.8.1 and Chromium 159. The installed SBX CLI reported v0.57.0. Formatting, strict Clippy, release builds of the workspace and WASM wizard, installer fixtures and Compose configuration checks passed. The automated workspace run passed 296 tests with two opted out. Chromium completed the eight setup steps against fixture API responses. The private listener test used real loopback HTTP with a fixture validation result. It verified response delivery, token removal and persistent mode selection through two simulated starts.
+Local checks on Arch Linux x86-64 used Rust 1.97.1, Trunk 0.22.2, Compose 5.8.1 and Chromium 159. The installed SBX CLI reported v0.57.0. Formatting, strict Clippy, release builds of the workspace and WASM wizard, installer fixtures and Compose configuration checks passed. The automated workspace run passed 298 tests with two opted out. Chromium completed the eight setup steps against fixture API responses. The private listener test used real loopback HTTP with a fixture validation result. It verified response delivery, token removal and persistent mode selection through two simulated starts.
 
 Record each live result below with the revision, UTC time, host and tool versions, expected and observed behavior and any sanitized evidence references. Keep tokens, private keys, payloads, full callback URLs and raw logs out of the record.
 

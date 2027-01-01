@@ -247,7 +247,7 @@ cargo test --locked --all-features
 cargo build --locked --release
 ```
 
-CI runs lint, tests and the release build in parallel on pull requests, merge groups and pushes to `main`. Each job restores its own Rust dependency cache. Only `main` saves caches. The `test` check requires all three jobs to pass.
+CI runs lint, tests and the release build in parallel on pull requests, merge groups and pushes to `main`. Each job restores its own Rust dependency cache. Only `main` saves caches. The `test` check requires all three Rust jobs and the onboarding image job to pass. Onboarding checks installer fixtures and both Compose files, builds the locked WASM frontend inside the actual image, then tests private setup startup, authentication, assets and restart without provider credentials or an SBX daemon. Release publishing repeats the same image smoke test.
 
 To publish a controller image, update the package version in `Cargo.toml` and `Cargo.lock`, commit both files and push a matching tag such as `v0.2.10`. The release workflow checks the tag, runs CI on that commit and verifies the packaged binary with `--version`. It publishes the same Linux x86-64 image to `ghcr.io/iktrnch/looma` under `v0.2.10`, `0.2.10`, `sha-<short commit>` and `latest`. Each successful release moves `latest`, including releases from older commits.
 
