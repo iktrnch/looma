@@ -22,7 +22,7 @@ done
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-cp install.sh compose.yml compose.manual.yml "$tmp/"
+cp install.sh compose.yml "$tmp/"
 cd "$tmp"
 source ./install.sh
 # Exercise fresh deployment with fixture tools and a disposable socket.
@@ -87,8 +87,20 @@ SBX
     ); then exit 1; fi
     [[ ! -e compose.yml && ! -e deployed && ! -e .env ]]
     grep -q "Cannot download compose.yml from GitHub main" download-failure
+    cat > invalid-compose.yml <<'COMPOSE'
+services:
+  looma:
+    image: example.invalid/fixture
+    ports:
+      - "127.0.0.1:5662:5662"
+    secrets:
+      - legacy-key
+secrets:
+  legacy-key:
+    file: ./github-app.pem
+COMPOSE
     if (
-        curl() { cp compose.manual.yml "${!#}"; }
+        curl() { cp invalid-compose.yml "${!#}"; }
         main > invalid-compose 2>&1
     ); then exit 1; fi
     [[ ! -e compose.yml && ! -e deployed && ! -e .env ]]

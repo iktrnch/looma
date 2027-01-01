@@ -31,98 +31,6 @@ The installer detects Docker sign-in and network-policy status and starts authen
 
 Follow the [wizard walkthrough](docs/onboarding.md#connect-the-apps) through restart. Skip the manual setup below when using the wizard.
 
-## Manual deployment
-
-### 1. Prepare the host
-
-[Install Docker Sandboxes](https://docs.docker.com/sandboxes-cli/install/) and pin `docker-sbx` to [v0.57.0](https://github.com/docker/sbx-releases/releases/tag/v0.57.0). Looma uses the experimental local API and `sbx exec -i`. Run the following as a dedicated user with KVM access on a fresh host.
-
-```sh
-sbx login
-sbx settings set platform.allowExperimentalFeatures true
-sbx settings set feature.runtime-backend true
-sbx settings set ssh.agentForwardingEnabled false
-sbx settings set skills.defaultMode off
-sbx daemon restart
-sbx daemon status --json
-sbx policy init balanced
-sbx secret set openai --oauth
-```
-
-Check that both client and daemon report v0.57.0. Complete Docker’s network policy prompts and approve the OpenAI domains requested by the kit. To use an API key, replace the last command with `sbx secret set openai`. Keep that credential in [Docker Sandboxes](https://docs.docker.com/sandboxes-cli/agents/codex/).
-
-### 2. Get the deployment files
-
-In a new, private directory, fetch [`compose.manual.yml`](compose.manual.yml) and [`looma.example.toml`](looma.example.toml). Run the remaining commands from that directory.
-
-```sh
-curl -fsSLO https://raw.githubusercontent.com/iktrnch/looma/main/compose.manual.yml
-curl -fsSLO https://raw.githubusercontent.com/iktrnch/looma/main/looma.example.toml
-cp -n looma.example.toml settings.toml
-chmod 600 settings.toml
-```
-
-### 3. Connect Linear and GitHub
-
-Follow the [Cloudflare Tunnel or Caddy guide](docs/webhooks.md). Forward both paths below through your HTTPS proxy to `http://127.0.0.1:5661`. A proxy on the same Compose network can use `http://looma:5661`. Preserve the request body and signature headers.
-
-| App | Public webhook URL | Events |
-| --- | --- | --- |
-| Linear | `https://<your-host>/webhooks/linear` | Issues, issue comments, agent sessions |
-| GitHub | `https://<your-host>/webhooks/github` | Issue comment, pull request, pull request review, pull request review comment, check run, check suite, status |
-
-**[Linear OAuth app](https://linear.app/developers/agents)**
-
-1. As a workspace admin, create an app named Looma and enable [client credentials tokens](https://linear.app/developers/oauth-2-0-authentication#client-credentials-tokens).
-2. Give the app access to the teams you want it to work with. Looma requests `read`, `write`, `app:assignable` and `app:mentionable`.
-3. Configure the [webhook](https://linear.app/developers/webhooks) above. Save the client ID, client secret and webhook signing secret.
-
-**[GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/choosing-permissions-for-a-github-app)**
-
-1. Create an app, set the webhook URL and choose a webhook secret. Grant **read and write** access to Contents, Issues and Pull requests, plus **read** access to Checks and Commit statuses.
-2. Install the app on the repositories you want Looma to work on. Record the numeric **App ID** and the **installation ID** from each installation’s settings URL.
-3. Generate a private key. Save it as `github-app.pem` beside `compose.manual.yml` and run `chmod 600 github-app.pem`. Compose mounts it read-only.
-
-### 4. Map a Linear project to a repository
-
-Edit `settings.toml` with your own credentials, IDs and check names. Keep this file and the PEM out of source control.
-
-```toml
-[linear]
-client_id = "REPLACE_WITH_LINEAR_CLIENT_ID"
-client_secret = "REPLACE_WITH_LINEAR_CLIENT_SECRET"
-webhook_secret = "REPLACE_WITH_LINEAR_SIGNING_SECRET"
-
-[github]
-app_id = 123456
-webhook_secret = "REPLACE_WITH_GITHUB_WEBHOOK_SECRET"
-
-[[repositories]]
-linear_team_id = "REPLACE_WITH_LINEAR_TEAM_ID"
-linear_project_id = "REPLACE_WITH_LINEAR_PROJECT_ID"
-github_repo = "your-org/your-repository"
-installation_id = 12345678
-required_checks = ["test"]
-```
-
-> [!IMPORTANT]
-> For a repository without CI, set `required_checks = []`. Looma still verifies mergeability, requires independent review and waits for a human to merge. Otherwise, use the exact check names GitHub reports for each **draft** PR commit. If CI only runs when a PR is ready for review, Looma will wait for a check that never starts. Enable draft PRs and configure branch protection before delegating work.
-
-Looma expects `main` and the Linear statuses **Todo**, **In Progress**, **In Review**, **Blocked**, **Done** and **Canceled**. If your workflow differs, [override those values](#configuration) before starting. Check the host overrides there too if your daemon user has a UID other than 1000.
-
-### 5. Start Looma
-
-```sh
-docker compose -f compose.manual.yml pull
-docker compose -f compose.manual.yml up -d
-docker compose -f compose.manual.yml logs -f looma
-```
-
-Look for **Listening for webhooks**. Every startup checks the configuration, database, sandbox daemon, OpenAI credential, Linear mappings and GitHub access before accepting work. A failed check exits the controller.
-
-> [!TIP]
-> Run `docker compose -f compose.manual.yml run --rm looma doctor` to diagnose startup without dispatching work. It can apply database migrations. If you’re upgrading, [back up your state first](#upgrades).
-
 ## Your first issue
 
 Pick a small bug and describe how to verify the fix. Here’s a sample issue for a search page.
@@ -186,14 +94,13 @@ Set `model` and `reasoning_effort` under `[codex]` to apply them to both roles. 
 <details>
 <summary><strong>Host paths, networking and image tags</strong></summary>
 
-Set these in the deployment directory’s `.env` or the shell running Compose. Recreate the container with `docker compose -f compose.manual.yml up -d --force-recreate` after changing mounts or settings.
+Set these in the deployment directory’s `.env` or the shell running Compose. Recreate the container with `docker compose up -d --force-recreate` after changing mounts or settings.
 
 | Variable | When to set it |
 | --- | --- |
 | `LOOMA_UID` | The daemon socket owner differs from UID 1000. Give that UID read access to both private files and keep it stable for the state volume. |
 | `LOOMA_SANDBOX_SOCKET_DIR` | The socket directory from `sbx daemon status --json` differs from `$HOME/.local/state/sandboxes/sandboxes/sandboxd`. Mount the directory so socket replacement remains visible. If the filename differs, also update `sandbox.socket` inside the container. |
 | `LOOMA_SBX_BINARY` | The host executable is outside `/usr/bin/sbx`. Use its absolute path. |
-| `LOOMA_GITHUB_PRIVATE_KEY` | The host PEM is outside `./github-app.pem`. The container path stays the same. |
 | `LOOMA_WEBHOOK_HOST`, `LOOMA_WEBHOOK_PORT` | The proxy needs a different host binding from `127.0.0.1:5661`. |
 | `LOOMA_WEBHOOK_CONTAINER_PORT` | You changed the port in `service.listen`. Match that port here. |
 | `LOOMA_IMAGE` | Pin a version or digest instead of pulling `ghcr.io/iktrnch/looma:latest`. |
@@ -221,11 +128,11 @@ Use a registry tag or digest the daemon can pull. The pinned runtime cannot reso
 
 ## Upgrades
 
-For a guided installation, use the [managed upgrade and recovery instructions](docs/onboarding.md#recovery-and-upgrades). The following steps apply to manual deployments.
+For a guided installation, use the [managed upgrade and recovery instructions](docs/onboarding.md#recovery-and-upgrades). For an existing manual deployment, preserve its original configuration and mounts.
 
-1. Stop Looma with `docker compose -f compose.manual.yml stop looma`. Back up the `looma-state` volume containing SQLite and the bare Git repositories before running the new image or its `doctor` command.
-2. Update [`compose.manual.yml`](compose.manual.yml) and the image together. Keep the Compose project name, state volume, repository keys and private files.
-3. Run `docker compose -f compose.manual.yml pull && docker compose -f compose.manual.yml up -d` and check `docker compose -f compose.manual.yml logs -f looma`.
+1. Stop Looma with `docker compose stop looma`. Back up the `looma-state` volume containing SQLite and the bare Git repositories before running the new image or its `doctor` command.
+2. Update the image while retaining your existing deployment file. Keep the Compose project name, state volume, repository keys and private files.
+3. Run `docker compose pull && docker compose up -d` and check `docker compose logs -f looma`.
 
 <details>
 <summary><strong>Migrating an older installation</strong></summary>

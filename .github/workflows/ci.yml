@@ -66,10 +66,7 @@ jobs:
         run: |
           for script in install.sh tests/install.sh tests/onboarding-container.sh; do bash -n "$script"; done
           bash tests/install.sh
-          touch github-app.pem settings.toml
           docker compose -f compose.yml config --quiet
-          docker compose -f compose.manual.yml config --quiet
-          docker compose -f compose.setup.yml config --quiet
       - name: Build and test the actual onboarding image
         run: |
           docker build --cache-from ghcr.io/iktrnch/looma:latest -t looma:onboarding-ci .
