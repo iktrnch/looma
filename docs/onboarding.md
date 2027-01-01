@@ -1,12 +1,13 @@
 # Guided installation
 
-Use a clean checkout of the revision you intend to test. The wizard writes the configuration for you. Keep the same checkout directory and Compose project name so that restarts use the same state volume.
+Download the published installer into a new private directory. Review the script before running it. The wizard writes the configuration for you. Keep the same checkout directory and Compose project name so that restarts use the same state volume.
 
 ## Bootstrap the host
 
-Use a dedicated non-root user with sudo access on Ubuntu 24.04 LTS x86-64. Enable hardware or nested virtualization, load KVM and reserve at least 10 GiB on the home and Docker filesystems. You need permission to register and install apps in both services. Run from the checkout root.
+Use a dedicated non-root user with sudo access on Ubuntu 24.04 LTS x86-64. Enable hardware or nested virtualization, load KVM and reserve at least 10 GiB on the home and Docker filesystems. You need permission to register and install apps in both services. Run from the installation directory.
 
 ```sh
+curl --proto '=https' --proto-redir '=https' -fL https://github.com/iktrnch/looma/releases/latest/download/install.sh -o install.sh
 bash install.sh
 ```
 
@@ -14,7 +15,7 @@ Review the prompts before installing packages, granting Docker and KVM access or
 
 For a headless host, once SBX is installed, pipe a Docker access token from a secret manager to `sbx login --username USER --password-stdin`. Skip the interactive Docker login if already signed in. For OpenAI choose the interactive API key prompt or run `sbx secret set openai`. Browser sign-in uses `sbx secret set openai --oauth`. Configure exactly one global OpenAI credential for automatic selection. Keep secrets out of shell arguments, logs and issue comments.
 
-The installer uses the local image `looma:local-onboarding` if present. Otherwise it builds that image. Set `LOOMA_IMAGE` to a specific compatible image before installation to override it. The installer preserves an existing container. On a remote host, run this on your own computer and leave it connected.
+The installer downloads the published Compose asset and explicitly pulls `ghcr.io/iktrnch/looma:latest`. A failed pull stops deployment, even if an older image is cached. Repeat execution preserves existing containers. On a remote host, run this on your own computer and leave it connected.
 
 ```sh
 ssh -N -L 5662:127.0.0.1:5662 USER@HOST

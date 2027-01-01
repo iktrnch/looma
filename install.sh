@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run as the dedicated controller user from the Looma checkout.
+# Run as the dedicated controller user from a private installation directory.
 set -euo pipefail
 set +x
 umask 077
@@ -112,15 +112,13 @@ SETTINGS
 }
 
 deploy() {
-    local socket image attempt
+    local socket attempt
     socket=$(sbx daemon status --json | jq -er '.socket')
     [[ -S $socket && -w $socket && ${socket##*/} == sandboxd.sock ]] ||
         fail "Check the local sandboxd.sock path and permissions."
-    image=${LOOMA_IMAGE:-looma:local-onboarding}
-    if [[ -z ${LOOMA_IMAGE:-} ]] && ! docker image inspect "$image" >/dev/null 2>&1; then
-        docker build -t "$image" .
-    fi
-    export LOOMA_IMAGE="$image" LOOMA_UID="$UID" LOOMA_SANDBOX_SOCKET_DIR="${socket%/*}"
+    docker pull ghcr.io/iktrnch/looma:latest ||
+        fail "Cannot pull ghcr.io/iktrnch/looma:latest. Check network and registry access, then retry."
+    export LOOMA_IMAGE=ghcr.io/iktrnch/looma:latest LOOMA_UID="$UID" LOOMA_SANDBOX_SOCKET_DIR="${socket%/*}"
     LOOMA_SBX_BINARY=$(realpath "$(command -v sbx)")
     export LOOMA_SBX_BINARY
     docker compose -f compose.setup.yml up -d --no-recreate
@@ -140,11 +138,11 @@ main() {
     cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
     . /etc/os-release
     platform "${ID:-}" "${VERSION_ID:-}" "$(uname -m)"
-    [[ -f compose.setup.yml ]] || fail "Run from a complete Looma checkout."
+
     [[ ! -e settings.toml && ! -e github-app.pem && ! -e .env ]] ||
         fail "Existing installation files detected. Use the upgrade instructions and keep your state volume."
     local existing
-    if docker compose version >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    if [[ -f compose.setup.yml ]] && docker compose version >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
         existing=$(docker compose -f compose.setup.yml ps --all --quiet looma)
         if [[ -n $existing ]]; then
             echo "Existing Looma container preserved. Check docker compose -f compose.setup.yml ps."
@@ -153,6 +151,17 @@ main() {
     fi
     dependencies
     permissions
+    if [[ ! -e compose.setup.yml ]]; then
+        local asset
+        asset=$(mktemp .compose.setup.XXXXXXXX)
+        if ! curl --proto '=https' --proto-redir '=https' -fsSL \
+            https://github.com/iktrnch/looma/releases/latest/download/compose.setup.yml -o "$asset"; then
+            rm -f "$asset"
+            fail "Cannot download the published deployment file. Check release availability and retry."
+        fi
+        docker compose -f "$asset" config --quiet || fail "Invalid release deployment file."
+        mv "$asset" compose.setup.yml
+    fi
     configure_sbx
     deploy
 }
