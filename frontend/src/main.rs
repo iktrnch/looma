@@ -2,12 +2,18 @@ use gloo_net::http::Request;
 use leptos::{prelude::*, task::spawn_local};
 use serde_json::Value;
 
-const STEPS: &[&str] = &["Private access", "Preparation", "Webhook endpoint"];
+const STEPS: &[&str] = &[
+    "Private access",
+    "Preparation",
+    "Webhook endpoint",
+    "Linear",
+];
 
 #[derive(Clone, Copy)]
 struct Wizard {
     token: RwSignal<String>,
     endpoint: RwSignal<Value>,
+    teams: RwSignal<Value>,
     step: RwSignal<usize>,
     busy: RwSignal<bool>,
     error: RwSignal<String>,
@@ -97,7 +103,7 @@ fn access(w: Wizard) -> impl IntoView {
                 w.error.set("Enter the 64-character setup token.".into());
                 return
             }
-            w.submit("/api/setup",None,move |data| {w.endpoint.set(data["endpoint"].clone()); w.go(resume())});
+            w.submit("/api/setup",None,move |data| {w.endpoint.set(data["endpoint"].clone()); w.teams.set(data["teams"].clone()); w.go(resume().min(if data["endpoint"].is_null(){2}else{3}))});
         }>
           <label>"Setup token"<input type="password" required autocomplete="off" on:input=move |ev| w.token.set(event_target_value(&ev).trim().into())/></label>
           <details><summary>"Where do I find the token?"</summary>
@@ -138,6 +144,7 @@ fn endpoint(w: Wizard) -> impl IntoView {
             ev.prevent_default();
             w.submit("/api/setup/endpoint", Some(serde_json::json!({"base":input.get_untracked()})), move |saved|{
                 input.set(saved["base"].as_str().unwrap_or_default().to_owned());
+                if w.endpoint.get_untracked()!=saved { w.teams.set(Value::Null); }
                 w.endpoint.set(saved);
             });
         }>
@@ -156,8 +163,43 @@ fn endpoint(w: Wizard) -> impl IntoView {
                     <dt>"GitHub"</dt><dd><code>{saved["github"].as_str().unwrap_or_default().to_owned()}</code></dd>
                 </dl>
                 <p>"Address saved. Verify delivery in both apps after Looma starts in operations mode."</p>
+                <button disabled=move ||w.busy.get() on:click=move |_|w.go(3)>"Connect Linear →"</button>
             })
         }}
+    }
+}
+
+fn field(label: &'static str, value: RwSignal<String>, kind: &'static str) -> impl IntoView {
+    view! {<label>{label}<input type=kind required autocomplete="off" prop:value=move ||value.get() on:input=move |ev|value.set(event_target_value(&ev))/></label>}
+}
+
+fn linear(w: Wizard) -> impl IntoView {
+    let id = RwSignal::new(String::new());
+    let secret = RwSignal::new(String::new());
+    let signing = RwSignal::new(String::new());
+    let endpoint = w.endpoint.get_untracked();
+    view! {
+        <h1>"Connect Linear"</h1>
+        <p>"Select your workspace in Linear. Open the prefilled form, verify the workspace and confirm creation."</p>
+        <p><a target="_blank" rel="noreferrer" href=endpoint["manifest"].as_str().unwrap_or_default().to_owned()>"Create a private Linear app ↗"</a></p>
+        <details><summary>"Already have an app?"</summary>
+        <p>"Use its credentials below. Enable client credentials and subscribe to Issue, Comment and AgentSessionEvent at "</p>
+        <code>{endpoint["linear"].as_str().unwrap_or_default().to_owned()}</code></details>
+        <form on:submit=move |ev|{
+            ev.prevent_default();
+            w.submit("/api/setup/linear", Some(serde_json::json!({"client_id":id.get_untracked().trim(),"client_secret":secret.get_untracked().trim(),"webhook_secret":signing.get_untracked().trim()})), move |teams|{
+                w.teams.set(teams);
+                secret.set(String::new());signing.set(String::new());
+            });
+        }>
+        {field("Client ID",id,"text")}
+        {field("Client secret",secret,"password")}
+        {field("Webhook signing secret",signing,"password")}
+        <button disabled=move ||w.busy.get()>{move ||if w.busy.get(){"Checking access…"}else{"Connect app"}}</button>
+        </form>
+        {move ||w.teams.get().as_array().map(|teams|view!{
+            <p>{format!("Connected. {} teams available.",teams.len())}</p>
+        })}
     }
 }
 
@@ -165,6 +207,7 @@ fn app() -> impl IntoView {
     let w = Wizard {
         token: RwSignal::new(String::new()),
         endpoint: RwSignal::new(Value::Null),
+        teams: RwSignal::new(Value::Null),
         step: RwSignal::new(0),
         busy: RwSignal::new(false),
         error: RwSignal::new(String::new()),
@@ -179,7 +222,8 @@ fn app() -> impl IntoView {
             {move ||match w.step.get(){
                 0=>access(w).into_any(),
                 1=>prepare().into_any(),
-                _=>endpoint(w).into_any(),
+                2=>endpoint(w).into_any(),
+                _=>linear(w).into_any(),
             }}
             <p class="error" role="alert">{move ||w.error.get()}</p>
             <nav>

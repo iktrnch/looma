@@ -1,5 +1,6 @@
 //! Private onboarding. A completed installation must never fall back to setup.
 mod endpoint;
+mod linear;
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Json, Router,
@@ -10,6 +11,7 @@ use axum::{
     response::Response,
     routing::{get, post},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
@@ -86,6 +88,23 @@ impl Installation {
         Ok(())
     }
 
+    fn save(&self, name: &str, data: &impl Serialize) -> Result<()> {
+        self.write(name, &serde_json::to_vec(data)?)
+    }
+
+    fn read<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
+        let path = self.directory.join(name);
+        if !present(&path)? {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::from_slice(&fs::read(path)?)?))
+    }
+
+    fn base(&self) -> Result<String, ApiError> {
+        fs::read_to_string(self.directory.join("webhook-origin"))
+            .map_err(|_| invalid("Save the public endpoint first."))
+    }
+
     pub fn stage(&self, settings: &str, key: &[u8]) -> Result<()> {
         ensure!(
             !present(&self.directory.join("complete"))?,
@@ -148,6 +167,7 @@ impl Installation {
         let token = self.token()?;
         Ok(Router::new()
             .route("/api/setup", get(endpoint::status))
+            .route("/api/setup/linear", post(linear::connect))
             .route("/api/setup/endpoint", post(endpoint::save))
             .with_state(self.clone())
             .layer(middleware::from_fn_with_state(token, authorize))

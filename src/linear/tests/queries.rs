@@ -261,3 +261,30 @@ async fn issue_lookup_reports_transport_failure_when_peer_disconnects() {
         "{outcome:?}"
     );
 }
+
+#[tokio::test]
+async fn onboarding_paginates_accessible_teams_and_projects() {
+    let server = MockServer::start().await;
+    let c = client(&server);
+    for (cursor, more) in [(None, true), (Some("next"), false)] {
+        let nodes = json!([{"id":if more{"a"}else{"b"},"name":"Team"}]);
+        let data = if more {
+            next_page(nodes, Some("next"))
+        } else {
+            page(nodes)
+        };
+        for (operation_name, value) in [
+            ("SetupTeams", data.clone()),
+            ("SetupProjects", json!({"page":data})),
+        ] {
+            operation(operation_name)
+                .and(body_partial_json(json!({"variables":{"after":cursor}})))
+                .respond_with(result(value))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+    }
+    assert_eq!(c.teams().await.unwrap()[1].id, "b");
+    assert_eq!(c.projects("a").await.unwrap().len(), 2);
+}

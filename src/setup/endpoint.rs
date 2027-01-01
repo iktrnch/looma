@@ -75,7 +75,7 @@ fn origin(raw: &str) -> Result<Url, &'static str> {
 }
 
 fn urls(base: &str) -> Value {
-    json!({"base":base,"linear":format!("{base}/webhooks/linear"),"github":format!("{base}/webhooks/github")})
+    json!({"base":base,"linear":format!("{base}/webhooks/linear"),"github":format!("{base}/webhooks/github"),"manifest":linear::manifest(base)})
 }
 
 pub(super) async fn save(
@@ -122,7 +122,13 @@ pub(super) async fn status(State(setup): State<Installation>) -> ApiResult {
     } else {
         Value::Null
     };
-    Ok(Json(json!({"mode":"setup","endpoint":endpoint})))
+    let linear = setup
+        .read::<linear::Connection>("linear.json")
+        .map_err(|_| storage_error())?
+        .filter(|app| endpoint["base"] == app.base);
+    Ok(Json(
+        json!({"mode":"setup","endpoint":endpoint,"teams":linear.map(|app|app.teams)}),
+    ))
 }
 
 #[cfg(test)]
