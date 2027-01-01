@@ -144,6 +144,42 @@ mod tests {
     use super::*;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
     #[tokio::test]
+    async fn webhook_configuration_requires_expected_url_and_secure_json() {
+        let server = MockServer::start().await;
+        for (priority, url, encoding, tls) in [
+            (1, "https://wrong.example", "json", "0"),
+            (2, "https://hooks.example/webhooks/github", "form", "0"),
+            (3, "https://hooks.example/webhooks/github", "json", "1"),
+            (4, "https://hooks.example/webhooks/github", "json", "0"),
+        ] {
+            Mock::given(path("/app/hook/config"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(
+                        json!({"url":url,"content_type":encoding,"insecure_ssl":tls}),
+                    ),
+                )
+                .with_priority(priority)
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        for passed in [false, false, false, true] {
+            assert_eq!(
+                webhook(
+                    1,
+                    include_bytes!("../../../tests/fixtures/github-app-test.pem"),
+                    &server.uri(),
+                    "https://hooks.example/webhooks/github"
+                )
+                .await
+                .is_ok(),
+                passed
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn discovers_granted_installations_and_branches() {
         let server = MockServer::start().await;
         for (route, data) in [
