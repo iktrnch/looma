@@ -48,6 +48,7 @@ pub struct Installation {
     directory: PathBuf,
     lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     validated: std::sync::Arc<tokio::sync::Mutex<Option<String>>>,
+    shutdown: tokio_util::sync::CancellationToken,
 }
 
 fn present(path: &Path) -> Result<bool> {
@@ -83,6 +84,7 @@ impl Installation {
             directory: directory.canonicalize()?,
             lock: Default::default(),
             validated: Default::default(),
+            shutdown: Default::default(),
         })
     }
 
@@ -151,6 +153,10 @@ impl Installation {
     }
 
     fn token(&self) -> Result<String> {
+        ensure!(
+            !present(&self.directory.join("complete"))?,
+            "setup already completed"
+        );
         let path = self.directory.join("setup-token");
         if !present(&path)? {
             let token = format!(
@@ -177,6 +183,7 @@ impl Installation {
         Ok(Router::new()
             .route("/api/setup", get(endpoint::status))
             .route("/api/setup/validate", post(validation::run))
+            .route("/api/setup/finish", post(finish))
             .route("/api/setup/mappings", post(mappings::save))
             .route("/api/setup/checks", post(mappings::checks))
             .route("/api/setup/linear", post(linear::connect))
@@ -206,9 +213,49 @@ impl Installation {
         let host = if container { "0.0.0.0" } else { "127.0.0.1" };
         let listener = tokio::net::TcpListener::bind((host, 5662)).await?;
         tracing::info!(token_file=%self.directory.join("setup-token").display(),"Private setup on port 5662");
-        axum::serve(listener, app).await?;
+        axum::serve(listener, app)
+            .with_graceful_shutdown(self.shutdown.cancelled_owned())
+            .await?;
         Ok(())
     }
+}
+
+#[derive(Deserialize)]
+struct Confirmation {
+    restart: bool,
+}
+
+async fn finish(State(setup): State<Installation>, Json(input): Json<Confirmation>) -> ApiResult {
+    if !input.restart {
+        return Err(invalid("Confirm the restart to finish setup."));
+    }
+    let (_, fingerprint) = validation::staged(&setup)?;
+    if setup.validated.lock().await.as_ref() != Some(&fingerprint) {
+        return Err(invalid("Run validation again before restarting."));
+    }
+    // Staged files are already synced. Only this atomic rename makes them visible to startup.
+    setup
+        .write("complete", b"managed")
+        .map_err(|_| storage_error())?;
+    setup.shutdown.cancel();
+    for name in [
+        "setup-token",
+        "linear.json",
+        "github.json",
+        "github-pending.json",
+        "mappings.json",
+        "webhook-origin",
+    ] {
+        if let Err(error) = fs::remove_file(setup.directory.join(name))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                file = name,
+                "Could not remove an obsolete private setup file"
+            );
+        }
+    }
+    Ok(Json(json!({"restarting":true})))
 }
 
 // Serialize setup mutations, including single-use GitHub callbacks.
@@ -218,7 +265,9 @@ async fn serialize(
     next: Next,
 ) -> Result<Response, StatusCode> {
     let _guard = setup.lock.lock().await;
-    if setup.directory.join("complete").exists() {
+    if setup.shutdown.is_cancelled()
+        || !matches!(present(&setup.directory.join("complete")), Ok(false))
+    {
         return Err(StatusCode::GONE);
     }
     let mut response = next.run(request).await;
@@ -335,6 +384,71 @@ mod tests {
             root.join("setup-token").metadata().unwrap().mode() & 0o777,
             0o600
         );
+    }
+
+    #[tokio::test]
+    async fn only_confirmed_current_validation_completes_and_drains_the_response() {
+        let tmp = tempfile::tempdir().unwrap();
+        let setup = mappings::tests::fixture(tmp.path());
+        let rows = serde_json::from_value(
+            json!([{"team":"team","project":"","repository":"org/repo","checks":[]}]),
+        )
+        .unwrap();
+        let _ = mappings::save(State(setup.clone()), Json(rows))
+            .await
+            .unwrap();
+        let token = setup.token().unwrap();
+        let router = setup.router().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/setup/finish", listener.local_addr().unwrap());
+        let stop = setup.shutdown.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(stop.cancelled_owned())
+                .await
+                .unwrap()
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let confirm = |restart: bool| {
+            client
+                .post(&url)
+                .bearer_auth(&token)
+                .json(&json!({"restart":restart}))
+                .send()
+        };
+        assert_eq!(confirm(true).await.unwrap().status(), 400);
+        let (_, digest) = validation::staged(&setup).unwrap();
+        *setup.validated.lock().await = Some(digest);
+        assert_eq!(confirm(false).await.unwrap().status(), 400);
+        setup.write("github-app.pem", b"incomplete").unwrap();
+        assert_eq!(confirm(true).await.unwrap().status(), 400);
+        assert!(!setup.directory.join("complete").exists());
+        setup.write("github-app.pem", b"fixture").unwrap();
+        assert_eq!(
+            confirm(true).await.unwrap().json::<Value>().await.unwrap()["restarting"],
+            true
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!setup.directory.join("setup-token").exists());
+        assert!(setup.router().is_err());
+        let db = tmp.path().join("state.sqlite3");
+        fs::write(&db, b"state").unwrap();
+        for _ in 0..2 {
+            let Mode::Operations(path) = Installation::open(setup.directory.clone())
+                .unwrap()
+                .mode(&tmp.path().join("legacy"), &db)
+                .unwrap()
+            else {
+                panic!()
+            };
+            let cfg = crate::config::Config::parse(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(cfg.repositories[0].github_repo, "org/repo");
+            assert_eq!(fs::read(cfg.github.private_key).unwrap(), b"fixture");
+            assert_eq!(fs::read(&db).unwrap(), b"state");
+        }
     }
 
     #[test]

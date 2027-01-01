@@ -12,6 +12,7 @@ const STEPS: &[&str] = &[
     "GitHub",
     "Repositories",
     "Validation",
+    "Finish",
 ];
 
 #[derive(Clone, Copy)]
@@ -235,7 +236,31 @@ fn validate(w: Wizard) -> impl IntoView {
             }).collect_view()}</dl>
         })}
         </div>
+        <button hidden=move ||report.get()["ready"]!=true on:click=move |_|w.go(7)>"Review and finish →"</button>
         <p>"After operations mode starts, verify signed Linear and GitHub deliveries through the public endpoint."</p>
+    }
+}
+
+fn finish(w: Wizard) -> impl IntoView {
+    let done = RwSignal::new(false);
+    view! {
+        <h1>{move ||if done.get(){"Setup complete"}else{"Ready to start Looma"}}</h1>
+        <div hidden=move ||done.get()>
+            <p>"All required checks passed. Restarting enables delegated work and webhooks, closes this private port and invalidates the setup token."</p>
+            <button disabled=move ||w.busy.get() on:click=move |_|{
+                w.submit("/api/setup/finish",Some(serde_json::json!({"restart":true})),move |_|{
+                    w.token.set(String::new());
+                    if let Ok(Some(storage))=window().session_storage(){let _=storage.remove_item("looma-step");}
+                    done.set(true);
+                });
+            }>"Confirm and restart"</button>
+        </div>
+        <p hidden=move ||!done.get() role="status">"Looma is restarting. Close the SSH forward and verify signed deliveries from Linear and GitHub."</p>
+        <details><summary>"If the service does not restart"</summary>
+            <p>"From the installation directory check the logs, correct the reported problem, then start the existing container. Preserve the state volume."</p>
+            <code>"docker compose -f compose.setup.yml logs --tail 50 looma"</code><br/>
+            <code>"docker compose -f compose.setup.yml start looma"</code>
+        </details>
     }
 }
 
@@ -264,11 +289,12 @@ fn app() -> impl IntoView {
                 3=>linear(w).into_any(),
                 4=>github::page(w).into_any(),
                 5=>mappings::page(w).into_any(),
-                _=>validate(w).into_any(),
+                6=>validate(w).into_any(),
+                _=>finish(w).into_any(),
             }}
             <p class="error" role="alert">{move ||w.error.get()}</p>
             <nav>
-              <button class="secondary" hidden=move ||w.step.get()==0 disabled=move ||w.busy.get() on:click=move |_| {
+              <button class="secondary" hidden=move ||w.step.get()==0 || w.token.get().is_empty() disabled=move ||w.busy.get() on:click=move |_| {
                   let i=w.step.get_untracked();
                   if i==1 {w.token.set(String::new())}
                   w.go(i.saturating_sub(1));
